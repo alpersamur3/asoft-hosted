@@ -1,0 +1,22 @@
+--- b/drm2kgsl_renderer.c
++++ c/drm2kgsl_renderer.c
+@@ -5106,8 +5106,19 @@
+     * revision (e.g. 0x44050001).  fd_dev_info() needs an exact match (or a 0xff
+     * patch wildcard the table doesn't carry), so strip the fuse byte to hit the
+     * canonical entry; otherwise the guest enumerates zero devices.
++    *
++    * The Adreno 730 family is the exception: freedreno keys it with the fuse
++    * byte, FD730 = 0x07030001 and FD725 (730v3/725v1) = 0x07030002, and has no
++    * 0x07030000 entry.  An SM8450's KGSL reports Adreno730v2 (0x07030001), so
++    * stripping the byte reports 0x07030000 and the guest still enumerates zero
++    * devices (S22 Ultra, "PUB no device: device: NoDevice").  Keep that byte;
++    * a fuse byte of 0 is mapped to the canonical FD730 id.
+     */
+    g_chip_id = devinfo.chip_id & ~UINT64_C(0xff);
++   if (g_chip_id == UINT64_C(0x07030000)) {
++      uint64_t fuse = devinfo.chip_id & UINT64_C(0xff);
++      g_chip_id = fuse ? (UINT64_C(0x07030000) | fuse) : UINT64_C(0x07030001);
++   }
+    /* Some vendor KGSL builds leave devinfo.gpu_id at zero.  Keep the
+     * chip-id-derived value exposed through the guest capset for compatibility;
+     * the A830 fence policy below matches the canonical chip id directly. */
