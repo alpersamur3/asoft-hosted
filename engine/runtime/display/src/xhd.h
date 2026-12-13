@@ -18,12 +18,18 @@
 //   panel  { "XHDP", width, height, hz, 0 }
 // The helper's own buffers (xnuhost's display.c, "the helper's buffers"): after the hello the helper may send
 //   buffer  { "XHDB", index, width, height, stride in bytes } + the buffer's dma-buf     (index < 4, the frame's size)
+//           index | XHD_BUFFER_RGBX: the buffer is R,G,B,A in memory and xnuhost writes the frames in that order; an
+//           xnuhost from before it refuses such an index (the ready is answered 0), and the helper copies from the memfd
 //   ready   { "XHDG", count, 0, 0, 0 }
 // and xnuhost answers { "XHDA", count (0: refused), 0, 0, 0 }; then it writes whole frames into them and says
 //   show    { "XHDS", index, sequence, 0, 0 }
 // and the helper gives each back once surfaceflinger no longer reads it:
 //   release { "XHDR", index, sequence, 1 with a fence, 0 } + the release fence (SCM_RIGHTS)
 struct xhd_message { char magic[4]; uint32_t a, b, c, d; };
+// Android 16's first release (Skia's AHardwareBufferUtils of android16-release) gives a B,G,R,A buffer the colour type
+// kBGRA_8888, which its GLES RenderEngine cannot wrap (GrGLCaps: RGBA8 has no BGRA colour type on GLES): surfaceflinger
+// aborts whenever it composes such a layer on the GPU (asoft-ios-android #979). The helpers' buffers are R,G,B,A/X for that.
+#define XHD_BUFFER_RGBX (1u << 16)            // = xnuhost.h's XH_BUFFER_RGBX
 
 struct xhd_rect { uint32_t x, y, w, h; };            // w == 0: empty
 

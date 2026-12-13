@@ -197,6 +197,70 @@ static int ring_case(const char *dir)
   _exit(0);
 }
 
+// In a child. 0 when: buffers sent as R,G,B,A (XH_BUFFER_RGBX in the index) get the frames in that byte order, buffers of
+// two byte orders are refused together, and an index with a bit this xnuhost does not know is refused (as an older xnuhost
+// refuses XH_BUFFER_RGBX: the helper then copies from the memfd).
+static int rgbx_case(const char *dir)
+{
+  pid_t child = fork();
+  if (child) { int status = 1; waitpid(child, &status, 0); return WIFEXITED(status) ? WEXITSTATUS(status) : 99; }
+  xh_config c;
+  xh_config_defaults(&c);
+  strcpy(c.mode, "takeover");
+  strcpy(c.session, dir);
+  c.scale = 2; c.width = RW; c.height = RH; c.hz = 60;
+  unsigned gw = 0, gh = 0, ghz = 0;
+  if (xh_display_init(&c, &gw, &gh, &ghz) || gw != RW || gh != RH) _exit(2);
+  struct sockaddr_un addr = { .sun_family = AF_UNIX };
+  snprintf(addr.sun_path, sizeof addr.sun_path, "%s/display.sock", dir);
+  int mem[2];
+  uint8_t *map[2];
+  for (unsigned i = 0; i < 2; i++) {
+    mem[i] = (int)syscall(SYS_memfd_create, "ring", 0u);
+    if (ftruncate(mem[i], (off_t)RSTRIDE * RH)) _exit(3);
+    map[i] = mmap(NULL, (size_t)RSTRIDE * RH, PROT_READ | PROT_WRITE, MAP_SHARED, mem[i], 0);
+  }
+  struct message m;
+  // two byte orders, then an unknown bit: refused (XHDA 0), nothing taken
+  for (unsigned k = 0; k < 2; k++) {
+    int sock = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (connect(sock, (struct sockaddr *)&addr, sizeof addr) || recv_kind(sock, "XHD1", &m, 2000)) _exit(4);
+    for (unsigned i = 0; i < 2; i++) {
+      uint32_t index = k == 0 ? (i ? i : i | XH_BUFFER_RGBX) : (i | 1u << 17);
+      struct message b = { { 'X', 'H', 'D', 'B' }, index, RW, RH, RSTRIDE };
+      if (send_fd(sock, &b, mem[i])) _exit(5);
+    }
+    struct message go = { { 'X', 'H', 'D', 'G' }, 2, 0, 0, 0 };
+    if (send_fd(sock, &go, -1) || recv_kind(sock, "XHDA", &m, 2000) || m.a != 0) _exit(6 + (int)k);
+    xh_display t;
+    if (xh_display_ring_take(&t, 10) != 0) _exit(8);
+    close(sock);
+    usleep(50000);
+  }
+  // both R,G,B,A: taken; the console's frame (B,G,R,X) lands swapped
+  int sock = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+  if (connect(sock, (struct sockaddr *)&addr, sizeof addr) || recv_kind(sock, "XHD1", &m, 2000)) _exit(9);
+  xh_display *own = xh_display_get();
+  for (unsigned y = 0; y < RH; y++) for (unsigned x = 0; x < RW; x++) {
+    uint8_t *p = own->pixels + (size_t)y * own->stride + x * 4;
+    p[0] = 0x11; p[1] = 0x22; p[2] = 0x33; p[3] = 0x44;
+  }
+  for (unsigned i = 0; i < 2; i++) {
+    struct message b = { { 'X', 'H', 'D', 'B' }, i | XH_BUFFER_RGBX, RW, RH, RSTRIDE };
+    if (send_fd(sock, &b, mem[i])) _exit(10);
+  }
+  struct message go = { { 'X', 'H', 'D', 'G' }, 2, 0, 0, 0 };
+  if (send_fd(sock, &go, -1) || recv_kind(sock, "XHDA", &m, 2000) || m.a != 2) _exit(11);
+  if (recv_kind(sock, "XHDS", &m, 2000) || m.a >= 2) _exit(12);
+  const uint8_t *q = map[m.a], *last = map[m.a] + (size_t)(RH - 1) * RSTRIDE + (RW - 1) * 4;
+  if (q[0] != 0x33 || q[1] != 0x22 || q[2] != 0x11 || q[3] != 0x44 || last[0] != 0x33 || last[2] != 0x11 || q[RW * 4] != 0) _exit(13);
+  xh_display t;
+  if (xh_display_ring_take(&t, 100) != 1 || !t.rgbx) _exit(14);
+  xh_display_ring_show(&t, false);
+  close(sock);
+  _exit(0);
+}
+
 // In a child. 0 when: a second helper that connects makes xnuhost tell the first one to leave (XHDX, before its socket
 // ends), so that the first does not connect again and put itself in front of the second.
 static int leave_case(const char *dir)
@@ -332,6 +396,9 @@ int main(void)
   run_fast = -1;
   r = ring_case(dir);
   printf("the helper's own buffers: %s (%d)\n", r ? "FAILED" : "ok", r);
+  failures += r != 0;
+  r = rgbx_case(dir);
+  printf("the helper's buffers in R,G,B,A: %s (%d)\n", r ? "FAILED" : "ok", r);
   failures += r != 0;
   r = leave_case(dir);
   printf("a superseded helper is told to leave: %s (%d)\n", r ? "FAILED" : "ok", r);

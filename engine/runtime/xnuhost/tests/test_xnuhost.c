@@ -990,6 +990,19 @@ static void test_virtio_gpu3d(void)
           untouched += fake_display.pixels[(size_t)y * DSTRIDE + x * 4 + 3] == 0;
         }
       CHECK(wrong == 0 && untouched == FW * FH);
+      // a buffer the helper asked for as R,G,B,A: the same frame with B and R swapped
+      fake_ring.rgbx = true;
+      CHECK(G(12, 24) == 1 && resp[0] == 0x1100 && ring_shown == 2);
+      wrong = 0;
+      for (unsigned y = 0; y < FH; y++)
+        for (unsigned x = 0; x < FW; x++) {
+          uint32_t n = y * FW + x;
+          const uint8_t *q = fake_ring.pixels + (size_t)y * RSTRIDE + x * 4;
+          wrong += q[2] != (n & 0xff) || q[1] != (n >> 8 & 0xff) || q[0] != (((n >> 16) ^ 0x5a) & 0xff) || q[3] != 0xcc;
+        }
+      CHECK(wrong == 0);
+      fake_ring.rgbx = false;
+      ring_shown = 1;
       fake_ring_mode = -1;
       memset(fake_ring.pixels, 0, (size_t)FH * RSTRIDE);
       CHECK(G(12, 24) == 1 && resp[0] == 0x1100 && ring_shown == 1 && flush_rect[2] == 0 && fake_ring.pixels[0] == 0 && fake_display.pixels[3] == 0);

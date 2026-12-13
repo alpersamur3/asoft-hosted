@@ -134,14 +134,24 @@ static void release(resource *r)
   memset(r, 0, sizeof *r);
 }
 
-// Byte order of a format's pixel in guest memory -> B,G,R,X.
-static void convert(uint8_t *to, const uint8_t *from, uint32_t format, size_t pixels)
+// Byte order of a format's pixel in guest memory -> B,G,R,X, or R,G,B,X when rgbx (a helper's buffer that asked for it).
+static void convert(uint8_t *to, const uint8_t *from, uint32_t format, size_t pixels, bool rgbx)
 {
+  if (rgbx) {
+    switch (format) {
+    case FMT_BGRA: case FMT_BGRX: xh_swap_rb(to, from, pixels); return;
+    case FMT_RGBA: case FMT_RGBX: memcpy(to, from, pixels * 4); return;
+    case FMT_ARGB: case FMT_XRGB:
+      for (size_t i = 0; i < pixels; i++, to += 4, from += 4) { to[0] = from[1]; to[1] = from[2]; to[2] = from[3]; to[3] = from[0]; }
+      return;
+    default:                       // ABGR, XBGR
+      for (size_t i = 0; i < pixels; i++, to += 4, from += 4) { to[0] = from[3]; to[1] = from[2]; to[2] = from[1]; to[3] = from[0]; }
+      return;
+    }
+  }
   switch (format) {
   case FMT_BGRA: case FMT_BGRX: memcpy(to, from, pixels * 4); break;
-  case FMT_RGBA: case FMT_RGBX:
-    for (size_t i = 0; i < pixels; i++, to += 4, from += 4) { to[0] = from[2]; to[1] = from[1]; to[2] = from[0]; to[3] = from[3]; }
-    break;
+  case FMT_RGBA: case FMT_RGBX: xh_swap_rb(to, from, pixels); break;
   case FMT_ARGB: case FMT_XRGB:
     for (size_t i = 0; i < pixels; i++, to += 4, from += 4) { to[0] = from[3]; to[1] = from[2]; to[2] = from[1]; to[3] = from[0]; }
     break;
@@ -378,7 +388,7 @@ static uint32_t copy_rows(const gpu_state *g, const blob *b, const gpu_rect *rec
       uint64_t in = at - seg_start, n = b->entries[seg].length - in < left ? b->entries[seg].length - in : left;
       const uint8_t *from = xh_virtio_translate(b->entries[seg].addr + in, n);
       if (!from || (n & 3)) return RESP_ERR_INVALID_PARAMETER;
-      convert(to, from, g->scan.format, (size_t)(n / 4));
+      convert(to, from, g->scan.format, (size_t)(n / 4), d->rgbx);
       to += n; at += n; left -= n;
     }
   }
@@ -831,7 +841,7 @@ static uint32_t command(gpu_state *g, const uint8_t *req, size_t size, uint8_t *
     for (uint32_t y = 0; y < rect.h; y++) {
       // `offset` is where the rectangle's first pixel is in the backing; rows follow at the resource's stride.
       if (!backing_read(r, offset + (uint64_t)y * r->width * 4, row, (uint64_t)rect.w * 4)) { status = RESP_ERR_INVALID_PARAMETER; break; }
-      convert(r->pixels + ((size_t)(rect.y + y) * r->width + rect.x) * 4, row, r->format, rect.w);
+      convert(r->pixels + ((size_t)(rect.y + y) * r->width + rect.x) * 4, row, r->format, rect.w, false);
     }
     free(row);
     return status;

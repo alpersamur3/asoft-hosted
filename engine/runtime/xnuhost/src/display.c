@@ -46,7 +46,9 @@ static char socket_path[600];
 // A helper that shows Android buffers itself, with no copy of its own (2026-11-17: the memfd's frame was copied twice, here
 // from the guest's pages and in the helper into its layer's buffer), sends after the hello:
 //   buffer  { "XHDB", u32 index, u32 width, u32 height, u32 stride (bytes) } + the buffer's dma-buf (SCM_RIGHTS), up to XH_RING
-//   ready   { "XHDG", u32 count, 0, 0, 0 }
+//           index | XH_BUFFER_RGBX: the buffer is R,G,B,A in memory, and frames are written into it in that order (an
+//           xnuhost from before this refuses such an index: the helper then copies from the memfd, as with any refusal)
+//   ready   { "XHDG", u32 count, 0, 0, 0 }   every buffer in one byte order
 // and is answered { "XHDA", u32 count (0: refused), 0, 0, 0 }. From then on a frame is written whole into a free buffer
 // (virtio_gpu.c's flush, or the console's frame copied from the memfd) and named instead of a flush:
 //   show    { "XHDS", u32 index, u32 sequence, 0, 0 }
@@ -63,7 +65,7 @@ static struct {
   int fd;                                           // the socket the buffers came on
   unsigned count;
   uint32_t seq;
-  struct { int dmabuf, fence; uint8_t *map; size_t bytes; unsigned stride; bool busy, writing; uint64_t back, written; } b[XH_RING];
+  struct { int dmabuf, fence; uint8_t *map; size_t bytes; unsigned stride; bool busy, writing, rgbx; uint64_t back, written; } b[XH_RING];
   uint64_t shown, released, waited_us, late_fences, none_free, finish_us;
 } ring = { .lock = PTHREAD_MUTEX_INITIALIZER, .freed = PTHREAD_COND_INITIALIZER, .fd = -1,
             .b = { [0 ... XH_RING - 1] = { .dmabuf = -1, .fence = -1 } } };
@@ -265,7 +267,8 @@ static void ring_message(int fd, const struct shm_message *m, int passed)
 {
   pthread_mutex_lock(&ring.lock);
   if (!memcmp(m->magic, "XHDB", 4)) {
-    unsigned i = m->a;
+    unsigned i = m->a & ~XH_BUFFER_RGBX;
+    const bool rgbx = m->a & XH_BUFFER_RGBX;
     size_t bytes = (size_t)m->d * display.height;
     off_t size = passed >= 0 ? lseek(passed, 0, SEEK_END) : -1;
     void *map = MAP_FAILED;
@@ -281,18 +284,19 @@ static void ring_message(int fd, const struct shm_message *m, int passed)
     else {
       if (ring.b[i].map) munmap(ring.b[i].map, ring.b[i].bytes);
       if (ring.b[i].dmabuf >= 0) close(ring.b[i].dmabuf);
-      ring.b[i] = (typeof(ring.b[i])){ .dmabuf = passed, .fence = -1, .map = map, .bytes = bytes, .stride = m->d };
+      ring.b[i] = (typeof(ring.b[i])){ .dmabuf = passed, .fence = -1, .map = map, .bytes = bytes, .stride = m->d, .rgbx = rgbx };
       ring.fd = fd;
       passed = -1;
     }
   } else if (!memcmp(m->magic, "XHDG", 4)) {
     unsigned n = m->a, have = 0;
-    for (unsigned i = 0; i < n && i < XH_RING; i++) have += ring.b[i].map != NULL;
+    for (unsigned i = 0; i < n && i < XH_RING; i++) have += ring.b[i].map != NULL && ring.b[i].rgbx == ring.b[0].rgbx;
     bool ok = !ring.on && ring.fd == fd && n >= 2 && n <= XH_RING && have == n;
     if (ok) { ring.on = true; ring.count = n; ring.seq = 0; }
     else if (!ring.on && ring.fd == fd) ring_clear_locked();
     ring_send_locked(fd, "XHDA", ok ? n : 0, 0);
-    if (ok) LOGI("display: the helper shows its own %u buffers: frames are written into them (no memfd copy in the helper)", n);
+    if (ok) LOGI("display: the helper shows its own %u buffers: frames are written into them (no memfd copy in the helper), as %s bytes", n,
+                 ring.b[0].rgbx ? "R,G,B,X" : "B,G,R,X");
     else LOGI("display: the helper's %u buffers refused (%u usable): it copies from the memfd", n, have);
     if (ok) {
       // The frame shown so far is xnuhost's own (the memfd's): it goes into the first buffer, or the panel would wait for the
@@ -466,7 +470,7 @@ int xh_display_ring_take(xh_display *out, int timeout_ms)
   int fence = ring.b[pick].fence, dmabuf = ring.b[pick].dmabuf;
   ring.b[pick].fence = -1;
   *out = (xh_display){ .width = display.width, .height = display.height, .stride = ring.b[pick].stride, .pixels = ring.b[pick].map,
-                       .slot = (unsigned)pick + 1 };
+                       .slot = (unsigned)pick + 1, .rgbx = ring.b[pick].rgbx };
   pthread_mutex_unlock(&ring.lock);
   if (fence >= 0) {
     struct pollfd p = { fence, POLLIN, 0 };
@@ -797,7 +801,11 @@ void xh_display_flush(unsigned x, unsigned y, unsigned w, unsigned h)
   fps_frame();                                   // a frame handed over: into a buffer of the helper's, or named to it
   if (took > 0) {
     // The helper shows its own buffers: the memfd's frame (the console's) goes whole into one of them.
-    for (unsigned row = 0; row < display.height; row++) memcpy(t.pixels + (size_t)row * t.stride, display.pixels + (size_t)row * display.stride, (size_t)display.width * 4);
+    for (unsigned row = 0; row < display.height; row++) {
+      uint8_t *to = t.pixels + (size_t)row * t.stride;
+      const uint8_t *from = display.pixels + (size_t)row * display.stride;
+      if (t.rgbx) xh_swap_rb(to, from, display.width); else memcpy(to, from, (size_t)display.width * 4);
+    }
     ring_show(&t, true);
     return;
   }

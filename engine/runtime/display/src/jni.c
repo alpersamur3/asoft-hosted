@@ -10,13 +10,15 @@
 #include <jni.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define FORMAT_BGRA_8888 5              // HAL_PIXEL_FORMAT_BGRA_8888: the guest's bytes as they are
+#define FORMAT_BGRA_8888 5              // HAL_PIXEL_FORMAT_BGRA_8888: the guest's bytes as they are; not for surfaceflinger (xhd.h)
 #define FORMAT_RGBX_8888 2
+#define FORMAT_RGBA_8888 1
 
 struct context { int fd; struct xhd_frame frame; };
 
@@ -101,6 +103,7 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
   ANativeWindow_setBuffersGeometry(window, (int32_t)f->width, (int32_t)f->height, format);
   struct xhd_rect pending = { 0, 0, f->width, f->height };
   unsigned long frames = 0;
+  bool other_tried = false;
   int result;
   for (;;) {
     struct pollfd fds[2] = { { c->fd, POLLIN, 0 }, { signal_pipe[0], POLLIN, 0 } };
@@ -118,9 +121,11 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
     ANativeWindow_Buffer buffer;
     int error = ANativeWindow_lock(window, &buffer, &dirty);
     if (error) {
-      if (frames == 0 && format != FORMAT_RGBX_8888) {         // no B,G,R,A buffers here: R,G,B,X and a swap
-        fprintf(stderr, "oneios-display: no buffer in format %d (%d), using R,G,B,X\n", format, error);
-        format = FORMAT_RGBX_8888;
+      if (frames == 0 && !other_tried) {                       // no buffers in this format here: the other byte order
+        other_tried = true;
+        int other = format == FORMAT_BGRA_8888 ? FORMAT_RGBX_8888 : FORMAT_BGRA_8888;
+        fprintf(stderr, "oneios-display: no buffer in format %d (%d), using %d\n", format, error, other);
+        format = other;
         ANativeWindow_setBuffersGeometry(window, (int32_t)f->width, (int32_t)f->height, format);
         continue;
       }
@@ -205,14 +210,15 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRunRing(JNIEnv *env, jclass type, jlo
             (void *)get_handle, (void *)from_java, (void *)set_release);
     return RING_UNSUPPORTED;
   }
-  // The buffers: B,G,R,A (the guest's bytes), written by xnuhost's CPU, shown by the composer.
+  // The buffers: R,G,B,A, written by xnuhost's CPU in that order (XHD_BUFFER_RGBX), shown by the composer or composed by
+  // surfaceflinger's RenderEngine; not B,G,R,A, which Android 16's first release cannot compose on a GLES RenderEngine (xhd.h).
   AHardwareBuffer *buffers[RING_BUFFERS] = { 0 };
   int result = RING_UNSUPPORTED;
   unsigned made = 0;
   const char *cpu = getenv("ASOFT_DISPLAY_CPU");    // experiments: "often" (cached), "rarely" (default)
   const uint64_t cpu_usage = cpu && !strcmp(cpu, "often") ? AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN : AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
   for (; made < RING_BUFFERS; made++) {
-    AHardwareBuffer_Desc d = { .width = f->width, .height = f->height, .layers = 1, .format = FORMAT_BGRA_8888,
+    AHardwareBuffer_Desc d = { .width = f->width, .height = f->height, .layers = 1, .format = FORMAT_RGBA_8888,
                                .usage = cpu_usage | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE };
     int error = AHardwareBuffer_allocate(&d, &buffers[made]);
     if (error) { fprintf(stderr, "oneios-display: own buffers: allocation %u refused (%d)\n", made, error); break; }
@@ -225,7 +231,7 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRunRing(JNIEnv *env, jclass type, jlo
       buffers[made] = NULL;
       break;
     }
-    struct xhd_message b = { { 'X', 'H', 'D', 'B' }, made, d.width, d.height, d.stride * 4 };
+    struct xhd_message b = { { 'X', 'H', 'D', 'B' }, made | XHD_BUFFER_RGBX, d.width, d.height, d.stride * 4 };
     if (xhd_send_fd(c->fd, &b, h->data[0])) { AHardwareBuffer_release(buffers[made]); buffers[made] = NULL; break; }
     if (made == 0) fprintf(stderr, "oneios-display: own buffers: %ux%u, stride %u, %lld bytes each, CPU writes %s\n", d.width, d.height, d.stride,
                            (long long)size, cpu_usage == AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN ? "often (cached)" : "rarely");
@@ -233,7 +239,7 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRunRing(JNIEnv *env, jclass type, jlo
   if (made >= 2) {
     struct xhd_message go = { { 'X', 'H', 'D', 'G' }, made, 0, 0, 0 }, answer;
     if (!xhd_send_fd(c->fd, &go, -1) && !xhd_wait_kind(c->fd, "XHDA", &answer, 3000) && answer.a == made) result = 0;
-    else fprintf(stderr, "oneios-display: own buffers: xnuhost did not take them (an older xnuhost): copying from the memfd\n");
+    else fprintf(stderr, "oneios-display: own buffers: xnuhost did not take them (an older xnuhost, or one without R,G,B,A buffers): copying from the memfd\n");
   }
   if (result == RING_UNSUPPORTED) {
     for (unsigned i = 0; i < made; i++) AHardwareBuffer_release(buffers[i]);

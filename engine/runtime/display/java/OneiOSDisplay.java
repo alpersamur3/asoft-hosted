@@ -62,7 +62,7 @@ public final class OneiOSDisplay {
 
     private static int run(String[] args) throws Exception {
         String socket = null, lib = null;
-        int wait = 30, hz = 0, format = BGRA_8888;
+        int wait = 30, hz = 0, format = RGBX_8888;            // not B,G,R,A: Android 16's GLES surfaceflinger aborts on it (xhd.h)
         boolean takeover = false, projection = true, own = true;
         int[] logical = null;
         for (int i = 0; i < args.length; i++) {

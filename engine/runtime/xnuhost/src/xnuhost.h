@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <pthread.h>
 #include "xnuhost/hostcall.h"
 
@@ -575,7 +576,22 @@ typedef struct {
   unsigned width, height, stride;       // pixels, pixels, bytes; XRGB8888 (BGRA in memory)
   uint8_t *pixels;                      // xnuhost's shadow of the visible frame
   unsigned slot;                        // 0; a buffer of the helper's (xh_display_ring_take): its index + 1
+  bool rgbx;                            // the helper's buffer holds R,G,B,X bytes (its XHDB said XH_BUFFER_RGBX), not B,G,R,X
 } xh_display;
+// In the index word of the helper's XHDB: the buffer is R,G,B,A in memory (AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM), not B,G,R,A.
+// Android 16's first release (Skia's AHardwareBufferUtils of android16-release) gives a B,G,R,A buffer the colour type
+// kBGRA_8888, which a GLES RenderEngine cannot wrap: surfaceflinger aborts when it composes such a layer on the GPU (#979).
+#define XH_BUFFER_RGBX (1u << 16)
+// n pixels B,G,R,X -> R,G,B,X (and back: the same swap). to and from may be the same.
+static inline void xh_swap_rb(uint8_t *to, const uint8_t *from, size_t n)
+{
+  for (size_t i = 0; i < n; i++) {
+    uint32_t v;
+    memcpy(&v, from + i * 4, 4);
+    v = (v & 0xff00ff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
+    memcpy(to + i * 4, &v, 4);
+  }
+}
 int   xh_display_init(xh_config *c, unsigned *width, unsigned *height, unsigned *hz);   // render=fast sets c->scale
 xh_display *xh_display_get(void);
 // The rectangle changed (already copied into pixels).
