@@ -324,6 +324,24 @@ int64_t xh_ram_discard_fd(int fd, uint64_t fd_base, uint64_t lo, uint64_t len, u
 // size. A range mincore refuses (not mapped) counts nothing. The `memory:` line's swap figure is the memfd's held
 // pages (st_blocks, which counts swapped ones too) less this.
 uint64_t xh_ram_resident(const void *base, uint64_t size, uint64_t page);
+// The guest's RAM kept out of the host's swap in a rooted session (ramlock.c; ASOFT_RAM_LOCK=1). Taken when MemAvailable
+// covers what the lock brings back from swap, what the guest has not touched yet, how much the rest of xnuhost may still
+// grow (page tables to 256 MiB, GPU buffers to 512 MiB, the screen's 64 MiB) and 500 MiB to spare; given up for good
+// under 200 MiB.
+#define XH_RAM_LOCK_SPARE   (500ull << 20)
+#define XH_RAM_LOCK_GIVE_UP (200ull << 20)
+#define XH_RAM_LOCK_TABLES  (256ull << 20)
+#define XH_RAM_LOCK_GPU     (512ull << 20)
+#define XH_RAM_LOCK_SCREEN  (64ull << 20)
+bool     xh_ram_lock_wanted(const char *env, const char *mode, unsigned euid);
+uint64_t xh_ram_lock_growth(uint64_t page_tables, uint64_t gpu);
+uint64_t xh_ram_lock_need(uint64_t swapped, uint64_t untouched, uint64_t growth);
+// Locks [base, base + size), a mapping of the memfd `fd` from its start, and brings back the pages that are swapped out; the
+// memfd's holes stay holes. 0, -errno of mlock2, or -ECANCELED when go_on said no (asked before each 64 MiB); the caller unlocks.
+int  xh_ram_lock_range(int fd, void *base, uint64_t size, uint64_t page, bool (*go_on)(void *), void *opaque);
+void xh_ram_unlock_range(void *base, uint64_t size);
+void xh_ram_lock_init(const char *meminfo, bool wanted);
+void xh_ram_lock_tick(void);             // the main loop
 
 // ---- MMIO dispatch (mmio.c) ---------------------------------------------------------------------
 typedef struct xh_mmio_region {

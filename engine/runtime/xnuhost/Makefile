@@ -20,8 +20,8 @@ ARM64_RUN := $(if $(ARM64_NATIVE),,$(QEMU))
 WARN := -Wall -Wextra -Werror
 INC := -Iinclude -Isrc -Istub -I../loader/include -I../bridges/include -I../../drivers/bridge -I../../drivers/camera
 CFLAGS ?= -O2 -g
-SRC := main log perf frame_path config insn mem discard mmio gic sysreg uart blk imageset virtio virtio_blk virtio_input virtio_gpu gpu3d display input input_script input_socket cpu hostcalls task viewbench threads lifeline
-PORTABLE := log perf frame_path config insn discard mmio gic sysreg uart blk imageset virtio virtio_blk virtio_input input input_script input_socket virtio_gpu gpu3d cpu task threads lifeline
+SRC := main log perf frame_path config insn mem discard ramlock mmio gic sysreg uart blk imageset virtio virtio_blk virtio_input virtio_gpu gpu3d display input input_script input_socket cpu hostcalls task viewbench threads lifeline
+PORTABLE := log perf frame_path config insn discard ramlock mmio gic sysreg uart blk imageset virtio virtio_blk virtio_input input input_script input_socket virtio_gpu gpu3d cpu task threads lifeline
 LOADER_SRC := $(wildcard ../loader/src/*.c)
 # The port file's store (bridges/port/port.c, bridges/port.h): config.c reads the `port` setting through it, and so does gpu3d_kgsl.c. The
 # xnuhost binary gets it from libonebridges.a; a host test that links config.c or gpu3d_kgsl.c compiles it in. It logs through br_log,

@@ -2382,6 +2382,123 @@ static void test_frame_gap_probe(void)
   xh_frame_path_test_reset(false);
 }
 
+// ---- the RAM lock (ramlock.c, ASOFT_RAM_LOCK) ---------------------------------------------------------------
+static uint64_t memfd_held(int fd);
+static uint64_t locked_kb(const void *at)         // "Locked:" of the mapping that holds `at`
+{
+  FILE *f = fopen("/proc/self/smaps", "r");
+  char line[512];
+  unsigned long long lo, hi, kb = 0;
+  bool in = false;
+  while (f && fgets(line, sizeof line, f)) {
+    if (sscanf(line, "%llx-%llx ", &lo, &hi) == 2) in = (uintptr_t)at >= lo && (uintptr_t)at < hi;
+    else if (in && sscanf(line, "Locked: %llu kB", &kb) == 1) break;
+  }
+  if (f) fclose(f);
+  return kb;
+}
+xh_mem g_mem = { .fd = -1 };                       // mem.c is not part of this test; ramlock.c works on it
+static bool lock_go_on(void *left) { return (*(int *)left)-- > 0; }
+
+static void test_ram_lock(void)
+{
+  CHECK(xh_ram_lock_wanted("1", "takeover", 0));
+  CHECK(!xh_ram_lock_wanted(NULL, "takeover", 0) && !xh_ram_lock_wanted("0", "takeover", 0) && !xh_ram_lock_wanted("", "takeover", 0));
+  CHECK(!xh_ram_lock_wanted("1", "overlay", 0) && !xh_ram_lock_wanted("1", "bench", 0) && !xh_ram_lock_wanted("1", "takeover", 10426));
+  const uint64_t M = 1ull << 20;
+  CHECK(xh_ram_lock_growth(0, 0) == 832 * M && xh_ram_lock_growth(175 * M, 500 * M) == (64 + 81 + 12) * M && xh_ram_lock_growth(300 * M, 900 * M) == 64 * M);
+  // the Galaxy S22's numbers: 595 MiB swapped out, 28 not touched, 3014 available
+  CHECK(xh_ram_lock_need(595 * M, 28 * M, xh_ram_lock_growth(175 * M, 0)) == (595 + 28 + 64 + 81 + 512 + 500) * M);
+  // 16 pages of 64 KiB: 4 never touched, the others data
+  const uint64_t page = 4096, gp = 65536, size = 16 * gp, base = 0x40000000ull;
+  int fd = (int)syscall(SYS_memfd_create, "xnuhost-test-lock", 0u);
+  CHECK(fd >= 0 && ftruncate(fd, (off_t)size) == 0);
+  uint8_t *window = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(window != MAP_FAILED);
+  if (fd < 0 || window == MAP_FAILED) return;
+  for (uint64_t i = 0; i < 12 * gp; i += 8) *(uint64_t *)(window + i) = i | 1;
+  CHECK(memfd_held(fd) == 12 * gp);
+#ifdef MADV_PAGEOUT
+  if (madvise(window, size, MADV_PAGEOUT) == 0) printf("ram lock: %llu of %llu KiB swapped out before the lock\n",
+    (unsigned long long)((12 * gp - xh_ram_resident(window, size, page)) >> 10), (unsigned long long)(12 * gp >> 10));
+#endif
+  int r = xh_ram_lock_range(fd, window, size, page, NULL, NULL);
+  if (r == -ENOMEM || r == -EPERM) { printf("ram lock: RLIMIT_MEMLOCK is too low here: the rest is skipped\n"); munmap(window, size); close(fd); return; }
+  CHECK(r == 0);
+  CHECK(memfd_held(fd) == 12 * gp);                               // the holes are not filled
+  CHECK(xh_ram_resident(window, size, page) == 12 * gp);          // nothing is left in swap
+  CHECK(locked_kb(window) == 12 * gp >> 10);
+#ifdef MADV_PAGEOUT
+  CHECK(madvise(window, size, MADV_PAGEOUT) != 0 && xh_ram_resident(window, size, page) == 12 * gp);   // and nothing goes there
+#endif
+  // the guest gives pages back from a locked mapping: freed, the lock stays, what comes there again is locked again
+  memset(&g_discard, 0, sizeof g_discard);
+  CHECK(xh_ram_discard_fd(fd, base, base, size, base + 2 * gp, 3 * gp, page) == 0 && g_discard.failed == 0);
+  CHECK(memfd_held(fd) == 9 * gp && locked_kb(window) == 9 * gp >> 10);
+  CHECK(window[2 * gp] == 0);
+  window[15 * gp] = 1;                                             // a page the guest never touched before
+  CHECK(memfd_held(fd) == 9 * gp + 2 * page && locked_kb(window) == (9 * gp + 2 * page) >> 10);
+  CHECK(*(uint64_t *)(window + 8 * gp) == (8 * gp | 1));
+  xh_ram_unlock_range(window, size);
+  CHECK(locked_kb(window) == 0 && memfd_held(fd) == 9 * gp + 2 * page);
+  // the caller's stop, and an error of the kernel's, come back
+  int left = 0;
+  CHECK(xh_ram_lock_range(fd, window, size, page, lock_go_on, &left) == -ECANCELED);
+  munmap(window, size);
+  CHECK(xh_ram_lock_range(fd, window, size, page, NULL, NULL) == -ENOMEM);
+  close(fd);
+}
+
+static void lock_meminfo(const char *path, unsigned available_mib)
+{
+  FILE *f = fopen(path, "w");
+  if (!f) { failures++; return; }
+  fprintf(f, "MemTotal: %u kB\nMemAvailable: %u kB\nPageTables: %u kB\n", 7220u << 10, available_mib << 10, 175u << 10);
+  fclose(f);
+}
+
+// The session's lock as the main loop drives it, with a meminfo file of our own: refused, taken, given up, not taken again.
+static void test_ram_lock_session(const char *dir)
+{
+  char info[300];
+  snprintf(info, sizeof info, "%s/meminfo-lock", dir);
+  const uint64_t size = 1u << 20;
+  g_mem.fd = (int)syscall(SYS_memfd_create, "xnuhost-test-session", 0u);
+  CHECK(g_mem.fd >= 0 && ftruncate(g_mem.fd, (off_t)size) == 0);
+  g_mem.size = size;
+  g_mem.host = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, g_mem.fd, 0);
+  CHECK(g_mem.host != MAP_FAILED);
+  memset(g_mem.host, 1, size / 2);
+  lock_meminfo(info, 3000);
+  xh_ram_lock_init(info, false);                         // not asked for (a rootless session): never
+  xh_ram_lock_tick();
+  usleep(50000);
+  CHECK(locked_kb(g_mem.host) == 0);
+  lock_meminfo(info, 1000);                              // 500 + 64 + 81 + 512 + 1 of the RAM itself is more than that
+  xh_ram_lock_init(info, true);
+  xh_ram_lock_tick();
+  usleep(50000);
+  CHECK(locked_kb(g_mem.host) == 0);
+  lock_meminfo(info, 3000);
+  xh_ram_lock_init(info, true);
+  // the next tick after the refusal comes 30 s later; a new session starts at once
+  for (int i = 0; i < 100 && locked_kb(g_mem.host) != size / 2 >> 10; i++) { xh_ram_lock_tick(); usleep(20000); }
+  if (locked_kb(g_mem.host) == 0) { printf("ram lock: the session's lock was refused here: the rest is skipped\n"); goto out; }
+  CHECK(locked_kb(g_mem.host) == size / 2 >> 10);
+  usleep(100000);
+  lock_meminfo(info, 199);
+  for (int i = 0; i < 150 && locked_kb(g_mem.host); i++) { xh_ram_lock_tick(); usleep(20000); }
+  CHECK(locked_kb(g_mem.host) == 0);
+  lock_meminfo(info, 3000);
+  for (int i = 0; i < 5; i++) { xh_ram_lock_tick(); usleep(20000); }
+  CHECK(locked_kb(g_mem.host) == 0);                     // given up for good
+out:
+  xh_ram_lock_init(info, false);
+  munmap(g_mem.host, size);
+  close(g_mem.fd);
+  g_mem = (xh_mem){ .fd = -1 };
+}
+
 // ---- free pages given back (discard.c, ram_discard; the kernel's free-page reporting, hosted 0058) ----------
 static uint64_t memfd_held(int fd) { struct stat st; return fstat(fd, &st) == 0 ? (uint64_t)st.st_blocks * 512 : ~0ull; }
 
@@ -2875,6 +2992,8 @@ int main(void)
   test_frame_path();
   test_frame_gap_probe();
   test_discard();
+  test_ram_lock();
+  test_ram_lock_session(dir);
   test_free_report();
   if (!freopen("/dev/null", "w", stderr)) failures++;   // the refusals below print their reasons
   test_config(dir);

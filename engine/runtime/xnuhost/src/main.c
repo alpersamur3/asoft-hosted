@@ -1055,6 +1055,8 @@ int main(int argc, char **argv)
   xh_frame_path_start(&config);
   if (boot()) { xh_tasks_shutdown(); return EXIT_SETUP; }
 
+  xh_ram_lock_init(config.ram_meminfo, xh_ram_lock_wanted(getenv("ASOFT_RAM_LOCK"), config.mode, geteuid()));
+
   sigset_t waited;
   sigemptyset(&waited);
   sigaddset(&waited, SIGTERM); sigaddset(&waited, SIGINT); sigaddset(&waited, SIGHUP); sigaddset(&waited, SIGQUIT);
@@ -1069,6 +1071,7 @@ int main(int argc, char **argv)
     }
     xh_perf_tick();                         // "perf:" lines every perf-log seconds
     host_memory_tick(false);                // "memory: host MemAvailable" every host-mem-log seconds
+    xh_ram_lock_tick();                     // a rooted session: the guest's RAM out of the host's swap
     xh_tasks_trim_tick();                   // map-trim: idle tasks' host mappings, once a second
     xh_kva_tick();                          // the kernel's own host mappings under vm.max_map_count
     // Until the guest's display driver presents, show what its kernel console draws.
