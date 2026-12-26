@@ -1,0 +1,196 @@
+asoft hosted 0191: the iPhone profile's message filters do not end visionOS's platform processes (Safari).
+
+The kernel collection carries the iPhone's Sandbox kext (24A446). On visionOS 27.2 (S25) com.apple.WebKit.WebContent died
+about 0.7 s after each start: EXC_GUARD, mach port, kGUARD_EXC_MSG_FILTERED, msgh_id 0x77303074 ("w00t", libxpc's
+connection check-in), raised in ipc_filter_kmsg_header_from_user, under CFNetwork's public suffix look-up.
+For platform binaries only, after the filter has refused:
+  - the check-in, not to the bootstrap port, is sent: it only opens the connection, later messages meet their own filter;
+  - any other message stays refused (MACH_SEND_MSG_FILTERED), without the guard exception, so the process lives on.
+Other processes are unchanged: WebContent handles untrusted pages, and its filters stay a protection inside the guest.
+One line per process name, message id and service name: "asoft-msgfilter: NAME[PID] msg 0x.. to SERVICE: ..".
+asoft-sandbox-allow=0 turns it off.
+
+--- a/osfmk/ipc/asoft_msg_filter.h
++++ b/osfmk/ipc/asoft_msg_filter.h
+@@ -0,0 +1,67 @@
++/*
++ * ASoftware hosted (0191): what is done with a message a port's filter refused. No XNU header is used here, so
++ * hosttest/test_0191.c runs this on the host.
++ */
++#ifndef _IPC_ASOFT_MSG_FILTER_H_
++#define _IPC_ASOFT_MSG_FILTER_H_
++
++#define ASOFT_MSG_CHECK_IN      0x77303074u     /* libxpc's connection check-in, "w00t" */
++
++#define ASOFT_MSG_AS_BEFORE     0       /* XNU's own way: the guard exception unless the sender asked for none */
++#define ASOFT_MSG_PASS          1       /* the message is sent */
++#define ASOFT_MSG_REFUSE_QUIET  2       /* MACH_SEND_MSG_FILTERED, no guard exception */
++
++#define ASOFT_MSG_SEEN          64
++
++static inline int
++asoft_msg_decide(int enabled, int platform, unsigned int msg_id, int to_bootstrap)
++{
++	if (!enabled || !platform) {
++		return ASOFT_MSG_AS_BEFORE;
++	}
++	if (msg_id == ASOFT_MSG_CHECK_IN && !to_bootstrap) {
++		return ASOFT_MSG_PASS;
++	}
++	return ASOFT_MSG_REFUSE_QUIET;
++}
++
++/*
++ * 1 the first time this process name, message id and service name are seen: for one log line. Kept as an FNV-1a hash. No
++ * lock: a race at most gives a second line. With the table full no more lines are printed.
++ */
++static inline int
++asoft_msg_first(unsigned long long seen[ASOFT_MSG_SEEN], unsigned int *count, const char *name, unsigned int msg_id,
++    const char *service)
++{
++	unsigned long long key = 0xcbf29ce484222325ULL;
++	const char *const parts[2] = { name, service };
++
++	for (int i = 0; i < 2 + 4; i++) {
++		const char *c = i < 2 ? parts[i] : "";
++		do {
++			const unsigned char b = i < 2 ? (unsigned char)*c : (unsigned char)(msg_id >> (8 * (i - 2)));
++			/* __builtin: the multiplication is meant to wrap */
++			(void)__builtin_mul_overflow(key ^ b, 0x100000001b3ULL, &key);
++		} while (i < 2 && *c++ != '\0');
++	}
++	key |= 1;       /* 0 is an empty slot */
++
++	const unsigned int used = __atomic_load_n(count, __ATOMIC_RELAXED);
++
++	for (unsigned int i = 0; i < used && i < ASOFT_MSG_SEEN; i++) {
++		if (__atomic_load_n(&seen[i], __ATOMIC_RELAXED) == key) {
++			return 0;
++		}
++	}
++	if (used >= ASOFT_MSG_SEEN) {
++		return 0;
++	}
++	const unsigned int slot = __atomic_fetch_add(count, 1, __ATOMIC_RELAXED);
++	if (slot >= ASOFT_MSG_SEEN) {
++		return 0;
++	}
++	__atomic_store_n(&seen[slot], key, __ATOMIC_RELAXED);
++	return 1;
++}
++
++#endif /* _IPC_ASOFT_MSG_FILTER_H_ */
+--- a/osfmk/ipc/ipc_policy.c
++++ b/osfmk/ipc/ipc_policy.c
+@@ -687,6 +687,78 @@
+ 	return MACH_MSG_SUCCESS;
+ }
+ 
++#if XNU_HOSTED && CONFIG_MACF
++#include <pexpert/pexpert.h>
++#include "asoft_msg_filter.h"
++
++/*
++ * ASoftware hosted (0191): the kernel collection carries the iPhone's Sandbox profile (24A446), whose message filters do not
++ * know visionOS's daemons' messages; com.apple.WebKit.WebContent was ended by the guard exception on libxpc's connection
++ * check-in (Safari). For platform binaries only: the check-in is let through (it opens the connection, later messages meet
++ * their own filter); any other filtered message stays refused, without the guard exception. asoft-sandbox-allow=0 turns
++ * both off.
++ */
++extern int csproc_get_platform_binary(struct proc *);
++extern const char *proc_best_name(struct proc *);
++extern int proc_pid(struct proc *);
++
++static int asoft_msg_filter_on = -1;    /* -1: the boot argument is not read yet */
++static unsigned long long asoft_msg_filter_seen[ASOFT_MSG_SEEN];
++static unsigned int asoft_msg_filter_seen_count;
++
++/*
++ * Called with no lock held, only for a message the filter has refused. dport is kept alive by the message's own right.
++ */
++static int
++asoft_msg_filtered(mach_port_t dport, mach_msg_id_t msg_id, bool to_bootstrap)
++{
++	if (asoft_msg_filter_on < 0) {
++		int on = 1;
++		if (!PE_parse_boot_argn("asoft-sandbox-allow", &on, sizeof(on))) {
++			on = 1;
++		}
++		asoft_msg_filter_on = on != 0;
++	}
++	struct proc *p = current_proc();
++	if (p == NULL || !asoft_msg_filter_on) {
++		return ASOFT_MSG_AS_BEFORE;
++	}
++	const int what = asoft_msg_decide(asoft_msg_filter_on, csproc_get_platform_binary(p) != 0, (unsigned int)msg_id,
++	    to_bootstrap);
++	if (what == ASOFT_MSG_AS_BEFORE) {
++		return what;
++	}
++
++	/* the service's name, copied under the port's lock: printf must not read it later */
++	char service[96];
++	strlcpy(service, "?", sizeof(service));
++	ipc_object_label_t label = ip_mq_lock_label_get(dport);
++	if (io_state_active(label.io_state)) {
++		const char *n = NULL;
++#if CONFIG_SERVICE_PORT_INFO
++		if (label.io_type == IOT_SERVICE_PORT || label.io_type == IOT_WEAK_SERVICE_PORT) {
++			n = label.iol_service->ispl_service_name;
++		} else if (label.io_type == IOT_BOOTSTRAP_PORT) {
++			n = label.iol_bootstrap->ispl_service_name;
++		}
++#endif /* CONFIG_SERVICE_PORT_INFO */
++		if (n != NULL) {
++			strlcpy(service, n, sizeof(service));
++		} else if (label.io_type == IOT_CONNECTION_PORT) {
++			strlcpy(service, "(a connection)", sizeof(service));
++		}
++	}
++	ip_mq_unlock_label_put(dport, &label);
++
++	const char *name = proc_best_name(p);
++	if (asoft_msg_first(asoft_msg_filter_seen, &asoft_msg_filter_seen_count, name, (unsigned int)msg_id, service)) {
++		printf("asoft-msgfilter: %s[%d] msg 0x%x to %s: %s (0191)\n", name, proc_pid(p), (unsigned int)msg_id, service,
++		    what == ASOFT_MSG_PASS ? "the check-in is let through" : "refused without the guard exception");
++	}
++	return what;
++}
++#endif /* XNU_HOSTED && CONFIG_MACF */
++
+ static mach_msg_return_t
+ ipc_filter_kmsg_header_from_user(
+ 	mach_msg_header_t      *hdr,
+@@ -699,8 +771,14 @@
+ 	ipc_object_label_t dlabel;
+ 	mach_msg_id_t msg_id = hdr->msgh_id;
+ 	struct ipc_conn_port_label *sblabel = NULL;
++#if XNU_HOSTED && CONFIG_MACF
++	bool asoft_to_bootstrap;
++#endif
+ 
+ 	dlabel = ip_mq_lock_label_get(dport);
++#if XNU_HOSTED && CONFIG_MACF
++	asoft_to_bootstrap = dlabel.io_type == IOT_BOOTSTRAP_PORT;
++#endif
+ 
+ 	if (io_state_active(dlabel.io_state) && dlabel.io_filtered) {
+ 		switch (dlabel.io_type) {
+@@ -744,6 +822,17 @@
+ 	return MACH_MSG_SUCCESS;
+ 
+ filtered_msg:
++#if XNU_HOSTED && CONFIG_MACF
++	/* ASoftware hosted (0191): see asoft_msg_filtered */
++	switch (asoft_msg_filtered(dport, hdr->msgh_id, asoft_to_bootstrap)) {
++	case ASOFT_MSG_PASS:
++		return MACH_MSG_SUCCESS;
++	case ASOFT_MSG_REFUSE_QUIET:
++		return MACH_SEND_MSG_FILTERED;
++	default:
++		break;
++	}
++#endif /* XNU_HOSTED && CONFIG_MACF */
+ 	if ((opts & MACH64_POLICY_FILTER_NON_FATAL) == 0) {
+ 		mach_port_name_t dest_name = CAST_MACH_PORT_TO_NAME(hdr->msgh_remote_port);
+ 

@@ -1,0 +1,58 @@
+# Remade in the final names: kit 8b7c683a's 0080-process-gone-interrupts.patch applied to the build's sources, then rename-ours.py (asoft- instead of
+# oneios- for our switches and log lines).
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -55,6 +55,7 @@
+ extern void sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, bool did_initiate_panic_lockdown);
+ extern void psignal(void *, int);
+ extern int proc_selfpid(void);
++extern uint64_t proc_uniqueid(void *);  /* proc_private.h: proc_uniqueid(proc_t); void * as psignal above */
+ extern void delay(int usec);
+ 
+ #define HC(name, ...)   hosted_hc(HOSTED_FN(name), hosted_cpu(), HC_PAD(__VA_ARGS__ __VA_OPT__(, ) 0, 0, 0, 0, 0))
+@@ -442,19 +443,39 @@
+ /*
+  * The task process of this thread's address space is gone and nobody in the kernel ended it (the Linux
+  * out-of-memory killer, a signal from outside): the task cannot run another instruction.
++ *
++ * OURS (upstream has the same code since 560b8875 and did not change it there; hosted 0080).
++ * Interrupts go on first: this is called from hosted_user_loop() for XH_TRAP_EXITED on the trap path, with them
++ * masked, and psignal allocates (psignal_internal, build_signal_reason, os_reason_create, kalloc_type, zalloc_ext),
++ * which asserts "Calling {k,z}alloc from interrupt disabled context isn't allowed" (guest panic, Galaxy S25,
++ * 2026-12-07). Turning them on here is safe: the loop panics unless preemption_count is 0 at its top; after
++ * hosted_user_enter returns no lock is held; the fault path of the same loop (XH_TRAP_FAULT) and the refill path
++ * already call ml_set_interrupts_enabled(TRUE) at the same point; and the loop masks interrupts again itself
++ * (hosted_irq_mask) before its AST check, which is where the SIGKILL is taken. XH_TRAP_EXITED is the only caller.
++ *
++ * Once per task: every thread of the dying task, on every vCPU, comes through here (the log showed the line about
++ * ten times in 1 ms, each one a psignal). proc_uniqueid is never reused (unlike a pid), so only the first thread of
++ * a task to see its process gone prints and signals; the others only wait for the AST. Two tasks dying at the same
++ * moment can each be signalled more than once, which is harmless now.
+  */
+ static void
+ hosted_user_process_gone(thread_t thread, const struct xh_trap *trap)
+ {
++	static uint64_t hosted_gone_last;       /* proc_uniqueid of the task last signalled here */
++	void *p;
++
+ 	hosted_user_stats.exited++;
+-	if (thread->machine.hosted_pmap != NULL && thread->machine.hosted_pmap->hosted_task != 0 &&
+-	    current_proc() != NULL) {
+-		hosted_user_say("hosted: the task process of pid %d is gone (wait status 0x%x): killing the task\n",
+-		    proc_selfpid(), trap->exit_status);
+-		psignal(current_proc(), 9 /* SIGKILL */);
++	(void)ml_set_interrupts_enabled(TRUE);  /* psignal allocates; the trap path comes here masked */
++	p = current_proc();
++	if (thread->machine.hosted_pmap != NULL && thread->machine.hosted_pmap->hosted_task != 0 && p != NULL) {
++		uint64_t id = proc_uniqueid(p);
++		if (os_atomic_xchg(&hosted_gone_last, id, relaxed) != id) {
++			printf("hosted: the task process of pid %d is gone (wait status 0x%x): killing the task\n",
++			    proc_selfpid(), trap->exit_status);
++			psignal(p, 9 /* SIGKILL */);
++		}
+ 	}
+ 	/* else: the address space was destroyed under the thread (exit, exec): its AST ends or moves it */
+-	(void)ml_set_interrupts_enabled(TRUE);
+ 	delay(1000);
+ }
+ 

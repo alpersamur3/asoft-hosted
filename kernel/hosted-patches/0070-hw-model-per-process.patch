@@ -1,0 +1,39 @@
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c	2026-11-15 18:00:08.584222279 +0300
++++ b/bsd/kern/kern_mib.c	2026-11-15 18:00:08.584222279 +0300
+@@ -588,6 +588,35 @@
+ 			return EINVAL;
+ 		}
+ 		dummy[64] = 0;
++		/* OneiOS 0070: asoft-hw-model=BOARD asoft-hw-model-for=NAME[,NAME...]|* answers hw.model with BOARD for those
++		 * processes (as proc_best_name gives them). MobileGestalt's HWModelStr is this sysctl, and CommCenter's
++		 * libTelephonyCapabilities picks the radio product from it: "oneios,xnuhost" is an unknown Telephony product
++		 * with the null factory. The name is not put into the device tree root's `compatible`, which every other
++		 * reader (IOKit matching, the platform expert) keeps as it is: with the board name there the root mount
++		 * stalled on the S25 (2026-11-15). Off without both arguments. */
++		{
++			char board[32], names[128];
++			if (req->p != kernproc && PE_parse_boot_arg_str("asoft-hw-model", board, sizeof(board)) &&
++			    PE_parse_boot_arg_str("asoft-hw-model-for", names, sizeof(names))) {
++				const char *name = proc_best_name(req->p);
++				size_t length = strlen(name);
++				if (names[0] == '*' && names[1] == '\0') {   /* every user process: MobileGestalt's cache is shared */
++					strlcpy(dummy, board, 64);
++					names[0] = '\0';
++				}
++				for (const char *entry = names; *entry != '\0';) {
++					size_t entry_length = 0;
++					while (entry[entry_length] != '\0' && entry[entry_length] != ',') {
++						entry_length++;
++					}
++					if (entry_length == length && strncmp(entry, name, length) == 0) {
++						strlcpy(dummy, board, 64);
++						break;
++					}
++					entry += entry_length + (entry[entry_length] == ',');
++				}
++			}
++		}
+ 		return SYSCTL_OUT(req, dummy, strlen(dummy) + 1);
+ #endif
+ 	case HW_USERMEM:

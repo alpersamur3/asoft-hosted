@@ -1,0 +1,416 @@
+asoft hosted 0176 (the other sessions' 0182; visionOS hosted kernel k17): 16 KiB VM pages over the 4 KiB page tables
+(boot argument asoft-vm-16k=1, default 0: nothing changes).
+
+Ported from 0182-asoft-vm-16k.patch (iOS 27 24A446, inside the native-speed session's kernel-5570566-combo2.diff). The
+code and its comments are that patch's, comments keep its number; every hunk applied with identical context, only the
+line numbers in hosted_pmap.h differ (-3 and -7). It needs no other patch of that diff (not 0180, 0181, 0190).
+
+UniXNU runs XNU with 4 KiB pages because non-Apple SoCs have a 4 KiB hardware granule. In the hosted kernel no hardware
+walks XNU's tables, and Apple's binaries, shared cache and signatures are laid out in 16 KiB pages. XNU's pmap still has
+the code of Apple's 4 KiB devices with more than 1 GiB of RAM: a VM page of four entries (PAGE_RATIO 4, write_pte_fast).
+native-4k-user-abi.patch switches that off in four places; with the boot argument they follow PAGE_SHIFT again.
+hosted_user_fill then maps the whole VM page at one fault (fill_run.h).
+
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -801,7 +801,7 @@ load_machfile(
+ #if defined(__arm64__)
+ 	if (result->is_64bit_addr) {
+ #if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-		vm_map_pageshift = FOURK_PAGE_SHIFT;
++		vm_map_pageshift = PAGE_SHIFT;          /* asoft hosted 0182: 4 KiB, or 16 KiB with asoft-vm-16k=1 */
+ #else
+ 		/* enforce 16KB alignment of VM map entries */
+ 		vm_map_pageshift = SIXTEENK_PAGE_SHIFT;
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -560,6 +560,16 @@ arm_init(
+ 		/* Native non-Apple 4K builds expose the hardware page size at any RAM size. */
+ #if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+ 		PAGE_SHIFT_CONST = ARM_PGSHIFT;
++#if XNU_HOSTED
++		/*
++		 * asoft hosted 0182: asoft-vm-16k=1 (default 0): the VM's page is 16 KiB, four entries of the 4 KiB tables, as
++		 * Apple's own 4 KiB kernels had above 1 GiB of RAM (PAGE_RATIO 4 in pmap.c). No hardware walks these tables here.
++		 */
++		uint32_t asoft_vm_16k = 0;
++		if (PE_parse_boot_argn("asoft-vm-16k", &asoft_vm_16k, sizeof(asoft_vm_16k)) && asoft_vm_16k == 1) {
++			PAGE_SHIFT_CONST = PAGE_MAX_SHIFT;
++		}
++#endif /* XNU_HOSTED */
+ #else
+ 		/*
+ 		 * Select the advertised kernel page size.
+@@ -582,7 +592,7 @@ arm_init(
+ #endif
+ 
+ #if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-		page_shift_user32 = ARM_PGSHIFT;
++		page_shift_user32 = PAGE_SHIFT_CONST;   /* asoft hosted 0182: was ARM_PGSHIFT, the same without asoft-vm-16k */
+ #else
+ 		/* 32-bit apps always see 16KB page size */
+ 		page_shift_user32 = PAGE_MAX_SHIFT;
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -155,8 +155,8 @@ commpage_populate(void)
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift_user32;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift_user32;
+ #if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
+-	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
++	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) PAGE_SHIFT;   /* asoft hosted 0182 */
++	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) PAGE_SHIFT;
+ #else
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) SIXTEENK_PAGE_SHIFT;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) SIXTEENK_PAGE_SHIFT;
+--- /dev/null
++++ b/osfmk/arm64/hosted/fill_run.h
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: MIT
++// One fault, one host map of up to one VM page (asoft-fill-16k). The hosted pmap keeps XNU's page tables with 4 KiB entries; when XNU's
++// memory manager uses 16 KiB pages, a VM page is four entries in a row whose frames are in a row too. A fault on any of the four may then
++// map all of them with one task_map. This is the rule for how far it may go. Freestanding: the hosted kernel (hosted_pmap.h) and the
++// test kernel (tests/testkernel_p16k.h) compile the same text.
++//
++// The run is the longest stretch of entries around the fault, inside the `span`-aligned window, where every entry
++//   - allows access right now (the walk returns prot 0 for an invalid entry and for one that waits for its reference fault),
++//   - has exactly the faulting entry's protection, and
++//   - names the frame that follows its neighbour's.
++// So an entry with another protection, a frame of its own (a copied part) or no right at all ends the run and is left to its own
++// fault. A TLB may hold any entry the tables allow, so mapping more than the page that faulted needs no new flush rule, as long as the
++// caller holds what a flush of any of these entries waits for (the pmap's TLB word), and the flush covers every entry that changed.
++#ifndef XH_FILL_RUN_H
++#define XH_FILL_RUN_H
++#include <stdint.h>
++
++#define XH_FILL_PAGE 4096ull
++
++typedef struct { uint64_t pa; uint32_t prot; } xh_fill_entry;
++typedef struct { uint64_t va, pa, size; uint32_t prot; } xh_fill_range;
++
++// `walk(ctx, va)` gives the entry of one 4 KiB page. `end`: nothing at or above it may be mapped (the stub's region). Returns the range to
++// map, size 0 when the faulting entry does not allow `access`. span 4096 (or less, or not a power of two) = the faulting page alone.
++static inline __attribute__((always_inline)) xh_fill_range
++xh_fill_run(xh_fill_entry (*walk)(void *ctx, uint64_t va), void *ctx, uint64_t va, uint32_t access, uint64_t span, uint64_t end)
++{
++	xh_fill_range r = { 0, 0, 0, 0 };
++
++	va &= ~(XH_FILL_PAGE - 1);
++	if (va >= end) {
++		return r;
++	}
++	const xh_fill_entry at = walk(ctx, va);
++	if (at.prot == 0 || (access & ~at.prot)) {
++		return r;
++	}
++	r.va = va;
++	r.pa = at.pa;
++	r.size = XH_FILL_PAGE;
++	r.prot = at.prot;
++	if (span <= XH_FILL_PAGE || (span & (span - 1)) != 0) {
++		return r;
++	}
++	const uint64_t base = va & ~(span - 1);
++	while (r.va > base) {
++		const xh_fill_entry e = walk(ctx, r.va - XH_FILL_PAGE);
++		if (e.prot != at.prot || e.pa + XH_FILL_PAGE != r.pa) {
++			break;
++		}
++		r.va -= XH_FILL_PAGE;
++		r.pa -= XH_FILL_PAGE;
++		r.size += XH_FILL_PAGE;
++	}
++	while (r.va + r.size < base + span && r.va + r.size < end) {
++		const xh_fill_entry e = walk(ctx, r.va + r.size);
++		if (e.prot != at.prot || e.pa != r.pa + r.size) {
++			break;
++		}
++		r.size += XH_FILL_PAGE;
++	}
++	return r;
++}
++#endif
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -150,6 +150,8 @@ hosted_nested_seen(pmap_t pmap, pmap_t n
+ 	return false;
+ }
+ 
++#include <arm64/hosted/fill_run.h>
++
+ /* 0045: where the user unmaps come from: a flush of the task's own pmap, a flush of the shared region or commpage
+  * sent to it, and the tasks such a flush skipped because they never filled in that range. */
+ static struct {
+@@ -618,10 +620,12 @@ hosted_check_page_free(ppnum_t pn)
+ 		return;
+ 	}
+ 	uint32_t page = (uint32_t)((pa - hosted_info.ram_phys) >> 12);
+-	uint8_t count = hosted_check_counts[page];
+-	if (count != 0 && count != 255) {
+-		hosted_check_stats.freed_mapped++;
+-		hosted_check_note(2, 0, 0, page, count, 0, 0, 0);
++	for (uint32_t k = 0; k < PAGE_SIZE / 4096; k++) {       /* 0182: every 4 KiB part of the VM page */
++		uint8_t count = hosted_check_counts[page + k];
++		if (count != 0 && count != 255) {
++			hosted_check_stats.freed_mapped++;
++			hosted_check_note(2, 0, 0, page + k, count, 0, 0, 0);
++		}
+ 	}
+ }
+ 
+@@ -825,6 +829,36 @@ hosted_fill_around_locked(pmap_t pmap, u
+ }
+ 
+ /*
++ * asoft hosted 0182: with 16 KiB VM pages (asoft-vm-16k=1) one fault maps the whole VM page in one task_map, as far as its four entries
++ * have one protection and frames in a row (fill_run.h, the text the test kernel runs). asoft-fill-16k=0 maps the faulting 4 KiB only.
++ */
++static TUNABLE(uint32_t, hosted_fill_16k, "asoft-fill-16k", 1);
++static uint64_t hosted_fill_wide;                       /* fills of more than 4 KiB */
++
++static inline xh_fill_entry
++hosted_fill_walk(void *pmap, uint64_t va)
++{
++	const pt_entry_t pte = hosted_walk((pmap_t)pmap, va);
++	const pmap_paddr_t pa = pte_to_pa(pte);
++	xh_fill_entry e = { pa, hosted_pte_prot(pte, true) };
++
++	if (!hosted_pa_in_window(pa) && !hosted_pa_in_gpu_pool(pa)) {
++		e.prot = 0;
++	}
++	return e;
++}
++
++static void
++hosted_vm16k_say(void)
++{
++	if (PAGE_SIZE != ARM_PGBYTES) {
++		printf("asoft-vm-16k: VM pages of %u bytes over %u-byte table entries; a fault maps %s\n", (unsigned)PAGE_SIZE,
++		    (unsigned)ARM_PGBYTES, hosted_fill_16k ? "its whole VM page (asoft-fill-16k=1)" : "4 KiB (asoft-fill-16k=0)");
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, hosted_vm16k_say);
++
++/*
+  * A user fault at va in pmap: fill it from the tables if they allow `access`. Thread context, no locks held.
+  * The pmap's lock keeps its table pages while they are walked.
+  */
+@@ -840,6 +874,25 @@ hosted_user_fill(pmap_t pmap, uint64_t v
+ 	hosted_check_prepare(pmap, va);
+ 	pmap_lock(pmap, PMAP_LOCK_SHARED);
+ 	uint32_t old = hosted_utlb_lock(pmap);
++	if (PAGE_SIZE != ARM_PGBYTES && hosted_fill_16k) {
++		/* 0182. Every changed entry of a VM page is flushed over the whole VM page (PAGE_RATIO in pmap.c), under this word. */
++		const xh_fill_range r = pmap->hosted_task == 0 ? (xh_fill_range){ 0, 0, 0, 0 } :
++		    xh_fill_run(hosted_fill_walk, pmap, va, access, PAGE_SIZE, hosted_info.user_va_limit);
++		if (r.size != 0) {
++			hosted_nested_mark(pmap, r.va);         /* one 32 MiB block: the run is inside one VM page */
++			filled = HPC(task_map, pmap->hosted_task, r.va, r.size, r.prot, r.pa) == 0;
++			os_atomic_add(&hosted_pmap_stats.user_maps, filled, relaxed);
++			os_atomic_add(&hosted_fill_wide, filled && r.size > ARM_PGBYTES, relaxed);
++			for (uint64_t at = 0; filled && hosted_check_on && at < r.size; at += ARM_PGBYTES) {
++				if (hosted_pa_in_window(r.pa + at)) {
++					hosted_check_filled(pmap, r.va + at, r.pa + at, r.prot);
++				}
++			}
++		}
++		hosted_utlb_unlock(pmap, old);
++		pmap_unlock(pmap, PMAP_LOCK_SHARED);
++		return filled;
++	}
+ 	pt_entry_t pte = hosted_walk(pmap, va);
+ 	uint32_t prot = hosted_pte_prot(pte, true);
+ 	if (prot != 0 && !(access & ~prot) && (hosted_pa_in_window(pte_to_pa(pte)) || hosted_pa_in_gpu_pool(pte_to_pa(pte))) &&
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -989,6 +989,156 @@ hosted_selftest_user(vm_map_t map, uint6
+ 	kfree_type(arm_context_t, context);
+ }
+ 
++/*
++ * asoft hosted 0182: the VM's own page work under a user thread, with whatever page size the kernel has. The counts show what
++ * asoft-vm-16k=1 changes (a quarter of the faults where every 4 KiB is touched); the checks are the same for both sizes.
++ */
++struct hosted_selftest_run {
++	uint64_t twin, code;
++	arm_context_t *context;
++	int faults;             /* traps the kernel had to answer in the last run */
++	uint64_t refused;       /* the address vm_fault did not allow, or 0 */
++};
++
++/* The program at `offset`: x0 = va, x1 = a value, x2 = stride, x3 = count. True when it reached its svc; x5 is then the loads' sum. */
++static bool
++hosted_selftest_loop(vm_map_t map, struct hosted_selftest_run *r, uint64_t offset, uint64_t va, uint64_t value, uint64_t stride, uint64_t count)
++{
++	arm_saved_state64_t *ss = &r->context->ss.ss_64;
++	struct xh_trap trap;
++
++	r->context->ss.ash.flavor = ARM_SAVED_STATE64;
++	r->context->ss.ash.count = ARM_SAVED_STATE64_COUNT;
++	r->context->ns.nsh.flavor = ARM_NEON_SAVED_STATE64;
++	r->context->ns.nsh.count = ARM_NEON_SAVED_STATE64_COUNT;
++	ss->pc = r->code + offset;
++	ss->x[0] = va;
++	ss->x[1] = value;
++	ss->x[2] = stride;
++	ss->x[3] = count;
++	ss->x[5] = 0;
++	ss->cpsr = PSR64_USER64_DEFAULT;
++	uint32_t old = hosted_irq_mask();
++#if defined(HAS_APPLE_PAC)
++	ml_sign_thread_state(&r->context->ss, ss->pc, ss->cpsr, ss->lr, ss->x[16], ss->x[17]);
++#endif
++	hosted_irq_restore(old);
++	r->faults = 0;
++	r->refused = 0;
++	for (int step = 0; step < 20000; step++) {
++		old = hosted_irq_mask();
++		int64_t rc = hosted_user_enter(r->twin, r->context, 0, false, &trap);
++		hosted_irq_restore(old);
++		if (rc != 0) {
++			return false;
++		}
++		if (trap.kind == XH_TRAP_INTERRUPT) {
++			hosted_selftest_quiet_line();
++			continue;
++		}
++		if (trap.kind != XH_TRAP_FAULT) {
++			return trap.kind == XH_TRAP_SYSCALL;
++		}
++		const uint32_t access = hosted_trap_access(&trap, ss->pc);
++		const vm_prot_t prot = (access & XH_PROT_EXEC) ? (VM_PROT_READ | VM_PROT_EXECUTE) :
++		    (access & XH_PROT_WRITE) ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
++		r->faults++;
++		if (hosted_user_fill(map->pmap, ss->far, access)) {
++			continue;
++		}
++		if (vm_fault(map, ss->far, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) != KERN_SUCCESS) {
++			r->refused = ss->far;
++			return false;
++		}
++		(void)hosted_user_fill(map->pmap, ss->far, access);    /* the refill of the way back (hosted_user_loop) */
++	}
++	return false;
++}
++
++static void
++hosted_selftest_pages(vm_map_t map)
++{
++	extern unsigned hosted_check_audit(pmap_t pmap, const char *why);
++	static uint32_t program[] = {
++		0xf9000001, 0x8b020000, 0xf1000463, 0x54ffffa1, 0xd4001001, 0, 0, 0,            /* str x1,[x0]; add x0,x0,x2; subs x3; b.ne; svc */
++		0xf9400004, 0x8b0400a5, 0x8b020000, 0xf1000463, 0x54ffff81, 0xd4001001,         /* ldr x4,[x0]; add x5,x5,x4; ... */
++	};
++	const uint64_t STORE = 0, LOAD = 32, size = 1024 * 1024, n = size / 4096, parts = PAGE_SIZE / 4096;
++	struct hosted_selftest_run r = { 0 };
++	mach_vm_offset_t code = 0, data = 0;
++	vm_map_address_t copy_at = 0;
++	vm_map_copy_t copy = VM_MAP_COPY_NULL;
++
++	kern_return_t kr = mach_vm_allocate_kernel(map, (mach_vm_offset_ut *)&code, PAGE_SIZE, VM_MAP_KERNEL_FLAGS_ANYWHERE());
++	kr = kr != KERN_SUCCESS ? kr : mach_vm_allocate_kernel(map, (mach_vm_offset_ut *)&data, size, VM_MAP_KERNEL_FLAGS_ANYWHERE());
++	(void)hosted_text_fixup(program, sizeof(program));
++	vm_map_switch_context_t sw = vm_map_switch_to(map);
++	int err = kr != KERN_SUCCESS ? EFAULT : copyout(program, code, sizeof(program));
++	vm_map_switch_back(sw);
++	kr = err ? KERN_FAILURE : mach_vm_protect(map, code, PAGE_SIZE, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
++	r.code = code;
++	r.twin = hosted_twin_make(map->pmap);
++	hosted_selftest_check(kr == KERN_SUCCESS && r.twin != 0, "pages: a program and 1 MiB of anonymous memory");
++	if (kr != KERN_SUCCESS || r.twin == 0) {
++		return;
++	}
++	r.context = kalloc_type(arm_context_t, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	hosted_selftest_quiet_line();
++	(void)hosted_selftest_loop(map, &r, LOAD, data, 0, 0, 1);                       /* the program's own page is in */
++	(void)mach_vm_deallocate(map, data, size);
++	data = 0;
++	(void)mach_vm_allocate_kernel(map, (mach_vm_offset_ut *)&data, size, VM_MAP_KERNEL_FLAGS_ANYWHERE());
++
++	bool ok = hosted_selftest_loop(map, &r, STORE, data, 7, 4096, n);
++	printf("hosted selftest: pages: %u-byte VM pages: %llu stores 4 KiB apart, %d faults\n", (unsigned)PAGE_SIZE, n, r.faults);
++	hosted_selftest_check(ok && r.faults == (int)(n / parts), "pages: first touch of every 4 KiB: one fault for each VM page");
++	ok = hosted_selftest_loop(map, &r, LOAD, data, 0, 4096, n);
++	hosted_selftest_check(ok && r.faults == 0 && r.context->ss.ss_64.x[5] == 7 * n, "pages: read back with no fault, every part has its own word");
++
++	/* What the pageout daemon does to a page it may steal: every mapping of it goes (pmap_disconnect), then it is wanted again. */
++	for (uint64_t at = 0; at < size; at += PAGE_SIZE) {
++		ppnum_t pn = pmap_find_phys(map->pmap, data + at);
++		if (pn != 0) {
++			(void)pmap_disconnect(pn);
++		}
++	}
++	ok = hosted_selftest_loop(map, &r, LOAD, data, 0, 4096, n);
++	printf("hosted selftest: pages: disconnected and read again: %d faults\n", r.faults);
++	hosted_selftest_check(ok && r.faults == (int)(n / parts) && r.context->ss.ss_64.x[5] == 7 * n, "pages: disconnected pages come back with their data");
++
++	/* Copy on write, by the VM's own copy: the source is written afterwards, the copy keeps the old words. */
++	kr = vm_map_copyin(map, data, size, FALSE, &copy);
++	kr = kr != KERN_SUCCESS ? kr : vm_map_copyout(map, (vm_map_address_t *)&copy_at, copy);
++	ok = kr == KERN_SUCCESS && hosted_selftest_loop(map, &r, LOAD, copy_at, 0, 4096, n) && r.context->ss.ss_64.x[5] == 7 * n;
++	ok = ok && hosted_selftest_loop(map, &r, STORE, data + 4096, 9, 16384, n / 4);          /* the second 4 KiB of every 16 KiB */
++	printf("hosted selftest: pages: copy on write: %d faults for %llu stores\n", r.faults, n / 4);
++	ok = ok && hosted_selftest_loop(map, &r, LOAD, data, 0, 4096, n) && r.context->ss.ss_64.x[5] == 7 * n + 2 * (n / 4);
++	hosted_selftest_check(ok, "pages: copy on write: the writer sees its stores and the words beside them");
++	ok = kr == KERN_SUCCESS && hosted_selftest_loop(map, &r, LOAD, copy_at, 0, 4096, n) && r.context->ss.ss_64.x[5] == 7 * n;
++	hosted_selftest_check(ok, "pages: copy on write: the copy keeps every old word");
++
++	/* One VM page read-only in the middle, then one gone. */
++	const uint64_t mid = data + 8 * PAGE_SIZE;
++	kr = mach_vm_protect(map, mid, PAGE_SIZE, FALSE, VM_PROT_READ);
++	ok = hosted_selftest_loop(map, &r, STORE, mid + PAGE_SIZE - 4096, 1, 4096, 1);
++	hosted_selftest_check(kr == KERN_SUCCESS && !ok && r.refused == mid + PAGE_SIZE - 4096, "pages: a store to the last part of a read-only page is refused");
++	ok = hosted_selftest_loop(map, &r, STORE, mid - 4096, 5, 4096, 1) && hosted_selftest_loop(map, &r, STORE, mid + PAGE_SIZE, 5, 4096, 1) &&
++	    hosted_selftest_loop(map, &r, LOAD, mid, 0, 4096, parts);
++	hosted_selftest_check(ok, "pages: the pages beside it stay writable, and it can be read");
++	kr = mach_vm_deallocate(map, mid, PAGE_SIZE);
++	ok = hosted_selftest_loop(map, &r, LOAD, mid + PAGE_SIZE - 4096, 0, 4096, 1);
++	hosted_selftest_check(kr == KERN_SUCCESS && !ok && r.refused == mid + PAGE_SIZE - 4096 &&
++	    hosted_selftest_loop(map, &r, LOAD, mid - 4096, 0, 4096, 1) && hosted_selftest_loop(map, &r, LOAD, mid + PAGE_SIZE, 0, 4096, 1),
++	    "pages: a deallocated page is gone, the pages beside it are not");
++	hosted_selftest_check(hosted_check_audit(map->pmap, "selftest") == 0, "pages: hosted_mapcheck: no host mapping the page table does not have");
++
++	uint32_t old = hosted_irq_mask();
++	(void)HC(thread_destroy, r.twin - 1);
++	hosted_irq_restore(old);
++	pmap_destroy(map->pmap);        /* hosted_twin_make's reference */
++	kfree_type(arm_context_t, r.context);
++}
++
+ static void
+ hosted_selftest(void)
+ {
+@@ -1009,8 +1159,12 @@ hosted_selftest(void)
+ 	if (kr != KERN_SUCCESS) {
+ 		return;
+ 	}
+-	uint8_t *out = kalloc_data(span, Z_WAITOK | Z_NOFAIL);
+-	uint8_t *in = kalloc_data(span, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	uint8_t *out = kalloc_data(span, Z_WAITOK);            /* 0182: 48 KiB with 16 KiB pages: too large for Z_NOFAIL */
++	uint8_t *in = kalloc_data(span, Z_WAITOK | Z_ZERO);
++	if (out == NULL || in == NULL) {
++		printf("hosted selftest: FAIL no memory for the buffers\n");
++		return;
++	}
+ 	for (vm_size_t i = 0; i < span; i++) {
+ 		out[i] = (uint8_t)(i * 7 + 3);
+ 	}
+@@ -1074,6 +1228,7 @@ hosted_selftest(void)
+ 	hosted_selftest_check(copyin(base, in, 64) == EFAULT, "a user address in a kernel-to-kernel copyin: EFAULT");
+ 
+ 	hosted_selftest_user(map, base + 7 * PAGE_SIZE, base + 5 * PAGE_SIZE);
++	hosted_selftest_pages(map);             /* 0182 */
+ 
+ 	kfree_data(out, span);
+ 	kfree_data(in, span);
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -788,7 +788,7 @@ vm_shared_region_create(
+ #endif /* CODE_SIGNING_MONITOR */
+ 			int vm_map_pageshift = PAGE_SHIFT;
+ #if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-			vm_map_pageshift = FOURK_PAGE_SHIFT;
++			vm_map_pageshift = PAGE_SHIFT;          /* asoft hosted 0182: 4 KiB, or 16 KiB with asoft-vm-16k=1 */
+ #else
+ 			if (is_64bit ||
+ 			    page_shift_user32 == SIXTEENK_PAGE_SHIFT) {

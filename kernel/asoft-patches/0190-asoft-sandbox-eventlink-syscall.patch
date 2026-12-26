@@ -1,0 +1,132 @@
+asoft hosted 0190: unix syscall 498 of visionOS's platform processes is not put to the iPhone's sandbox profile.
+
+The kernel collection carries the iPhone's Sandbox kext (24A446). On visionOS 27.2 (S25) backboardd was ended when an
+environment (White Sands) loaded: OS_REASON_SANDBOX code 0xdd, x16 = 498, mach_eventlink_signal_wait_until. The profile
+ends the process inside mac_proc_check_syscall_unix, so 0189's way (the refusal is dropped afterwards) is too late here:
+for platform binaries the hook is not called for this one number. Other processes and other numbers go to the hook as
+before. unix_syscall (bsd/dev/arm/systemcalls.c) is its only caller on arm64. One line per process name:
+"asoft-sandbox: NAME[PID] syscall-unix 498 of a platform process, the profile is not asked (0190)".
+asoft-sandbox-allow=0 turns it off.
+496 (mach_eventlink_signal) and 497 (mach_eventlink_wait_until) are left to the profile.
+
+--- a/bsd/dev/arm/asoft_sandbox_unix.h
++++ b/bsd/dev/arm/asoft_sandbox_unix.h
+@@ -0,0 +1,51 @@
++/*
++ * ASoftware hosted (0190): which unix syscalls are not put to the platform sandbox profile. No XNU header is used here, so
++ * hosttest/test_0190.c runs this on the host.
++ */
++#ifndef _ARM_ASOFT_SANDBOX_UNIX_H_
++#define _ARM_ASOFT_SANDBOX_UNIX_H_
++
++#define ASOFT_SBX_UNIX_EVENTLINK_SIGNAL_WAIT_UNTIL  498
++
++#define ASOFT_SBX_UNIX_SEEN  64
++
++static inline int
++asoft_sbx_unix_listed(int enabled, int number, int platform)
++{
++	return enabled && platform && number == ASOFT_SBX_UNIX_EVENTLINK_SIGNAL_WAIT_UNTIL;
++}
++
++/*
++ * 1 the first time a process name is seen: for one log line. The names are kept as their FNV-1a hashes. No lock: a race at
++ * most gives a second line. With the table full no more lines are printed (the calls are still let through).
++ */
++static inline int
++asoft_sbx_unix_first(unsigned long long seen[ASOFT_SBX_UNIX_SEEN], unsigned int *count, const char *name)
++{
++	unsigned long long key = 0xcbf29ce484222325ULL;
++
++	for (const char *c = name; *c != '\0'; c++) {
++		/* __builtin: the multiplication is meant to wrap */
++		(void)__builtin_mul_overflow(key ^ (unsigned char)*c, 0x100000001b3ULL, &key);
++	}
++	key |= 1;       /* 0 is an empty slot */
++
++	const unsigned int used = __atomic_load_n(count, __ATOMIC_RELAXED);
++
++	for (unsigned int i = 0; i < used && i < ASOFT_SBX_UNIX_SEEN; i++) {
++		if (__atomic_load_n(&seen[i], __ATOMIC_RELAXED) == key) {
++			return 0;
++		}
++	}
++	if (used >= ASOFT_SBX_UNIX_SEEN) {
++		return 0;
++	}
++	const unsigned int slot = __atomic_fetch_add(count, 1, __ATOMIC_RELAXED);
++	if (slot >= ASOFT_SBX_UNIX_SEEN) {
++		return 0;
++	}
++	__atomic_store_n(&seen[slot], key, __ATOMIC_RELAXED);
++	return 1;
++}
++
++#endif /* _ARM_ASOFT_SANDBOX_UNIX_H_ */
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -662,6 +662,50 @@
+ }
+ #endif /* XNU_HOSTED */
+ 
++#if XNU_HOSTED && CONFIG_MACF
++#include "asoft_sandbox_unix.h"
++
++/*
++ * ASoftware hosted (0190): the kernel collection carries the iPhone's Sandbox profile (24A446), which refuses
++ * mach_eventlink_signal_wait_until (unix syscall 498) to visionOS's backboardd and ends the process inside the hook
++ * (OS_REASON_SANDBOX 0xdd), so dropping the refusal afterwards, as 0189 does for Mach calls, is too late. For platform
++ * binaries the profile is not asked about this one call. asoft-sandbox-allow=0 turns it off, as with 0090 and 0189.
++ */
++_Static_assert(SYS_mach_eventlink_signal_wait_until == ASOFT_SBX_UNIX_EVENTLINK_SIGNAL_WAIT_UNTIL, "498");
++
++extern int csproc_get_platform_binary(struct proc *);
++
++static int asoft_sandbox_unix_on = -1;    /* -1: the boot argument is not read yet */
++static unsigned long long asoft_sbx_unix_seen[ASOFT_SBX_UNIX_SEEN];
++static unsigned int asoft_sbx_unix_seen_count;
++
++/* 1: the hook is not to be called. Called with no lock held. */
++static int
++asoft_sandbox_skip_unix(struct proc *p, int number)
++{
++	/* the number first: csproc_get_platform_binary takes the text vnode's spin lock, so it is only asked for this call */
++	if (!asoft_sbx_unix_listed(1, number, 1)) {
++		return 0;
++	}
++	if (asoft_sandbox_unix_on < 0) {
++		int on = 1;
++		if (!PE_parse_boot_argn("asoft-sandbox-allow", &on, sizeof(on))) {
++			on = 1;
++		}
++		asoft_sandbox_unix_on = on != 0;
++	}
++	if (!asoft_sbx_unix_listed(asoft_sandbox_unix_on, number, csproc_get_platform_binary(p) != 0)) {
++		return 0;
++	}
++	const char *name = proc_best_name(p);
++	if (asoft_sbx_unix_first(asoft_sbx_unix_seen, &asoft_sbx_unix_seen_count, name)) {
++		printf("asoft-sandbox: %s[%d] syscall-unix %d of a platform process, the profile is not asked (0190)\n", name,
++		    proc_pid(p), number);
++	}
++	return 1;
++}
++#endif /* XNU_HOSTED && CONFIG_MACF */
++
+ static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
+ static int      arm_get_u32_syscall_args(uthread_t, arm_saved_state32_t *, const struct sysent *);
+ static void     arm_prepare_u32_syscall_return(const struct sysent *, arm_saved_state_t *, uthread_t, int);
+@@ -776,7 +820,12 @@
+ 	    pid, proc->p_comm, thread_tid(current_thread()));
+ 
+ #if CONFIG_MACF
+-	if (__improbable(proc_syscall_filter_mask(proc) != NULL && !bitstr_test(proc_syscall_filter_mask(proc), syscode))) {
++	if (__improbable(proc_syscall_filter_mask(proc) != NULL && !bitstr_test(proc_syscall_filter_mask(proc), syscode))
++#if XNU_HOSTED
++	    /* ASoftware hosted (0190): see asoft_sandbox_skip_unix */
++	    && !asoft_sandbox_skip_unix(proc, syscode)
++#endif
++	    ) {
+ 		error = mac_proc_check_syscall_unix(proc, syscode);
+ 		if (error) {
+ 			goto skip_syscall;

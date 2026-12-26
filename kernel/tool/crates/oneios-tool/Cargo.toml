@@ -1,0 +1,22 @@
+[package]
+name = "oneios-tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "oneios-tool"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+oneios-sym.workspace = true
+oneios-ksym.workspace = true
+oneios-log.workspace = true
+oneios-image.workspace = true
+oneios-prelink.workspace = true
+oneios-kernel.workspace = true
+oneios-ioslog.workspace = true
+oneios-phone.workspace = true
+oneios-package.workspace = true
+oneios-testkit.workspace = true

@@ -1,0 +1,251 @@
+# 0089 (ours): LaunchServices' database is kept only when the file nodes (fsid, file ID) of the apps of /Applications are
+# the last boot's (/private/var/db/asoft-ls-nodes). 0043 kept it by the app names alone; /Applications is a bindfs union whose
+# fsid follows the boot's mount count, so the kept database held stale nodes and CommCenter could not name Settings
+# (bundleRecordForAuditToken -9499): Settings > Cellular greyed every app. asoft-ls-nodes=0 restores 0043's test.
+diff -urN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-07 17:50:35.541290000 +0300
++++ b/bsd/kern/kern_exec.c	2026-12-07 17:52:22.402338200 +0300
+@@ -10199,6 +10199,149 @@
+ 	}
+ }
+ #endif /* XNU_HOSTED */
++#if XNU_HOSTED
++/*
++ * asoft (0089): LaunchServices keys a bundle by its file node, (fsid, fileid). The fsid of /Applications, a bindfs union,
++ * comes from the boot's mount counter, so it can change when the set or the order of mounts changes (another kernel kit,
++ * another start mode). 0043 kept a database by the app names in it alone, so a kept database held stale nodes. Then
++ * CommCenter could not name Settings (LSBundleRecord bundleRecordForAuditToken: -9499), and Settings > Cellular showed every
++ * app switch off and greyed. Now the database is kept only when the nodes of the apps are the same as at the last boot.
++ * The fingerprint of the nodes is kept in /private/var/db/asoft-ls-nodes, one line:
++ *   v1 FINGERPRINT(16 hex) COUNT PREFERENCES_FSID PREFERENCES_FILEID WEATHER_FSID WEATHER_FILEID
++ *   asoft-ls-nodes=0 restores 0043's test (names only); the default is 1
++ * One line per container: asoft-ls-nodes: CONTAINER: nodes CUR (stored OLD|none): same|changed -> kept|dropped
++ * One summary line per boot: asoft-ls-nodes: N of M apps, nodes ...; write status E
++ */
++struct asoft_ls_node_print {
++	uint64_t fingerprint;
++	unsigned found;          /* apps whose lookup and getattr worked */
++	uint32_t pref_fsid;
++	uint64_t pref_fileid;
++	uint32_t weather_fsid;
++	uint64_t weather_fileid;
++};
++
++static uint64_t
++asoft_ls_fnv(uint64_t hash, const void *data, size_t length)
++{
++	const uint8_t *bytes = data;
++	for (size_t i = 0; i < length; i++) {
++		hash ^= bytes[i];
++		hash *= 0x100000001b3ULL;
++	}
++	return hash;
++}
++
++static uint64_t
++asoft_ls_fnv_u64(uint64_t hash, uint64_t value, unsigned bytes)
++{
++	for (unsigned i = 0; i < bytes; i++) {
++		uint8_t byte = (uint8_t)(value >> (8 * i));
++		hash = asoft_ls_fnv(hash, &byte, 1);
++	}
++	return hash;
++}
++
++/* The fingerprint of the nodes of the apps in the list: the sum of one hash per app, so the order does not matter. */
++static void
++asoft_ls_nodes(struct oneios_ls_apps *apps, struct asoft_ls_node_print *out, vfs_context_t ctx)
++{
++	bzero(out, sizeof(*out));
++	for (unsigned i = 0; i < apps->count; i++) {
++		char path[96];
++		size_t length = strlen(apps->name[i]);
++		uint64_t hash = asoft_ls_fnv(0xcbf29ce484222325ULL, apps->name[i], length);
++		uint32_t fsid = 0;
++		uint64_t fileid = 0;
++		vnode_t vp = NULLVP;
++		snprintf(path, sizeof(path), "/Applications/%s", apps->name[i]);
++		if (vnode_lookup(path, 0, &vp, ctx) == 0) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_WANTED(&va, va_fsid);
++			VATTR_WANTED(&va, va_fsid64);
++			VATTR_WANTED(&va, va_fileid);
++			if (vnode_getattr(vp, &va, ctx) == 0) {
++				uint32_t fsid64_0 = 0, fsid64_1 = 0;
++				fileid = VATTR_IS_SUPPORTED(&va, va_fileid) ? (uint64_t)va.va_fileid : 0;
++				fsid = VATTR_IS_SUPPORTED(&va, va_fsid) ? (uint32_t)va.va_fsid : 0;
++				if (VATTR_IS_SUPPORTED(&va, va_fsid64)) {
++					fsid64_0 = (uint32_t)va.va_fsid64.val[0];
++					fsid64_1 = (uint32_t)va.va_fsid64.val[1];
++				}
++				hash = asoft_ls_fnv_u64(hash, fileid, 8);
++				hash = asoft_ls_fnv_u64(hash, fsid, 4);
++				hash = asoft_ls_fnv_u64(hash, fsid64_0, 4);
++				hash = asoft_ls_fnv_u64(hash, fsid64_1, 4);
++				out->found++;
++			}
++			vnode_put(vp);
++		}
++		out->fingerprint += hash;
++		if (!strcmp(apps->name[i], "Preferences.app")) {
++			out->pref_fsid = fsid;
++			out->pref_fileid = fileid;
++		} else if (!strcmp(apps->name[i], "Weather.app")) {
++			out->weather_fsid = fsid;
++			out->weather_fileid = fileid;
++		}
++	}
++}
++
++/* The stored line (128 bytes, no newline) and its fingerprint; false when the file is missing or does not parse. */
++static bool
++asoft_ls_nodes_read(const char *path, char *line, uint64_t *fingerprint, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	off_t size = -1;
++	bool good = false;
++	line[0] = 0;
++	*fingerprint = 0;
++	if (vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx)) {
++		return false;
++	}
++	(void)vnode_size(vp, &size, ctx);
++	if (size > 0) {
++		int length = size < 127 ? (int)size : 127, resid = 0;
++		if (vn_rdwr(UIO_READ, vp, (caddr_t)line, length, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx)) == 0 && resid == 0) {
++			line[length] = 0;
++		} else {
++			line[0] = 0;
++		}
++	}
++	vnode_close(vp, FREAD, ctx);
++	for (size_t i = 0; line[i]; i++) {
++		if (line[i] == '\n' || line[i] == '\r') {
++			line[i] = 0;
++			break;
++		}
++	}
++	if (line[0] == 'v' && line[1] == '1' && line[2] == ' ') {
++		uint64_t value = 0;
++		unsigned digits = 0;
++		for (; digits < 16; digits++) {
++			char c = line[3 + digits];
++			unsigned nibble;
++			if (c >= '0' && c <= '9') {
++				nibble = (unsigned)(c - '0');
++			} else if (c >= 'a' && c <= 'f') {
++				nibble = (unsigned)(c - 'a') + 10;
++			} else if (c >= 'A' && c <= 'F') {
++				nibble = (unsigned)(c - 'A') + 10;
++			} else {
++				break;
++			}
++			value = (value << 4) | nibble;
++		}
++		if (digits == 16 && (line[19] == ' ' || line[19] == 0)) {
++			*fingerprint = value;
++			good = true;
++		}
++	}
++	return good;
++}
++#endif /* XNU_HOSTED */
+ static void
+ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ {
+@@ -10222,10 +10365,38 @@
+ 	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
+ 	char *path = kalloc_data(256, Z_WAITOK);
+ 	int removed = 0, looked = 0;
++#if XNU_HOSTED
++	/* 0089: the nodes of the apps now, and those stored at the last boot */
++	static const char nodes_path[] = "/private/var/db/asoft-ls-nodes";
++	uint32_t nodes_on = 1;
++	bool nodes_have = false, stored_ok = false;
++	struct oneios_ls_apps *nodes_apps = NULL;
++	struct asoft_ls_node_print nodes_now;
++	char *stored_line = NULL;
++	uint64_t stored_fp = 0;
++	char stored_text[20] = "none";
++	bzero(&nodes_now, sizeof(nodes_now));
++#endif
+ 	if (!containers || !files || !path) {
+ 		native_ls_store_status = -ENOMEM;
+ 		goto done;
+ 	}
++#if XNU_HOSTED
++	(void)PE_parse_boot_argn("asoft-ls-nodes", &nodes_on, sizeof(nodes_on));
++	if (nodes_on != 0) {
++		nodes_apps = kalloc_data(sizeof(struct oneios_ls_apps), Z_WAITOK | Z_ZERO);
++		stored_line = kalloc_data(128, Z_WAITOK | Z_ZERO);
++		if (nodes_apps != NULL && stored_line != NULL) {
++			oneios_ls_apps_list(nodes_apps);
++			asoft_ls_nodes(nodes_apps, &nodes_now, ctx);
++			stored_ok = asoft_ls_nodes_read(nodes_path, stored_line, &stored_fp, ctx);
++			if (stored_ok) {
++				snprintf(stored_text, sizeof(stored_text), "%016llx", (unsigned long long)stored_fp);
++			}
++			nodes_have = true;
++		}
++	}
++#endif
+ 	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
+ 		unsigned count = 0;
+ 		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
+@@ -10267,10 +10438,21 @@
+ 					named = oneios_ls_apps_named(apps, path, &size, ctx);
+ 					keep = apps->count != 0 && named == (int)apps->count;
+ 				}
++				/* 0089: the names are all there; the database stays only if the nodes are the same as at the last boot */
++				bool nodes_checked = apps != NULL && keep && nodes_have;
++				bool nodes_same = stored_ok && stored_fp == nodes_now.fingerprint;
++				if (nodes_checked) {
++					keep = nodes_same;
++				}
+ 				printf("oneios-ls: %s/%s: %lld bytes, names %d of %u apps of /Applications: %s\n", containers[i], files[largest_file],
+ 				    (long long)largest, named, apps != NULL ? apps->count : 0,
+ 				    keep ? (keep_mode == 1 ? "kept (oneios-ls-keep=1)" : "kept") :
+ 				    keep_mode == 2 ? "dropped (lsd rebuilds it and registers every app again)" : "dropped");
++				if (nodes_checked) {
++					printf("asoft-ls-nodes: %s: nodes %016llx (stored %s): %s -> %s\n", containers[i],
++					    (unsigned long long)nodes_now.fingerprint, stored_text,
++					    nodes_same ? "same" : "changed", keep ? "kept" : "dropped");
++				}
+ 				if (apps != NULL) {
+ 					kfree_data(apps, sizeof(struct oneios_ls_apps));
+ 				}
+@@ -10289,8 +10471,32 @@
+ 			}
+ 		}
+ 	}
++#if XNU_HOSTED
++	if (nodes_have) {
++		/* 0089: the nodes lsd registers from now on (also a first boot that has no database yet) */
++		char text[128];
++		int length = snprintf(text, sizeof(text), "v1 %016llx %u %x %llx %x %llx\n", (unsigned long long)nodes_now.fingerprint,
++		    nodes_now.found, nodes_now.pref_fsid, (unsigned long long)nodes_now.pref_fileid, nodes_now.weather_fsid,
++		    (unsigned long long)nodes_now.weather_fileid);
++		int write_error = native_gpu_addon_write(nodes_path, (const uint8_t *)text, length > 0 && length < (int)sizeof(text) ?
++		    (uint64_t)length : 0, 0644, ctx);
++		printf("asoft-ls-nodes: %u of %u apps, nodes %016llx (stored %s): %s; Preferences.app fsid 0x%x file 0x%llx "
++		    "(stored line: %s); Weather.app fsid 0x%x file 0x%llx; write status %d\n", nodes_now.found, nodes_apps->count,
++		    (unsigned long long)nodes_now.fingerprint, stored_text, stored_ok && stored_fp == nodes_now.fingerprint ? "same" : "changed",
++		    nodes_now.pref_fsid, (unsigned long long)nodes_now.pref_fileid, stored_line[0] ? stored_line : "none",
++		    nodes_now.weather_fsid, (unsigned long long)nodes_now.weather_fileid, write_error);
++	}
++#endif
+ 	native_ls_store_status = removed * 1000 + looked;
+ done:
++#if XNU_HOSTED
++	if (nodes_apps) {
++		kfree_data(nodes_apps, sizeof(struct oneios_ls_apps));
++	}
++	if (stored_line) {
++		kfree_data(stored_line, 128);
++	}
++#endif
+ 	if (containers) {
+ 		kfree_data(containers, 128 * 64);
+ 	}

@@ -1,0 +1,22 @@
+--- /root/work/oneios/scripts/ios/ios-ld	2026-11-13 11:49:17.455954707 +0300
++++ scripts/ios/ios-ld	2026-12-06 23:15:18.116072999 +0300
+@@ -12,6 +12,19 @@
+ # LC_DYLD_INFO opcodes unless told. Not for a relocatable link (-r).
+ for a in "$@"; do [ "$a" = -r ] && chains=no; done
+ [ "${chains:-}" = no ] || set -- -fixup_chains "$@"
++# IOS_LINK_SDK (optional): the sdk version written into LC_BUILD_VERSION, in place of the one clang read from the
++# SDK's SDKSettings.json. For a build whose headers come from another SDK than the one a reference build used
++# (userland/metal/build-linux.sh: MacOSX27.2.sdk headers, reference built with iPhoneOS26.5.sdk), so that the
++# loader-visible "linked against SDK" value of the image stays what the reference had.
++if [ -n "${IOS_LINK_SDK:-}" ]; then
++  count=0
++  for a in "$@"; do
++    shift
++    case $count in 3) a=$IOS_LINK_SDK; count=0 ;; 1|2) count=$((count + 1)) ;; esac
++    [ "$a" = -platform_version ] && count=1
++    set -- "$@" "$a"
++  done
++fi
+ if [ -f "$IOS_TBD/usr/lib/libSystem.B.tbd" ]; then
+   exec "$IOS_LD" -syslibroot "$IOS_TBD" "$@"
+ fi

@@ -1,0 +1,6 @@
+/tools/
+/kernel/patches/oneios-hosted
+/drivers
+/runtime
+out/
+target/

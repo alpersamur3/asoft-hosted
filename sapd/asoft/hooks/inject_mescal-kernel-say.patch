@@ -1,0 +1,42 @@
+--- a/inject_mescal.m
++++ b/inject_mescal.m
+@@ -36,6 +36,13 @@
+ #include <sys/socket.h>
+ #include <sys/time.h>
+ 
++/*
++ * The kernel (hosted patch 0083) prints a line sent here as "asoft-sapd-hook:" for the gated store daemons only. It is
++ * answered ahead of the sandbox check, so the line is visible even when /dev/console and loopback are closed. In any
++ * other process the call fails with ENOPOLICY, which is harmless.
++ */
++extern int __mac_syscall(const char *policy, int call, void *arg);
++
+ #define SAPD_URL "http://127.0.0.1:8099/sign"   /* sapd runs on the phone itself (tools/sapd, rc.jobs); no host */
+ 
+ static bool ours;
+@@ -89,11 +96,13 @@
+ 	char line[320];
+ 	va_list ap;
+ 	int n, fd;
++	const int saved_errno = errno;
+ 
+ 	va_start(ap, format);
+ 	n = vsnprintf(line, sizeof(line), format, ap);
+ 	va_end(ap);
+ 	if (n < 0) {
++		errno = saved_errno;
+ 		return;
+ 	}
+ 	if (n > (int)sizeof(line) - 1) {
+@@ -105,7 +114,11 @@
+ 		close(fd);
+ 	}
+ 	write(2, line, (size_t)n);
++	/* line[n] is inside the array (n <= 319) and vsnprintf terminated it, but make it certain for the kernel */
++	line[n] = '\0';
++	(void)__mac_syscall("asoft", 1, (void *)line);
+ 	report_append(line, n);
++	errno = saved_errno;
+ }
+ 
+ /* POST the bytes to sapd and wait for the signature; a straight line, so it blocks on the reply */

@@ -1,0 +1,115 @@
+asoft hosted 0192: mlock and munlock of visionOS's platform processes are not put to the iPhone's sandbox profile.
+
+On visionOS 27.2 (S25) biometrickitd aborted about every 10 s: "Failed to mlock: Operation not permitted
+(key=pbs_rblog_service .. size=16384)", Polaris's ring buffer logger wiring its read-only shared page. The iPhone's
+biometrickitd is no Polaris client (its profile refuses every polaris name look-up, 0090), and EPERM is what a refused
+unix syscall gives. That the profile refuses mlock is read from those facts, not proven by a run: the lines below tell.
+As with 0190 the hook is not called for these numbers for platform binaries. Added for any process, once per name and
+number: a line when the profile refuses a unix syscall, and when mlock fails in the kernel.
+asoft-sandbox-allow=0 turns the skipping off.
+
+--- a/bsd/dev/arm/asoft_sandbox_unix.h
++++ b/bsd/dev/arm/asoft_sandbox_unix.h
+@@ -6,13 +6,16 @@
+ #define _ARM_ASOFT_SANDBOX_UNIX_H_
+ 
+ #define ASOFT_SBX_UNIX_EVENTLINK_SIGNAL_WAIT_UNTIL  498
++#define ASOFT_SBX_UNIX_MLOCK                        203    /* 0192 */
++#define ASOFT_SBX_UNIX_MUNLOCK                      204    /* 0192 */
+ 
+ #define ASOFT_SBX_UNIX_SEEN  64
+ 
+ static inline int
+ asoft_sbx_unix_listed(int enabled, int number, int platform)
+ {
+-	return enabled && platform && number == ASOFT_SBX_UNIX_EVENTLINK_SIGNAL_WAIT_UNTIL;
++	return enabled && platform && (number == ASOFT_SBX_UNIX_EVENTLINK_SIGNAL_WAIT_UNTIL ||
++	       number == ASOFT_SBX_UNIX_MLOCK || number == ASOFT_SBX_UNIX_MUNLOCK);
+ }
+ 
+ /*
+@@ -48,4 +51,21 @@
+ 	return 1;
+ }
+ 
++/* 0192: as asoft_sbx_unix_first, one line per process name and number. */
++static inline int
++asoft_sbx_unix_first_of(unsigned long long seen[ASOFT_SBX_UNIX_SEEN], unsigned int *count, const char *name, int number)
++{
++	char key[64];
++	unsigned int n = 0;
++
++	for (unsigned int v = (unsigned int)number, i = 0; i < 5; i++, v /= 10) {
++		key[n++] = (char)('0' + v % 10);
++	}
++	while (*name != '\0' && n < sizeof(key) - 1) {
++		key[n++] = *name++;
++	}
++	key[n] = '\0';
++	return asoft_sbx_unix_first(seen, count, key);
++}
++
+ #endif /* _ARM_ASOFT_SANDBOX_UNIX_H_ */
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -672,6 +672,7 @@
+  * binaries the profile is not asked about this one call. asoft-sandbox-allow=0 turns it off, as with 0090 and 0189.
+  */
+ _Static_assert(SYS_mach_eventlink_signal_wait_until == ASOFT_SBX_UNIX_EVENTLINK_SIGNAL_WAIT_UNTIL, "498");
++_Static_assert(SYS_mlock == ASOFT_SBX_UNIX_MLOCK && SYS_munlock == ASOFT_SBX_UNIX_MUNLOCK, "mlock, munlock (0192)");
+ 
+ extern int csproc_get_platform_binary(struct proc *);
+ 
+@@ -698,12 +699,29 @@
+ 		return 0;
+ 	}
+ 	const char *name = proc_best_name(p);
+-	if (asoft_sbx_unix_first(asoft_sbx_unix_seen, &asoft_sbx_unix_seen_count, name)) {
++	if (asoft_sbx_unix_first_of(asoft_sbx_unix_seen, &asoft_sbx_unix_seen_count, name, number)) {
+ 		printf("asoft-sandbox: %s[%d] syscall-unix %d of a platform process, the profile is not asked (0190)\n", name,
+ 		    proc_pid(p), number);
+ 	}
+ 	return 1;
+ }
++
++/*
++ * 0192: what a phone run needs when a daemon of visionOS still fails: a line, once per process name and number, for a
++ * syscall the profile refused (it stays refused) and for an mlock that failed by itself.
++ */
++static unsigned long long asoft_sbx_refused_seen[ASOFT_SBX_UNIX_SEEN];
++static unsigned int asoft_sbx_refused_count;
++
++static void
++asoft_sandbox_note_unix(struct proc *p, int number, int error, const char *what)
++{
++	const char *name = proc_best_name(p);
++
++	if (asoft_sbx_unix_first_of(asoft_sbx_refused_seen, &asoft_sbx_refused_count, name, number)) {
++		printf("asoft-sandbox: %s[%d] syscall-unix %d %s, error %d (0192)\n", name, proc_pid(p), number, what, error);
++	}
++}
+ #endif /* XNU_HOSTED && CONFIG_MACF */
+ 
+ static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
+@@ -828,6 +846,9 @@
+ 	    ) {
+ 		error = mac_proc_check_syscall_unix(proc, syscode);
+ 		if (error) {
++#if XNU_HOSTED
++			asoft_sandbox_note_unix(proc, syscode, error, "refused by the platform profile");    /* 0192 */
++#endif
+ 			goto skip_syscall;
+ 		}
+ 	}
+@@ -850,6 +871,11 @@
+ #if XNU_HOSTED
+ 	hosted_sysfail(proc, code, error, &uthread->uu_arg[0]);        /* 0034 */
+ 	hosted_calltrace(proc, callp, code, error, &uthread->uu_arg[0], &uthread->uu_rval[0]);        /* 0072 */
++#if CONFIG_MACF
++	if (__improbable(error != 0 && code == SYS_mlock)) {
++		asoft_sandbox_note_unix(proc, code, error, "(mlock) failed in the kernel");    /* 0192 */
++	}
++#endif
+ #endif
+ 
+ #if CONFIG_MACF

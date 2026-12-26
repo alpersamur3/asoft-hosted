@@ -1,0 +1,111 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-13 20:26:19.778631029 +0300
++++ b/bsd/kern/kern_exec.c	2026-12-20 17:55:03.582238517 +0300
+@@ -6931,6 +6931,85 @@
+ 	}
+ 	return 1;
+ }
++
++/*
++ * ASoftware hosted (0175, ours): the Data seed's synthetic rooms. SystemEnvironments (linked by RealityEnvironment alone) scans
++ * /System/Library/Assets/SystemEnvironments/SyntheticEnvironments for the visionOS simulator's rooms (LivingRoom, Kitchen,
++ * Museum, Day and Night), a folder the sealed OS volume does not have. When the process environment names XCODE_BUILT_PRODUCTS
++ * (read in the framework's directory-list builder, no internal-build check), the same list is made below that folder instead:
++ * <XCODE_BUILT_PRODUCTS>/System/Library/Assets/SystemEnvironments/SyntheticEnvironments. So the rooms can sit in the Data volume.
++ * No launchctl and no shell on the OS volume could set the variable for that one process, so the exec appends it, as 0082 does for
++ * DYLD_INSERT_LIBRARIES.
++ *
++ * Off unless asoft-rooms=1. asoft-rooms-procs=LEAF[,LEAF...] (default RealityEnvironment) names the executables,
++ * asoft-rooms-path=DIR the folder that holds System/Library/Assets/... (default below, under the folder RealityEnvironment's
++ * sandbox may read: com.apple.security.exception.files.absolute-path.read-only), asoft-rooms-var=NAME[,NAME] the variables that
++ * get that value (default XCODE_BUILT_PRODUCTS; SYSENV_ASSETS_PATH is the framework's other one). Every exec of such a process
++ * prints one line: asoft-rooms: RealityEnvironment gets XCODE_BUILT_PRODUCTS=...
++ */
++#define ASOFT_ROOMS_DEFAULT_PATH "/private/var/MobileAsset/PreinstalledAssetsV2/InstallWithOs/com_apple_MobileAsset_SystemEnvironmentAsset/asoft"
++#define ASOFT_ROOMS_MAX_VARS 2
++static char asoft_rooms_procs[128];
++static char asoft_rooms_env[ASOFT_ROOMS_MAX_VARS][320];
++static int asoft_rooms_count;
++static int asoft_rooms_on;
++static int asoft_rooms_ready;
++
++static void
++asoft_rooms_init(void)
++{
++	char on[16] = "", procs[sizeof(asoft_rooms_procs)] = "RealityEnvironment", path[256] = ASOFT_ROOMS_DEFAULT_PATH;
++	char vars[96] = "XCODE_BUILT_PRODUCTS";
++	char env[ASOFT_ROOMS_MAX_VARS][320] = {{0}};
++	int count = 0, enabled = 0;
++	if (PE_parse_boot_argn("asoft-rooms", on, sizeof(on)) && on[0] != '\0' && on[0] != '0') {
++		enabled = 1;
++		(void)PE_parse_boot_argn("asoft-rooms-procs", procs, sizeof(procs));
++		(void)PE_parse_boot_argn("asoft-rooms-path", path, sizeof(path));
++		(void)PE_parse_boot_argn("asoft-rooms-var", vars, sizeof(vars));
++		procs[sizeof(procs) - 1] = '\0';
++		path[sizeof(path) - 1] = '\0';
++		vars[sizeof(vars) - 1] = '\0';
++		for (char *v = vars; *v != '\0' && count < ASOFT_ROOMS_MAX_VARS;) {
++			char *end = v;
++			while (*end != '\0' && *end != ',') {
++				end++;
++			}
++			char saved = *end;
++			*end = '\0';
++			if (v != end && path[0] == '/') {
++				snprintf(env[count], sizeof(env[count]), "%s=%s", v, path);
++				count++;
++			}
++			*end = saved;
++			v = saved == ',' ? end + 1 : end;
++		}
++	}
++	if (!os_atomic_load(&asoft_rooms_ready, acquire)) {
++		memcpy(asoft_rooms_procs, procs, sizeof(procs));
++		memcpy(asoft_rooms_env, env, sizeof(env));
++		asoft_rooms_count = count;
++		asoft_rooms_on = enabled;
++		os_atomic_store(&asoft_rooms_ready, 1, release);
++	}
++}
++
++/* Is this exec one of the named processes, with asoft-rooms=1? Returns how many variables to add (0 = none). */
++static int
++asoft_rooms_target(struct image_params *imgp)
++{
++	if (!os_atomic_load(&asoft_rooms_ready, acquire)) {
++		asoft_rooms_init();
++	}
++	if (!asoft_rooms_on || asoft_rooms_count == 0) {
++		return 0;
++	}
++	const char *leaf = oneios_exec_leaf(imgp);
++	if (leaf == NULL || !oneios_list_has(asoft_rooms_procs, leaf)) {
++		return 0;
++	}
++	return asoft_rooms_count;
++}
+ #endif /* XNU_HOSTED */
+ 
+ /*
+@@ -7159,6 +7238,21 @@
+ 			printf("asoft-sapd-exec: %s[%d] exec with the hook\n", oneios_exec_leaf(imgp), ep != NULL ? proc_getpid(ep) : -1);
+ 		}
+ 	}
++
++	/* ASoftware hosted (0175, ours): the synthetic rooms' folder for the named processes (asoft-rooms=1), appended as env strings. */
++	for (int rooms = asoft_rooms_target(imgp), r = 0; r < rooms; r++) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(asoft_rooms_env[r]), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++		printf("asoft-rooms: %s gets %s\n", oneios_exec_leaf(imgp), asoft_rooms_env[r]);
++	}
+ #endif /* XNU_HOSTED */
+ 
+ 	/* Save space for envv[] NULL terminator */

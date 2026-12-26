@@ -1,0 +1,18 @@
+asoft hosted 0188: the synthetic rooms' line (0175) prints a copy of the program's name.
+
+The same as 0186, whose asoft_exec_leaf_text it uses: oneios_exec_leaf points into imgp->ip_strings, pageable kernel memory, and a printf of
+it can stop the kernel. For the kernels with 0175 (visionOS); needs 0186.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7272,7 +7272,9 @@
+ 		}
+ 		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
+-		printf("asoft-rooms: %s gets %s\n", oneios_exec_leaf(imgp), asoft_rooms_env[r]);
++		char leaf[128];
++		asoft_exec_leaf_text(leaf, sizeof(leaf), imgp);
++		printf("asoft-rooms: %s gets %s\n", leaf, asoft_rooms_env[r]);
+ 	}
+ #endif /* XNU_HOSTED */
+ 

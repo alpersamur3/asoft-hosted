@@ -1,0 +1,180 @@
+asoft hosted 0189: three Mach calls of visionOS's platform processes are not refused by the iPhone's sandbox profile.
+(The file's name is from its first form, with two.)
+
+The kernel collection carries the iPhone's Sandbox kext (24A446). On visionOS 27.2 (S25) its profile refused audiomxd
+  - "syscall-mig 164": message 3215, mach_port_extract_right (entry 164 of the kext's sorted table of message ids), which
+    CoreAnimation calls with MAKE_SEND_ONCE on its own reply port: "failed encode_port_make_once : r=53", SIGABRT;
+  - "syscall-mach 95": mk_timer_arm_leeway_trap, Polaris's timer: its source cannot be stopped, SIGABRT every 1-3 min;
+and pointeruid
+  - "syscall-mig 44": message 1000, clock_get_time, over a million times in one run. In the same kind of run pointeruid
+    used 40-65 % of a vCPU in many of the "oneios-cpu" lines. That the refusal causes that CPU use is a guess, not proven:
+    a phone run with this patch is to show it. The kernel's routine only reads a clock (osfmk/kern/clock_oldops.c).
+After the kext has refused, these three are allowed for platform binaries: 3215 only on the caller's own task port, 1000
+only on a host clock port (IKOT_CLOCK). Everything else stays refused; third-party apps keep their profile. One line per
+process and call: "asoft-sandbox: NAME[PID] mig|trap N refused by the platform profile, allowed (0189)".
+asoft-sandbox-allow=0 turns it off.
+The kext is still asked on every such call and still reports its refusal before this: only the result changes. The task's
+filter mask bit is not set to skip the kext: the bit is per message number, so the condition on the port would be lost; the
+mask's memory belongs to the kext and which tasks share it is not known; and a child task inherits the pointer (task.c).
+
+--- a/osfmk/kern/asoft_sandbox_allow.h
++++ b/osfmk/kern/asoft_sandbox_allow.h
+@@ -0,0 +1,68 @@
++/*
++ * ASoftware hosted (0189): which refusals of the platform sandbox profile are turned into "allowed". No XNU header is used
++ * here, so hosttest/test_0189.c runs this on the host.
++ */
++#ifndef _KERN_ASOFT_SANDBOX_ALLOW_H_
++#define _KERN_ASOFT_SANDBOX_ALLOW_H_
++
++#define ASOFT_SBX_MIG   0      /* number = the MIG message id */
++#define ASOFT_SBX_TRAP  1      /* number = the Mach trap */
++
++#define ASOFT_SBX_MIG_MACH_PORT_EXTRACT_RIGHT  3215
++#define ASOFT_SBX_MIG_CLOCK_GET_TIME           1000
++#define ASOFT_SBX_TRAP_MK_TIMER_ARM_LEEWAY     95
++
++/* What the message is sent to (MIG only; a trap passes ASOFT_SBX_TO_OTHER). */
++#define ASOFT_SBX_TO_OTHER     0
++#define ASOFT_SBX_TO_OWN_TASK  1      /* the caller's own task port */
++#define ASOFT_SBX_TO_CLOCK     2      /* a host clock port (IKOT_CLOCK) */
++
++#define ASOFT_SBX_SEEN  64
++
++static inline int
++asoft_sbx_listed(int enabled, int kind, int number, int platform, int target)
++{
++	if (!enabled || !platform) {
++		return 0;
++	}
++	if (kind == ASOFT_SBX_MIG) {
++		switch (number) {
++		case ASOFT_SBX_MIG_MACH_PORT_EXTRACT_RIGHT:
++			return target == ASOFT_SBX_TO_OWN_TASK;
++		case ASOFT_SBX_MIG_CLOCK_GET_TIME:
++			return target == ASOFT_SBX_TO_CLOCK;
++		default:
++			return 0;
++		}
++	}
++	return kind == ASOFT_SBX_TRAP && number == ASOFT_SBX_TRAP_MK_TIMER_ARM_LEEWAY;
++}
++
++/*
++ * 1 the first time a process has a call let through: for one log line. No lock: a race at most gives a second line. With the
++ * table full no more lines are printed (the calls are still allowed).
++ */
++static inline int
++asoft_sbx_first(unsigned long long seen[ASOFT_SBX_SEEN], unsigned int *count, int pid, int kind, int number)
++{
++	const unsigned long long key = ((unsigned long long)(unsigned int)pid << 32) |
++	    ((unsigned long long)(kind + 1) << 24) | (unsigned long long)(number & 0xffffff);
++	const unsigned int used = __atomic_load_n(count, __ATOMIC_RELAXED);
++
++	for (unsigned int i = 0; i < used && i < ASOFT_SBX_SEEN; i++) {
++		if (__atomic_load_n(&seen[i], __ATOMIC_RELAXED) == key) {
++			return 0;
++		}
++	}
++	if (used >= ASOFT_SBX_SEEN) {
++		return 0;
++	}
++	const unsigned int slot = __atomic_fetch_add(count, 1, __ATOMIC_RELAXED);
++	if (slot >= ASOFT_SBX_SEEN) {
++		return 0;
++	}
++	__atomic_store_n(&seen[slot], key, __ATOMIC_RELAXED);
++	return 1;
++}
++
++#endif /* _KERN_ASOFT_SANDBOX_ALLOW_H_ */
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -131,6 +131,52 @@
+ #include <ipc/ipc_port.h>
+ 
+ extern boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
++
++#if XNU_HOSTED && CONFIG_MACF
++#include <pexpert/pexpert.h>
++#include "asoft_sandbox_allow.h"
++
++/*
++ * ASoftware hosted (0189): the kernel collection carries the iPhone's Sandbox profile (24A446), which refuses Mach calls that
++ * visionOS's own processes make: mach_port_extract_right on the own task (CoreAnimation's synchronous requests, message
++ * 3215) and the trap mk_timer_arm_leeway (95, Polaris's timer), on both of which audiomxd aborted; and clock_get_time on a
++ * host clock port (message 1000, pointeruid). For platform binaries only, after the profile has refused, these three are let
++ * through. asoft-sandbox-allow=0 turns it off, as with 0090.
++ */
++extern int csproc_get_platform_binary(struct proc *);
++extern const char *proc_best_name(struct proc *);
++extern int proc_pid(struct proc *);
++extern int asoft_sandbox_allow(struct proc *p, int kind, int number, int target);
++
++static int asoft_sandbox_allow_on = -1;    /* -1: the boot argument is not read yet */
++static unsigned long long asoft_sbx_seen[ASOFT_SBX_SEEN];
++static unsigned int asoft_sbx_seen_count;
++
++/* 1: the refusal is to be dropped. Called with no lock held. */
++int
++asoft_sandbox_allow(struct proc *p, int kind, int number, int target)
++{
++	if (asoft_sandbox_allow_on < 0) {
++		/* not a TUNABLE: this file's own startup tables make its section conflict. Every reader computes the same value. */
++		int on = 1;
++		if (!PE_parse_boot_argn("asoft-sandbox-allow", &on, sizeof(on))) {
++			on = 1;
++		}
++		asoft_sandbox_allow_on = on != 0;
++	}
++	/* the list first: csproc_get_platform_binary takes the text vnode's spin lock, so it is only asked for a listed call */
++	if (p == NULL || !asoft_sbx_listed(asoft_sandbox_allow_on, kind, number, 1, target) ||
++	    !asoft_sbx_listed(asoft_sandbox_allow_on, kind, number, csproc_get_platform_binary(p) != 0, target)) {
++		return 0;
++	}
++	const int pid = proc_pid(p);
++	if (asoft_sbx_first(asoft_sbx_seen, &asoft_sbx_seen_count, pid, kind, number)) {
++		printf("asoft-sandbox: %s[%d] %s %d refused by the platform profile, allowed (0189)\n", proc_best_name(p), pid,
++		    kind == ASOFT_SBX_MIG ? "mig" : "trap", number);
++	}
++	return 1;
++}
++#endif /* XNU_HOSTED && CONFIG_MACF */
+ #include <ipc/ipc_voucher.h>
+ #include <kern/sync_sema.h>
+ #include <kern/work_interval.h>
+@@ -574,6 +620,18 @@
+ 		/* No index registered by Sandbox, or not in filter mask: evaluate policy. */
+ 		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+ 		    request_msgh_id, idx);
++#if XNU_HOSTED
++		/*
++		 * ASoftware hosted (0189): see asoft_sandbox_allow. The target: the caller's own task port, or a clock port. The port's
++		 * type is fixed for the life of a kernel object port and the message holds a right to it: read without a lock, as
++		 * ipc_kobject_server does.
++		 */
++		if (kr != KERN_SUCCESS && asoft_sandbox_allow(curproc, ASOFT_SBX_MIG, request_msgh_id,
++		    port == curtask->itk_task_ports[TASK_FLAVOR_CONTROL] ? ASOFT_SBX_TO_OWN_TASK :
++		    ip_type(port) == IKOT_CLOCK ? ASOFT_SBX_TO_CLOCK : ASOFT_SBX_TO_OTHER)) {
++			kr = KERN_SUCCESS;
++		}
++#endif
+ 		if (kr != KERN_SUCCESS) {
+ 			ipc_kobject_set_reply_error_status(reply, kr);
+ 			goto skip_kobjcall;
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -861,6 +861,13 @@
+ 	    !bitstr_test(filter_mask, call_number) &&
+ 	    mac_task_mach_trap_evaluate != NULL)) {
+ 		retval = mac_task_mach_trap_evaluate(proc, call_number);
++#if XNU_HOSTED
++		/* ASoftware hosted (0189): see asoft_sandbox_allow in ipc_kobject.c (1 = the trap, its number). */
++		extern int asoft_sandbox_allow(struct proc *p, int kind, int number, int own_space);
++		if (retval != KERN_SUCCESS && asoft_sandbox_allow(proc, 1, call_number, 0)) {
++			retval = KERN_SUCCESS;
++		}
++#endif
+ 		if (retval != KERN_SUCCESS) {
+ 			if (mach_trap_table[call_number].mach_trap_returns_port) {
+ 				retval = MACH_PORT_NULL;

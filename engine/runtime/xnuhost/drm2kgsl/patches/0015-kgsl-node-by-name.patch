@@ -1,0 +1,23 @@
+--- b/drm2kgsl_renderer.c
++++ c/drm2kgsl_renderer.c
+@@ -2704,11 +2704,19 @@
+ 
+ static bool kgsl_set_pwr_constraint(int fd, uint32_t drawctxt_id, bool on);
+ 
++/* The KGSL node: ASOFT_KGSL_NODE (xnuhost sets it from the port file's gpu.dev), else the header's name. */
++static const char *
++asoft_kgsl_node(void)
++{
++   const char *node = getenv("ASOFT_KGSL_NODE");
++   return node && *node ? node : KGSL_DEVICE_NODE;
++}
++
+ /* Its own KGSL file, a context that carries the constraint (kernel timestamps), and a page of CP_NOPs. */
+ static bool
+ oneios_hold_setup(void)
+ {
+-   g_hold.fd = open(KGSL_DEVICE_NODE, O_RDWR | O_CLOEXEC);
++   g_hold.fd = open(asoft_kgsl_node(), O_RDWR | O_CLOEXEC);
+    if (g_hold.fd < 0)
+       return false;
+    struct kgsl_drawctxt_create ctx = {

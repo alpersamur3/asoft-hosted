@@ -1,0 +1,1442 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -126,6 +126,434 @@
+ 	hosted_sysfail_lines++;        /* racy: a line more or less */
+ 	printf("oneios-sysfail: %s[%d] %s(%s) -> errno %d\n", name, proc_pid(p), call, path, error);
+ }
++
++/*
++ * ASoftware hosted (0072), a debugging aid: every call a named process makes, at its return, successes too (0034 shows
++ * only failed path calls, 0029 the first IOKit call of each selector). For the guest's adid daemon, whose
++ * ADIProvisioningEnd fails with -43004 within 33 microseconds of its first step: what it asks the kernel. Boot
++ * arguments:
++ *   asoft-calltrace=NAME[,NAME...]   the processes, by name ("*": every process); off without it
++ *   asoft-calltrace-max=N            at most N lines (default 4000)
++ *   asoft-calltrace-uptr=1           also dump the user buffer a 16-byte IOKit structure points at (IOUserClient.cpp)
++ * One line per BSD system call and per IOKit user client external method (iokit/Kernel/IOUserClient.cpp, in 0029's
++ * hook), numbered per boot ("#N") so that the order is clear when the console interleaves the lines:
++ *   asoft-calltrace: #12 adid[301] sys 92 fcntl(fd 7, cmd 64, arg 0x1) -> errno 0 rv 0
++ *   asoft-calltrace: #13 adid[301] iokit com_apple_driver_FairPlayIOKitUserClient selector 26 scalar in 0 out 0, ...
++ * Left out as too frequent: kevent*, workq_kernreturn, bsdthread_ctl, psynch_*, ulock_*, __semwait_signal*, select, madvise,
++ * gettimeofday and the getpid/getuid-style getters. Mach traps do not pass here.
++ */
++static char hosted_calltrace_names[128];
++static int hosted_calltrace_state = -1;
++static uint32_t hosted_calltrace_max = 4000, hosted_calltrace_seq;
++
++/*
++ * The next line number when this process (NULL: the current one) is named and the limit is not reached, else 0.
++ * Also used by the IOKit hook (IOUserClient.cpp).
++ */
++uint32_t hosted_calltrace_begin(struct proc *p);
++uint32_t
++hosted_calltrace_begin(struct proc *p)
++{
++	if (hosted_calltrace_state < 0) {
++		(void)PE_parse_boot_argn("asoft-calltrace-max", &hosted_calltrace_max, sizeof(hosted_calltrace_max));
++		hosted_calltrace_state = PE_parse_boot_argn("asoft-calltrace", hosted_calltrace_names, sizeof(hosted_calltrace_names)) &&
++		    hosted_calltrace_names[0];
++	}
++	if (hosted_calltrace_state == 0) {
++		return 0;
++	}
++	if (p == NULL) {
++		p = current_proc();
++	}
++	if (p == NULL) {
++		return 0;
++	}
++	const char *name = proc_best_name(p);
++	const size_t length = strlen(name);
++	bool wanted = false;
++	for (const char *list = hosted_calltrace_names; *list && !wanted;) {
++		const char *end = strchr(list, ',');
++		const size_t n = end ? (size_t)(end - list) : strlen(list);
++		wanted = (n == 1 && list[0] == '*') || (n == length && !strncmp(list, name, n));
++		list += n + (end ? 1 : 0);
++	}
++	if (!wanted) {
++		return 0;
++	}
++	const uint32_t seq = __atomic_add_fetch(&hosted_calltrace_seq, 1, __ATOMIC_RELAXED);
++	if (seq > hosted_calltrace_max) {
++		if (seq == hosted_calltrace_max + 1) {
++			printf("asoft-calltrace: limit of %u lines reached\n", hosted_calltrace_max);
++		}
++		return 0;
++	}
++	return seq;
++}
++
++/*
++ * The "inside an external method" marker: while a traced IOKit external method runs (IOUserClient.cpp, 0029's hook), the
++ * kext's own registry reads (IORegistryEntry.cpp) and AES calls (libkern/crypto/corecrypto_aes.c) of that thread print
++ * lines with the call's #N. One slot: a second traced call while it is taken is simply not marked. No lock: the
++ * thread pointer is claimed with a compare-and-swap, and only the thread that holds it reads or changes its number.
++ */
++static thread_t hosted_calltrace_thread;
++static uint32_t hosted_calltrace_inside_seq;
++
++uint32_t hosted_calltrace_enter(uint32_t seq);
++uint32_t hosted_calltrace_inside(void);
++uint32_t hosted_calltrace_take(void);
++void hosted_calltrace_restore(uint32_t seq);
++void hosted_calltrace_leave(void);
++void hosted_calltrace_line(uint32_t seq, const char *text);
++void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++
++/* The bytes as hex digits (as many as fit in capacity - 1 characters), for the kext lines of the other files. */
++void
++hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length)
++{
++	static const char digits[] = "0123456789abcdef";
++	const uint8_t *bytes = (const uint8_t *)data;
++	size_t n = capacity ? (capacity - 1) / 2 : 0;
++	if (data == NULL || length < n) {
++		n = data == NULL ? 0 : length;
++	}
++	for (size_t i = 0; i < n; i++) {
++		out[2 * i] = digits[bytes[i] >> 4];
++		out[2 * i + 1] = digits[bytes[i] & 15];
++	}
++	if (capacity) {
++		out[2 * n] = 0;
++	}
++}
++
++/* 1 when this thread now carries the marker. */
++uint32_t
++hosted_calltrace_enter(uint32_t seq)
++{
++	thread_t expected = NULL;
++	if (!__atomic_compare_exchange_n(&hosted_calltrace_thread, &expected, current_thread(), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++		return 0;
++	}
++	__atomic_store_n(&hosted_calltrace_inside_seq, seq, __ATOMIC_RELEASE);
++	return 1;
++}
++
++/* The call's #N when the current thread is inside a traced external method, else 0: one pointer compare. */
++uint32_t
++hosted_calltrace_inside(void)
++{
++	if (__atomic_load_n(&hosted_calltrace_thread, __ATOMIC_ACQUIRE) != current_thread()) {
++		return 0;
++	}
++	return __atomic_load_n(&hosted_calltrace_inside_seq, __ATOMIC_ACQUIRE);
++}
++
++/* Like inside, and clears the number (the thread keeps its claim) so that what is done meanwhile is not traced again. */
++uint32_t
++hosted_calltrace_take(void)
++{
++	if (__atomic_load_n(&hosted_calltrace_thread, __ATOMIC_ACQUIRE) != current_thread()) {
++		return 0;
++	}
++	return __atomic_exchange_n(&hosted_calltrace_inside_seq, 0, __ATOMIC_ACQ_REL);
++}
++
++void
++hosted_calltrace_restore(uint32_t seq)
++{
++	if (seq != 0 && __atomic_load_n(&hosted_calltrace_thread, __ATOMIC_ACQUIRE) == current_thread()) {
++		__atomic_store_n(&hosted_calltrace_inside_seq, seq, __ATOMIC_RELEASE);
++	}
++}
++
++void
++hosted_calltrace_leave(void)
++{
++	if (__atomic_load_n(&hosted_calltrace_thread, __ATOMIC_ACQUIRE) == current_thread()) {
++		__atomic_store_n(&hosted_calltrace_inside_seq, 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&hosted_calltrace_thread, NULL, __ATOMIC_RELEASE);
++	}
++}
++
++/* One line of the current process with the call's #N (text: no newline). */
++void
++hosted_calltrace_line(uint32_t seq, const char *text)
++{
++	struct proc *p = current_proc();
++	printf("asoft-calltrace: #%u %s[%d] %s\n", seq, p ? proc_best_name(p) : "?", p ? proc_pid(p) : -1, text);
++}
++
++/*
++ * The decoding of adid's environment checks (0072): the sysctl and csops family. All copyins are bounded and may fail,
++ * with small stack buffers; what they read is appended to the line's argument text.
++ */
++static void
++hosted_ct_old_value(char *buf, size_t capacity, user_addr_t oldp, user_addr_t oldlenp, int error)
++{
++	size_t used = strlen(buf);
++	if (error != 0 || oldp == 0 || oldlenp == 0 || used + 16 >= capacity) {
++		return;
++	}
++	uint64_t old_length = 0;
++	if (copyin(oldlenp, &old_length, sizeof(old_length)) != 0) {
++		snprintf(buf + used, capacity - used, ", oldlen ?");
++		return;
++	}
++	snprintf(buf + used, capacity - used, ", oldlen %llu", (unsigned long long)old_length);
++	uint8_t bytes[32];
++	const size_t n = old_length < sizeof(bytes) ? (size_t)old_length : sizeof(bytes);
++	if (n == 0 || copyin(oldp, bytes, n) != 0) {
++		return;
++	}
++	char hex[2 * 32 + 1], text[33];
++	hosted_calltrace_hex(hex, sizeof(hex), bytes, n);
++	size_t text_length = (bytes[n - 1] == 0) ? n - 1 : n;
++	bool printable = text_length > 0;
++	for (size_t i = 0; i < text_length && printable; i++) {
++		printable = bytes[i] >= 0x20 && bytes[i] < 0x7f;
++	}
++	used = strlen(buf);
++	if (printable) {
++		__builtin_memcpy(text, bytes, text_length);
++		text[text_length] = 0;
++		snprintf(buf + used, capacity - used, ", old %s \"%s\"", hex, text);
++	} else {
++		snprintf(buf + used, capacity - used, ", old %s", hex);
++	}
++}
++
++/* A user string of known length (not necessarily terminated) into text, at most size - 1 bytes. */
++static void
++hosted_ct_user_name(char *text, size_t size, user_addr_t addr, uint64_t length)
++{
++	size_t n = length < size - 1 ? (size_t)length : size - 1;
++	text[0] = 0;
++	if (addr == 0 || copyin(addr, text, n) != 0) {
++		strlcpy(text, "?", size);
++		return;
++	}
++	text[n] = 0;
++}
++
++static void
++hosted_ct_sysctl(char *extra, size_t capacity, const uint64_t *args, int error)
++{
++	int mib[12];
++	const unsigned count = (unsigned)args[1];
++	size_t used = 0;
++	extra[0] = 0;
++	if (count == 0 || count > 12 || copyin((user_addr_t)args[0], mib, count * sizeof(int)) != 0) {
++		snprintf(extra, capacity, "mib ? namelen %u", count);
++	} else {
++		used = snprintf(extra, capacity, "mib ");
++		for (unsigned i = 0; i < count && used < capacity; i++) {
++			used += snprintf(extra + used, capacity - used, "%s%d", i ? "." : "", mib[i]);
++		}
++		if (count == 2 && mib[0] == 0 && mib[1] == 3 && args[4] != 0) {
++			char name[80];
++			hosted_ct_user_name(name, sizeof(name), (user_addr_t)args[4], args[5]);
++			used = strlen(extra);
++			snprintf(extra + used, capacity - used, ", name2oid \"%s\"", name);
++		}
++	}
++	hosted_ct_old_value(extra, capacity, (user_addr_t)args[2], (user_addr_t)args[3], error);
++}
++
++static void
++hosted_ct_sysctlbyname(char *extra, size_t capacity, const uint64_t *args, int error)
++{
++	char name[80];
++	hosted_ct_user_name(name, sizeof(name), (user_addr_t)args[0], args[1]);
++	snprintf(extra, capacity, "\"%s\"", name);
++	hosted_ct_old_value(extra, capacity, (user_addr_t)args[2], (user_addr_t)args[3], error);
++}
++
++static void
++hosted_ct_csops(char *extra, size_t capacity, const uint64_t *args, int error)
++{
++	snprintf(extra, capacity, "pid %d, ops %u, size %llu", (int)args[0], (unsigned)args[1], (unsigned long long)args[3]);
++	if (error == 0 && args[2] != 0 && args[3] != 0) {
++		uint8_t bytes[16];
++		const size_t n = args[3] < sizeof(bytes) ? (size_t)args[3] : sizeof(bytes);
++		if (copyin((user_addr_t)args[2], bytes, n) == 0) {
++			char hex[2 * 16 + 1];
++			hosted_calltrace_hex(hex, sizeof(hex), bytes, n);
++			const size_t used = strlen(extra);
++			snprintf(extra + used, capacity - used, ", data %s", hex);
++		}
++	}
++}
++
++static void
++hosted_calltrace(struct proc *p, const struct sysent *callp, unsigned short code, int error, const uint64_t *args,
++    const int *rval)
++{
++	if (hosted_calltrace_state == 0) {
++		return;
++	}
++	switch (code) {
++	case SYS_kevent: case SYS_kevent64: case SYS_kevent_qos: case SYS_kevent_id:
++	case SYS_workq_kernreturn: case SYS_bsdthread_ctl:
++	case SYS_psynch_mutexwait: case SYS_psynch_mutexdrop: case SYS_psynch_cvbroad: case SYS_psynch_cvsignal:
++	case SYS_psynch_cvwait: case SYS_psynch_rw_rdlock: case SYS_psynch_rw_wrlock: case SYS_psynch_rw_unlock:
++	case SYS_psynch_rw_unlock2: case SYS_psynch_rw_longrdlock: case SYS_psynch_rw_yieldwrlock:
++	case SYS_psynch_rw_downgrade: case SYS_psynch_rw_upgrade: case SYS_psynch_cvclrprepost:
++	case SYS_ulock_wait: case SYS_ulock_wake: case SYS_ulock_wait2:
++	case SYS___semwait_signal: case SYS___semwait_signal_nocancel:
++	case SYS_select: case SYS_select_nocancel: case SYS_pselect: case SYS_pselect_nocancel:
++	case SYS_gettimeofday: case SYS_getpid: case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid:
++	case SYS_getppid: case SYS_madvise:
++		return;
++	default:
++		break;
++	}
++	if (p == NULL) {
++		return;
++	}
++	const uint32_t seq = hosted_calltrace_begin(p);
++	if (seq == 0) {
++		return;
++	}
++	const char *call = "syscall";
++	int at = -1;            /* which argument is the path */
++	int to = -1;            /* which argument is a second path */
++	char extra[256];
++	extra[0] = 0;
++	const int fd0 = (int)args[0];
++	switch (code) {
++	case SYS_open: case SYS_open_nocancel:
++		call = "open"; at = 0;
++		snprintf(extra, sizeof(extra), "flags 0x%x, mode 0%o", (unsigned)args[1], (unsigned)args[2]);
++		break;
++	case SYS_openat: case SYS_openat_nocancel:
++		call = "openat"; at = 1;
++		snprintf(extra, sizeof(extra), "dirfd %d, flags 0x%x, mode 0%o", fd0, (unsigned)args[2], (unsigned)args[3]);
++		break;
++	case SYS_open_dprotected_np:
++		call = "open_dprotected_np"; at = 0;
++		snprintf(extra, sizeof(extra), "flags 0x%x, class %d, dpflags 0x%x", (unsigned)args[1], (int)args[2], (unsigned)args[3]);
++		break;
++	case SYS_openat_dprotected_np:
++		call = "openat_dprotected_np"; at = 1;
++		snprintf(extra, sizeof(extra), "dirfd %d, flags 0x%x, class %d, dpflags 0x%x", fd0, (unsigned)args[2], (int)args[3], (unsigned)args[4]);
++		break;
++	case SYS_guarded_open_dprotected_np:
++		call = "guarded_open_dprotected_np"; at = 0;
++		snprintf(extra, sizeof(extra), "flags 0x%x, class %d, dpflags 0x%x", (unsigned)args[3], (int)args[4], (unsigned)args[5]);
++		break;
++	case SYS_mkdir: call = "mkdir"; at = 0; snprintf(extra, sizeof(extra), "mode 0%o", (unsigned)args[1]); break;
++	case SYS_mkdirat: call = "mkdirat"; at = 1; break;
++	case SYS_rmdir: call = "rmdir"; at = 0; break;
++	case SYS_unlink: call = "unlink"; at = 0; break;
++	case SYS_unlinkat: call = "unlinkat"; at = 1; break;
++	case SYS_rename: call = "rename"; at = 0; to = 1; break;
++	case SYS_renameat: call = "renameat"; at = 1; to = 3; break;
++	case SYS_link: call = "link"; at = 0; to = 1; break;
++	case SYS_symlink: call = "symlink"; at = 1; break;
++	case SYS_clonefileat: call = "clonefileat"; at = 1; break;
++	case SYS_access: call = "access"; at = 0; break;
++	case SYS_faccessat: call = "faccessat"; at = 1; break;
++	case SYS_stat64: call = "stat"; at = 0; break;
++	case SYS_lstat64: call = "lstat"; at = 0; break;
++	case SYS_fstatat64: call = "fstatat"; at = 1; break;
++	case SYS_statfs64: call = "statfs"; at = 0; break;
++	case SYS_readlink: call = "readlink"; at = 0; break;
++	case SYS_truncate: call = "truncate"; at = 0; break;
++	case SYS_chdir: call = "chdir"; at = 0; break;
++	case SYS_getattrlist: call = "getattrlist"; at = 0; break;
++	case SYS_getattrlistat: call = "getattrlistat"; at = 1; break;
++	case SYS_setattrlist: call = "setattrlist"; at = 0; break;
++	case SYS_getxattr: call = "getxattr"; at = 0; break;
++	case SYS_setxattr: call = "setxattr"; at = 0; break;
++	case SYS_removexattr: call = "removexattr"; at = 0; break;
++	case SYS_listxattr: call = "listxattr"; at = 0; break;
++	case SYS_chmod: call = "chmod"; at = 0; snprintf(extra, sizeof(extra), "mode 0%o", (unsigned)args[1]); break;
++	case SYS_chown: call = "chown"; at = 0; break;
++	case SYS_chflags: call = "chflags"; at = 0; break;
++	case SYS_utimes: call = "utimes"; at = 0; break;
++	case SYS_fsctl: call = "fsctl"; at = 0; break;
++	case SYS_execve: call = "execve"; break;        /* the path is gone from the new image: no copyin */
++	case SYS_read: call = "read"; goto fd_len;
++	case SYS_read_nocancel: call = "read_nocancel"; goto fd_len;
++	case SYS_write: call = "write"; goto fd_len;
++	case SYS_write_nocancel: call = "write_nocancel";
++fd_len:
++		snprintf(extra, sizeof(extra), "fd %d, len %llu", fd0, (unsigned long long)args[2]);
++		break;
++	case SYS_pread: call = "pread"; goto fd_len_off;
++	case SYS_pread_nocancel: call = "pread_nocancel"; goto fd_len_off;
++	case SYS_pwrite: call = "pwrite"; goto fd_len_off;
++	case SYS_pwrite_nocancel: call = "pwrite_nocancel";
++fd_len_off:
++		snprintf(extra, sizeof(extra), "fd %d, len %llu, offset %lld", fd0, (unsigned long long)args[2], (long long)args[3]);
++		break;
++	case SYS_fcntl: call = "fcntl"; goto fcntl_args;
++	case SYS_fcntl_nocancel: call = "fcntl_nocancel";
++fcntl_args:
++		snprintf(extra, sizeof(extra), "fd %d, cmd %d, arg 0x%llx", fd0, (int)args[1], (unsigned long long)args[2]);
++		break;
++	case SYS_ftruncate: call = "ftruncate"; snprintf(extra, sizeof(extra), "fd %d, length %lld", fd0, (long long)args[1]); break;
++	case SYS_fchmod: call = "fchmod"; snprintf(extra, sizeof(extra), "fd %d, mode 0%o", fd0, (unsigned)args[1]); break;
++	case SYS_lseek: call = "lseek"; snprintf(extra, sizeof(extra), "fd %d, offset %lld, whence %d", fd0, (long long)args[1], (int)args[2]); break;
++	case SYS_fstat64: call = "fstat"; goto fd_only;
++	case SYS_fsync: call = "fsync"; goto fd_only;
++	case SYS_fsync_nocancel: call = "fsync_nocancel"; goto fd_only;
++	case SYS_close: call = "close"; goto fd_only;
++	case SYS_close_nocancel: call = "close_nocancel";
++fd_only:
++		snprintf(extra, sizeof(extra), "fd %d", fd0);
++		break;
++	case SYS_sysctl: call = "sysctl"; hosted_ct_sysctl(extra, sizeof(extra), args, error); break;
++	case SYS_sysctlbyname: call = "sysctlbyname"; hosted_ct_sysctlbyname(extra, sizeof(extra), args, error); break;
++	case SYS_csops: call = "csops"; hosted_ct_csops(extra, sizeof(extra), args, error); break;
++	case SYS_csops_audittoken: call = "csops_audittoken"; hosted_ct_csops(extra, sizeof(extra), args, error); break;
++	case SYS_proc_info: call = "proc_info";
++		snprintf(extra, sizeof(extra), "callnum %d, pid %d, flavor %u, arg 0x%llx, buffersize %d", (int)args[0], (int)args[1],
++		    (unsigned)args[2], (unsigned long long)args[3], (int)args[5]);
++		break;
++	case SYS___mac_syscall: call = "__mac_syscall"; at = 0; snprintf(extra, sizeof(extra), "call %d", (int)args[1]); break;
++	default:
++		snprintf(extra, sizeof(extra), "a0 0x%llx a1 0x%llx a2 0x%llx a3 0x%llx", (unsigned long long)args[0], (unsigned long long)args[1],
++		    (unsigned long long)args[2], (unsigned long long)args[3]);
++		break;
++	}
++	char path[112], path2[40];
++	path[0] = 0;
++	path2[0] = 0;
++	if (at >= 0) {
++		size_t copied = 0;
++		if (copyinstr((user_addr_t)args[at], path, sizeof(path), &copied) != 0 && copied < sizeof(path)) {
++			strlcpy(path, "?", sizeof(path));
++		}
++		path[sizeof(path) - 1] = 0;
++	}
++	if (to >= 0) {
++		size_t copied = 0;
++		if (copyinstr((user_addr_t)args[to], path2, sizeof(path2), &copied) != 0 && copied < sizeof(path2)) {
++			strlcpy(path2, "?", sizeof(path2));
++		}
++		path2[sizeof(path2) - 1] = 0;
++	}
++	long long rv = 0;
++	if (error == 0) {
++		switch (callp->sy_return_type) {
++		case _SYSCALL_RET_OFF_T: case _SYSCALL_RET_ADDR_T: case _SYSCALL_RET_SIZE_T:
++		case _SYSCALL_RET_SSIZE_T: case _SYSCALL_RET_UINT64_T: {
++			int64_t wide;
++			__builtin_memcpy(&wide, rval, sizeof(wide));
++			rv = wide;
++			break;
++		}
++		case _SYSCALL_RET_NONE:
++			break;
++		default:
++			rv = rval[0];
++			break;
++		}
++	}
++	printf("asoft-calltrace: #%u %s[%d] sys %u %s(%s%s%s%s%s) -> errno %d rv %lld\n", seq, proc_best_name(p), proc_pid(p),
++	    (unsigned)code, call, path, path2[0] ? " -> " : "", path2, (path[0] && extra[0]) ? ", " : "", extra, error, rv);
++}
+ #endif /* XNU_HOSTED */
+ 
+ static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
+@@ -266,6 +694,7 @@
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ #if XNU_HOSTED
+ 	hosted_sysfail(proc, code, error, &uthread->uu_arg[0]);        /* 0034 */
++	hosted_calltrace(proc, callp, code, error, &uthread->uu_arg[0], &uthread->uu_rval[0]);        /* 0072 */
+ #endif
+ 
+ #if CONFIG_MACF
+@@ -349,6 +778,7 @@
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ #if XNU_HOSTED
+ 	hosted_sysfail(proc, code, error, &uthread->uu_arg[0]);        /* 0034 */
++	hosted_calltrace(proc, callp, code, error, &uthread->uu_arg[0], &uthread->uu_rval[0]);        /* 0072 */
+ #endif
+ 
+ 	/*
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -2233,8 +2233,14 @@
+  * The "sysctlbyname" KPI for use by kexts is aliased to this function.
+  */
+ 
++#if XNU_HOSTED
++static int
++hosted_kernel_sysctlbyname_orig
++#else
+ int
+-kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen)
++kernel_sysctlbyname
++#endif
++(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen)
+ {
+ 	int oid[CTL_MAXNAME];
+ 	int name2mib_oid[2];
+@@ -2259,6 +2265,34 @@
+ 	return error;
+ }
+ 
++#if XNU_HOSTED
++#if XNU_HOSTED
++extern uint32_t hosted_calltrace_take(void);
++extern void hosted_calltrace_restore(uint32_t seq);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++#endif /* XNU_HOSTED */
++int
++kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen)
++{
++	const uint32_t seq = hosted_calltrace_take();
++	const int error = hosted_kernel_sysctlbyname_orig(name, oldp, oldlenp, newp, newlen);
++	if (seq) {
++		char hex[2 * 32 + 1], text[260];
++		hex[0] = 0;
++		const size_t old_length = oldlenp ? *oldlenp : 0;
++		if (error == 0 && oldp != NULL && old_length > 0) {
++			hosted_calltrace_hex(hex, sizeof(hex), oldp, old_length < 32 ? old_length : 32);
++		}
++		snprintf(text, sizeof(text), "kext sysctl \"%.100s\" -> errno %d old length %llu%s%s", name ? name : "?", error,
++		    (unsigned long long)old_length, hex[0] ? " old " : "", hex);
++		hosted_calltrace_line(seq, text);
++		hosted_calltrace_restore(seq);
++	}
++	return error;
++}
++#endif /* XNU_HOSTED */
++
+ int
+ scalable_counter_sysctl_handler SYSCTL_HANDLER_ARGS
+ {
+diff --git a/bsd/libkern/random.c b/bsd/libkern/random.c
+--- a/bsd/libkern/random.c
++++ b/bsd/libkern/random.c
+@@ -70,10 +70,36 @@
+  * and whatever else we might use it for.  The result is uniform on
+  * [0, 2^31 - 1].
+  */
++#if XNU_HOSTED
++static u_int32_t
++hosted_random_orig
++#else
+ u_int32_t
+-random(void)
++random
++#endif
++(void)
+ {
+ 	/* Zero all but bottom 31 bits, also works for 64-bit longs */
+ 	u_int32_t mask = (u_int32_t)-1 >> ((sizeof(u_int32_t) * 8) - 31);
+ 	return mask & RandomULong();
+ }
++
++#if XNU_HOSTED
++#if XNU_HOSTED
++extern uint32_t hosted_calltrace_take(void);
++extern void hosted_calltrace_restore(uint32_t seq);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++#endif /* XNU_HOSTED */
++u_int32_t
++random(void)
++{
++	const uint32_t seq = hosted_calltrace_take();
++	const u_int32_t value = hosted_random_orig();
++	if (seq) {
++		hosted_calltrace_line(seq, "kext random 4 bytes");
++		hosted_calltrace_restore(seq);
++	}
++	return value;
++}
++#endif /* XNU_HOSTED */
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -2883,8 +2883,14 @@
+  *		kauth_cred_guid2gid:	???
+  *		vfs_update_vfsstat:	???
+  */
++#if XNU_HOSTED
++static int
++hosted_vnode_getattr_orig
++#else
+ int
+-vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++vnode_getattr
++#endif
++(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ {
+ 	kauth_filesec_t fsec;
+ 	kauth_acl_t facl;
+@@ -3097,6 +3103,33 @@
+ 	return error;
+ }
+ 
++#if XNU_HOSTED
++#if XNU_HOSTED
++extern uint32_t hosted_calltrace_take(void);
++extern void hosted_calltrace_restore(uint32_t seq);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++#endif /* XNU_HOSTED */
++int
++vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	const uint32_t seq = hosted_calltrace_take();
++	const int error = hosted_vnode_getattr_orig(vp, vap, ctx);
++	if (seq) {
++		char text[160];
++		if (error == 0 && vap != NULL && VATTR_IS_SUPPORTED(vap, va_data_size)) {
++			snprintf(text, sizeof(text), "kext vnode_getattr vp 0x%llx -> errno %d size %llu", (unsigned long long)(uintptr_t)vp, error,
++			    (unsigned long long)vap->va_data_size);
++		} else {
++			snprintf(text, sizeof(text), "kext vnode_getattr vp 0x%llx -> errno %d", (unsigned long long)(uintptr_t)vp, error);
++		}
++		hosted_calltrace_line(seq, text);
++		hosted_calltrace_restore(seq);
++	}
++	return error;
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  * Choose 32 bit or 64 bit fsid
+  */
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -7798,14 +7798,48 @@
+ 	return error;
+ }
+ 
++#if XNU_HOSTED
++static errno_t
++hosted_vnode_lookup_orig
++#else
+ errno_t
+-vnode_lookup(const char *path, int flags, vnode_t *vpp, vfs_context_t ctx)
++vnode_lookup
++#endif
++(const char *path, int flags, vnode_t *vpp, vfs_context_t ctx)
+ {
+ 	return vnode_lookupat(path, flags, vpp, ctx, NULLVP);
+ }
+ 
++#if XNU_HOSTED
++#if XNU_HOSTED
++extern uint32_t hosted_calltrace_take(void);
++extern void hosted_calltrace_restore(uint32_t seq);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++#endif /* XNU_HOSTED */
+ errno_t
+-vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, vfs_context_t ctx)
++vnode_lookup(const char *path, int flags, vnode_t *vpp, vfs_context_t ctx)
++{
++	const uint32_t seq = hosted_calltrace_take();
++	const errno_t error = hosted_vnode_lookup_orig(path, flags, vpp, ctx);
++	if (seq) {
++		char text[240];
++		snprintf(text, sizeof(text), "kext vnode_lookup \"%.150s\" flags 0x%x -> errno %d", path ? path : "?", flags, error);
++		hosted_calltrace_line(seq, text);
++		hosted_calltrace_restore(seq);
++	}
++	return error;
++}
++#endif /* XNU_HOSTED */
++
++#if XNU_HOSTED
++static errno_t
++hosted_vnode_open_orig
++#else
++errno_t
++vnode_open
++#endif
++(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, vfs_context_t ctx)
+ {
+ 	struct nameidata *ndp = NULL;
+ 	int error;
+@@ -7854,6 +7888,28 @@
+ 	return error;
+ }
+ 
++#if XNU_HOSTED
++#if XNU_HOSTED
++extern uint32_t hosted_calltrace_take(void);
++extern void hosted_calltrace_restore(uint32_t seq);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++#endif /* XNU_HOSTED */
++errno_t
++vnode_open(const char *path, int fmode, int cmode, int flags, vnode_t *vpp, vfs_context_t ctx)
++{
++	const uint32_t seq = hosted_calltrace_take();
++	const errno_t error = hosted_vnode_open_orig(path, fmode, cmode, flags, vpp, ctx);
++	if (seq) {
++		char text[240];
++		snprintf(text, sizeof(text), "kext vnode_open \"%.150s\" fmode 0x%x cmode 0%o -> errno %d", path ? path : "?", fmode, cmode, error);
++		hosted_calltrace_line(seq, text);
++		hosted_calltrace_restore(seq);
++	}
++	return error;
++}
++#endif /* XNU_HOSTED */
++
+ errno_t
+ vnode_close(vnode_t vp, int flags, vfs_context_t ctx)
+ {
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -979,8 +979,14 @@
+ /*
+  * Package up an I/O request on a vnode into a uio and do it.
+  */
++#if XNU_HOSTED
++static int
++hosted_vn_rdwr_orig
++#else
+ int
+-vn_rdwr(
++vn_rdwr
++#endif
++(
+ 	enum uio_rw rw,
+ 	struct vnode *vp,
+ 	caddr_t base,
+@@ -1018,6 +1024,41 @@
+ 	return result;
+ }
+ 
++#if XNU_HOSTED
++#if XNU_HOSTED
++extern uint32_t hosted_calltrace_take(void);
++extern void hosted_calltrace_restore(uint32_t seq);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++#endif /* XNU_HOSTED */
++int
++vn_rdwr(enum uio_rw rw, struct vnode *vp, caddr_t base, int len, off_t offset, enum uio_seg segflg, int ioflg,
++    kauth_cred_t cred, int *aresid, proc_t p)
++{
++	const uint32_t seq = hosted_calltrace_take();
++	const int result = hosted_vn_rdwr_orig(rw, vp, base, len, offset, segflg, ioflg, cred, aresid, p);
++	if (seq) {
++		/* vn_rdwr sleeps for its I/O, so the path lookup here is as safe to block as the call itself */
++		char path[160], hex[2 * 32 + 1], text[320];
++		int path_length = (int)sizeof(path);
++		path[0] = 0;
++		hex[0] = 0;
++		if (vp == NULL || vn_getpath(vp, path, &path_length) != 0) {
++			snprintf(path, sizeof(path), "vp 0x%llx", (unsigned long long)(uintptr_t)vp);
++		}
++		const int resid = aresid ? *aresid : 0;
++		if (rw == UIO_READ && result == 0 && segflg == UIO_SYSSPACE && base != NULL && len > resid) {
++			hosted_calltrace_hex(hex, sizeof(hex), base, (size_t)((len - resid) < 32 ? (len - resid) : 32));
++		}
++		snprintf(text, sizeof(text), "kext vn_rdwr %s \"%.140s\" offset %lld len %d -> errno %d resid %d%s%s",
++		    rw == UIO_READ ? "read" : "write", path, (long long)offset, len, result, resid, hex[0] ? " data " : "", hex);
++		hosted_calltrace_line(seq, text);
++		hosted_calltrace_restore(seq);
++	}
++	return result;
++}
++#endif /* XNU_HOSTED */
++
+ 
+ int
+ vn_rdwr_64(
+diff --git a/iokit/Kernel/IORegistryEntry.cpp b/iokit/Kernel/IORegistryEntry.cpp
+--- a/iokit/Kernel/IORegistryEntry.cpp
++++ b/iokit/Kernel/IORegistryEntry.cpp
+@@ -519,17 +519,103 @@
+ 
+ /* Wrappers to synchronize property table */
+ 
++#if XNU_HOSTED
++/*
++ * ASoftware hosted (0072): the registry reads a kext makes while a traced IOKit external method runs on this thread
++ * (asoft-calltrace, bsd/dev/arm/systemcalls.c: hosted_calltrace_inside). One line each, after the property lock is
++ * released; the marker is cleared while the line is made, so the reads it makes itself print nothing:
++ *   asoft-calltrace: #13 adid[301] kext property "IOPlatformUUID" of IOPlatformExpertDevice "ARM,platform" -> found OSString 36 "..."
++ * copyProperty (every variant) holds the property lock around getProperty(const OSSymbol *), the one function all
++ * of them end in: it takes the marker for that time and prints after its own unlock.
++ */
++extern "C" {
++uint32_t hosted_calltrace_inside(void);
++uint32_t hosted_calltrace_take(void);
++void hosted_calltrace_restore(uint32_t seq);
++void hosted_calltrace_line(uint32_t seq, const char *text);
++}
++
++static const char *
++hosted_key_text(const OSSymbol * key)
++{
++	return key ? key->getCStringNoCopy() : "?";
++}
++static const char *
++hosted_key_text(const OSString * key)
++{
++	return key ? key->getCStringNoCopy() : "?";
++}
++static const char *
++hosted_key_text(const char * key)
++{
++	return key ? key : "?";
++}
++
++static void
++hosted_property_trace(uint32_t seq, const IORegistryEntry * entry, const char * key, OSObject * obj)
++{
++	char what[150];
++	if (obj == NULL) {
++		strlcpy(what, "not found", sizeof(what));
++	} else {
++		const char * cls = obj->getMetaClass()->getClassName();
++		OSData * data = OSDynamicCast(OSData, obj);
++		OSString * string = OSDynamicCast(OSString, obj);
++		OSNumber * number = OSDynamicCast(OSNumber, obj);
++		OSBoolean * boolean = OSDynamicCast(OSBoolean, obj);
++		OSCollection * collection = OSDynamicCast(OSCollection, obj);
++		if (data) {
++			static const char digits[] = "0123456789abcdef";
++			const uint8_t * bytes = (const uint8_t *)data->getBytesNoCopy();
++			const unsigned length = data->getLength();
++			char hex[2 * 32 + 1];
++			unsigned n = (bytes && length <= 32) ? length : 0;
++			for (unsigned i = 0; i < n; i++) {
++				hex[2 * i] = digits[bytes[i] >> 4];
++				hex[2 * i + 1] = digits[bytes[i] & 15];
++			}
++			hex[2 * n] = 0;
++			snprintf(what, sizeof(what), "found %s %u %s", cls, length, hex);
++		} else if (string) {
++			snprintf(what, sizeof(what), "found %s %u \"%.48s\"", cls, string->getLength(), string->getCStringNoCopy());
++		} else if (number) {
++			snprintf(what, sizeof(what), "found %s %u 0x%llx", cls, number->numberOfBytes(), (unsigned long long)number->unsigned64BitValue());
++		} else if (boolean) {
++			snprintf(what, sizeof(what), "found %s %s", cls, boolean->isTrue() ? "true" : "false");
++		} else if (collection) {
++			snprintf(what, sizeof(what), "found %s %u", cls, collection->getCount());
++		} else {
++			snprintf(what, sizeof(what), "found %s", cls);
++		}
++	}
++	const char * entry_name = entry->getName();
++	char text[320];
++	snprintf(text, sizeof(text), "kext property \"%.64s\" of %s \"%.48s\" -> %s", key, entry->getMetaClass()->getClassName(),
++	    entry_name ? entry_name : "?", what);
++	hosted_calltrace_line(seq, text);
++}
++#define HOSTED_CT_BEGIN uint32_t hosted_ct = hosted_calltrace_take();
++#define HOSTED_CT_END(entry, key, obj) \
++	if (hosted_ct) { hosted_property_trace(hosted_ct, entry, hosted_key_text(key), obj); hosted_calltrace_restore(hosted_ct); }
++#else
++#define HOSTED_CT_BEGIN
++#define HOSTED_CT_END(entry, key, obj)
++#endif /* XNU_HOSTED */
++
++
+ #define wrap2(type, constant)                                           \
+ OSObject *                                                              \
+ IORegistryEntry::copyProperty( type * aKey) constant                    \
+ {                                                                       \
+     OSObject *	obj;                                                    \
+                                                                         \
++    HOSTED_CT_BEGIN                                                     \
+     PLOCK;                                                              \
+     obj = getProperty( aKey );                                          \
+     if( obj)                                                            \
+ 	obj->retain();                                                  \
+     PUNLOCK;                                                            \
++    HOSTED_CT_END( this, aKey, obj )                                    \
+                                                                         \
+     return( obj );                                                      \
+ }
+@@ -779,6 +865,15 @@
+ 	PLOCK;
+ 	obj = getPropertyTable()->getObject( aKey );
+ 	PUNLOCK;
++#if XNU_HOSTED
++	if (hosted_calltrace_inside() != 0) {
++		const uint32_t seq = hosted_calltrace_take();
++		if (seq) {
++			hosted_property_trace(seq, this, hosted_key_text(aKey), obj);
++			hosted_calltrace_restore(seq);
++		}
++	}
++#endif /* XNU_HOSTED */
+ 
+ 	return obj;
+ }
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -5625,9 +5625,190 @@
+ static char hosted_iouc_names[128];
+ static int hosted_iouc_state = -1;
+ static uint32_t hosted_iouc_lines;
++/*
++ * ASoftware hosted (0072): with asoft-calltrace=NAME[,NAME...] (bsd/dev/arm/systemcalls.c) every external method call
++ * of a named process is a line, not only the first of each selector as 0029's: class, selector, the scalar and
++ * structure counts as returned, the status, the scalars and the first 64 bytes of the structure input and output
++ * (after the call). A structure passed out of line is "ool" with its length, one returned as a variable-sized
++ * object "var".
++ *   asoft-calltrace: #13 adid[301] iokit com_apple_driver_FairPlayIOKitUserClient selector 26 scalar in 0 [] out 0 [], struct in 16 out 16 -> 0x0 sin=00112233... sout=0000... uptr changed
++ * While the call runs the thread is marked (hosted_calltrace_enter in systemcalls.c): the kext's registry property
++ * reads and AES calls on it print "kext property" and "kext aes" lines with the same #N.
++ * With asoft-calltrace-uptr=1, a call whose inband structure input is 16 bytes { u64 address, u64 length } with a
++ * non-zero address and a length up to 0x1000 (FairPlayIOKitUserClient selector 26: the kext reads and writes the
++ * real payload through that user pointer) also gets the user memory dumped whole before and after the call, 64
++ * bytes a line, with the call's #N, and "uptr changed" or "uptr unchanged" on its line:
++ *   asoft-calltrace: #13 adid[301] uptr-in +0x40 00112233...
++ *   asoft-calltrace: #13 adid[301] uptr-out +0x40 00112233...
++ */
++extern "C" uint32_t hosted_calltrace_begin(struct proc *p);
++extern "C" uint32_t hosted_calltrace_enter(uint32_t seq);
++extern "C" void hosted_calltrace_leave(void);
++static int hosted_iouc_calltrace_state = -1;
++static uint32_t hosted_iouc_uptr;
++
++struct hosted_iouc_ct {
++	uint32_t seq;           /* the call's line number, 0: not traced */
++	uint32_t entered;       /* this thread carries the "inside" marker (hosted_calltrace_enter) */
++	uint32_t len;
++	uint64_t addr;
++	uint8_t *before;        /* the user memory before the call (IONewData), or NULL */
++};
++
++static void
++hosted_iouc_hex(char *out, size_t capacity, const void *data, size_t length)
++{
++	static const char digits[] = "0123456789abcdef";
++	const uint8_t *bytes = (const uint8_t *)data;
++	size_t n = length < 64 ? length : 64;
++	if (data == NULL || capacity < 2 * n + 1) {
++		n = 0;
++	}
++	for (size_t i = 0; i < n; i++) {
++		out[2 * i] = digits[bytes[i] >> 4];
++		out[2 * i + 1] = digits[bytes[i] & 15];
++	}
++	out[2 * n] = 0;
++}
++
++static void
++hosted_iouc_dump(uint32_t seq, const char *tag, const uint8_t *buf, uint32_t len)
++{
++	char name[33] = "";
++	proc_name(proc_selfpid(), name, sizeof(name));
++	char hex[2 * 64 + 1];
++	for (uint32_t off = 0; off < len; off += 64) {
++		hosted_iouc_hex(hex, sizeof(hex), buf + off, len - off);
++		printf("asoft-calltrace: #%u %s[%d] %s +0x%x %s\n", seq, name, proc_selfpid(), tag, off, hex);
++	}
++}
++
++/* Before the call: the line number, and with asoft-calltrace-uptr the user buffer a 16-byte structure points at. */
+ static void
+-hosted_iouc_trace(IOUserClient *client, uint32_t selector, IOReturn ret)
++hosted_iouc_calltrace_pre(struct hosted_iouc_ct *ct, IOUserClient *client, const IOExternalMethodArguments *args)
+ {
++	ct->seq = 0;
++	ct->entered = 0;
++	ct->len = 0;
++	ct->addr = 0;
++	ct->before = NULL;
++	if (hosted_iouc_calltrace_state == 0) {
++		return;
++	}
++	if (hosted_iouc_calltrace_state < 0) {
++		char probe[128] = "";
++		(void)PE_parse_boot_argn("asoft-calltrace-uptr", &hosted_iouc_uptr, sizeof(hosted_iouc_uptr));
++		hosted_iouc_calltrace_state = PE_parse_boot_argn("asoft-calltrace", probe, sizeof(probe)) && probe[0];
++		if (hosted_iouc_calltrace_state == 0) {
++			return;
++		}
++	}
++	if (client == NULL || args == NULL) {
++		return;
++	}
++	ct->seq = hosted_calltrace_begin(NULL);
++	if (ct->seq != 0) {
++		ct->entered = hosted_calltrace_enter(ct->seq);
++	}
++	if (ct->seq == 0 || !hosted_iouc_uptr) {
++		return;
++	}
++	if (args->structureInputDescriptor || args->structureInput == NULL || args->structureInputSize != 16) {
++		return;
++	}
++	uint64_t words[2];
++	__builtin_memcpy(words, args->structureInput, sizeof(words));
++	if (words[0] == 0 || words[1] == 0 || words[1] > 0x1000) {
++		return;
++	}
++	ct->addr = words[0];
++	ct->len = (uint32_t)words[1];
++	uint8_t *buffer = IONewData(uint8_t, ct->len);
++	if (buffer == NULL) {
++		return;
++	}
++	const int error = copyin((user_addr_t)ct->addr, buffer, ct->len);
++	if (error != 0) {
++		char name[33] = "";
++		proc_name(proc_selfpid(), name, sizeof(name));
++		printf("asoft-calltrace: #%u %s[%d] uptr-in: copyin failed (%d)\n", ct->seq, name, proc_selfpid(), error);
++		IODeleteData(buffer, uint8_t, ct->len);
++		return;
++	}
++	ct->before = buffer;
++	hosted_iouc_dump(ct->seq, "uptr-in", buffer, ct->len);
++}
++
++static void
++hosted_iouc_calltrace(IOUserClient *client, const IOExternalMethodArguments *args, uint32_t selector, IOReturn ret,
++    struct hosted_iouc_ct *ct)
++{
++	if (ct->entered) {
++		hosted_calltrace_leave();
++		ct->entered = 0;
++	}
++	if (ct->seq == 0 || client == NULL || args == NULL) {
++		return;
++	}
++	char name[33] = "";
++	proc_name(proc_selfpid(), name, sizeof(name));
++	/* the user buffer after the call */
++	const char *verdict = "";
++	uint8_t *after = NULL;
++	int after_error = 0;
++	if (ct->before) {
++		after = IONewData(uint8_t, ct->len);
++		if (after == NULL) {
++			verdict = " uptr nomem";
++		} else {
++			after_error = copyin((user_addr_t)ct->addr, after, ct->len);
++			verdict = after_error ? " uptr copyin-failed" : (__builtin_memcmp(ct->before, after, ct->len) ? " uptr changed" : " uptr unchanged");
++		}
++	}
++	char scalars_in[80] = "", scalars_out[80] = "";
++	const uint32_t n_in = args->scalarInputCount, n_out = args->scalarOutputCount;
++	for (uint32_t i = 0; i < 4 && i < n_in && args->scalarInput; i++) {
++		size_t used = strlen(scalars_in);
++		snprintf(scalars_in + used, sizeof(scalars_in) - used, "%s0x%llx", i ? "," : "", (unsigned long long)args->scalarInput[i]);
++	}
++	for (uint32_t i = 0; i < 4 && i < n_out && args->scalarOutput; i++) {
++		size_t used = strlen(scalars_out);
++		snprintf(scalars_out + used, sizeof(scalars_out) - used, "%s0x%llx", i ? "," : "", (unsigned long long)args->scalarOutput[i]);
++	}
++	char sin[2 * 64 + 24], sout[2 * 64 + 24];
++	if (args->structureInputDescriptor) {
++		snprintf(sin, sizeof(sin), "ool %llu", (unsigned long long)args->structureInputDescriptor->getLength());
++	} else {
++		hosted_iouc_hex(sin, sizeof(sin), args->structureInput, args->structureInputSize);
++	}
++	if (args->structureOutputDescriptor) {
++		snprintf(sout, sizeof(sout), "ool %llu", (unsigned long long)args->structureOutputDescriptorSize);
++	} else if (args->structureVariableOutputData && *args->structureVariableOutputData) {
++		strlcpy(sout, "var", sizeof(sout));
++	} else {
++		hosted_iouc_hex(sout, sizeof(sout), args->structureOutput, args->structureOutputSize);
++	}
++	printf("asoft-calltrace: #%u %s[%d] iokit %s selector %u scalar in %u [%s] out %u [%s], struct in %u out %u -> 0x%x sin=%s sout=%s%s\n",
++	    ct->seq, name, proc_selfpid(), client->getMetaClass()->getClassName(), selector, n_in, scalars_in, n_out, scalars_out,
++	    args->structureInputSize, args->structureOutputSize, ret, sin, sout, verdict);
++	if (ct->before) {
++		if (after && after_error == 0) {
++			hosted_iouc_dump(ct->seq, "uptr-out", after, ct->len);
++		} else if (after) {
++			printf("asoft-calltrace: #%u %s[%d] uptr-out: copyin failed (%d)\n", ct->seq, name, proc_selfpid(), after_error);
++		}
++		IODeleteData(ct->before, uint8_t, ct->len);
++		ct->before = NULL;
++	}
++	if (after) {
++		IODeleteData(after, uint8_t, ct->len);
++	}
++}
++
++static void
++hosted_iouc_trace(IOUserClient *client, uint32_t selector, IOReturn ret, const IOExternalMethodArguments *args, struct hosted_iouc_ct *ct)
++{
++	hosted_iouc_calltrace(client, args, selector, ret, ct);        /* 0072: before the 0029 filter */
+ 	if (hosted_iouc_state < 0) {
+ 		hosted_iouc_state = PE_parse_boot_argn("oneios-iouc", hosted_iouc_names, sizeof(hosted_iouc_names)) && hosted_iouc_names[0];
+ 	}
+@@ -5746,9 +5927,13 @@
+ 	}
+ 
+ 	if (kIOReturnSuccess == ret) {
++#if XNU_HOSTED
++		struct hosted_iouc_ct hosted_ct;
++		hosted_iouc_calltrace_pre(&hosted_ct, client, &args);
++#endif
+ 		ret = client->callExternalMethod(selector, &args);
+ #if XNU_HOSTED
+-		hosted_iouc_trace(client, selector, ret);
++		hosted_iouc_trace(client, selector, ret, &args, &hosted_ct);
+ #endif
+ 	}
+ 
+@@ -5870,9 +6055,13 @@
+ 		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_method, selector);
+ 	}
+ 	if (kIOReturnSuccess == ret) {
++#if XNU_HOSTED
++		struct hosted_iouc_ct hosted_ct;
++		hosted_iouc_calltrace_pre(&hosted_ct, client, &args);
++#endif
+ 		ret = client->callExternalMethod( selector, &args );
+ #if XNU_HOSTED
+-		hosted_iouc_trace(client, selector, ret);
++		hosted_iouc_trace(client, selector, ret, &args, &hosted_ct);
+ #endif
+ 	}
+ 
+@@ -5987,9 +6176,13 @@
+ 		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_async_method, selector);
+ 	}
+ 	if (kIOReturnSuccess == ret) {
++#if XNU_HOSTED
++		struct hosted_iouc_ct hosted_ct;
++		hosted_iouc_calltrace_pre(&hosted_ct, client, &args);
++#endif
+ 		ret = client->callExternalMethod( selector, &args );
+ #if XNU_HOSTED
+-		hosted_iouc_trace(client, selector, ret);
++		hosted_iouc_trace(client, selector, ret, &args, &hosted_ct);
+ #endif
+ 	}
+ 
+diff --git a/libkern/crypto/corecrypto_aes.c b/libkern/crypto/corecrypto_aes.c
+--- a/libkern/crypto/corecrypto_aes.c
++++ b/libkern/crypto/corecrypto_aes.c
+@@ -32,6 +32,63 @@
+ #include <corecrypto/ccaes.h>
+ #include <kern/debug.h>
+ 
++#if XNU_HOSTED
++#include <libkern/libkern.h>
++#endif
++
++#if XNU_HOSTED
++/*
++ * ASoftware hosted (0072): the software AES a kext does through the kernel's own aes_* functions (FairPlayIOKit binds
++ * aes_encrypt_key, aes_decrypt_key, aes_encrypt_cbc and aes_decrypt_cbc, not IOAESAccelerator) while a traced IOKit
++ * external method runs on this thread (bsd/dev/arm/systemcalls.c: hosted_calltrace_inside). The key itself is not
++ * printed, only its length and a 32-bit FNV-1a of it (the same key: the same number).
++ *   asoft-calltrace: #13 adid[301] kext aes key schedule enc bits 128 fp 1a2b3c4d -> status 0
++ *   asoft-calltrace: #13 adid[301] kext aes enc cbc blocks 6 iv none in 0011... out 99aa... -> status 0
++ */
++extern uint32_t hosted_calltrace_inside(void);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++
++static void
++hosted_aes_hex(char *out, const unsigned char *bytes, unsigned n)
++{
++	static const char digits[] = "0123456789abcdef";
++	for (unsigned i = 0; i < n; i++) {
++		out[2 * i] = digits[bytes[i] >> 4];
++		out[2 * i + 1] = digits[bytes[i] & 15];
++	}
++	out[2 * n] = 0;
++}
++
++static void
++hosted_aes_trace_key(uint32_t seq, const char *direction, const unsigned char *key, int key_len, int status)
++{
++	unsigned n = key_len >= 128 ? (unsigned)key_len / 8 : (unsigned)key_len;
++	uint32_t fp = 2166136261u;
++	for (unsigned i = 0; key && i < n && i < 64; i++) {
++		fp = (fp ^ key[i]) * 16777619u;
++	}
++	char text[120];
++	snprintf(text, sizeof(text), "kext aes key schedule %s bits %u fp %08x -> status %d", direction, n * 8, fp, status);
++	hosted_calltrace_line(seq, text);
++}
++
++static void
++hosted_aes_trace_cbc(uint32_t seq, const char *direction, const unsigned char *in16, const unsigned char *iv,
++    unsigned blocks, const unsigned char *out, int status)
++{
++	char in_hex[33], iv_hex[33], out_hex[33], text[200];
++	hosted_aes_hex(in_hex, in16, blocks ? 16 : 0);
++	if (iv) {
++		hosted_aes_hex(iv_hex, iv, 16);
++	} else {
++		strlcpy(iv_hex, "none", sizeof(iv_hex));
++	}
++	hosted_aes_hex(out_hex, out, (blocks && status == 0) ? 16 : 0);
++	snprintf(text, sizeof(text), "kext aes %s cbc blocks %u iv %s in %s out %s -> status %d", direction, blocks, iv_hex, in_hex, out_hex, status);
++	hosted_calltrace_line(seq, text);
++}
++#endif /* XNU_HOSTED */
++
+ aes_rval
+ aes_encrypt_key(const unsigned char *key, int key_len, aes_encrypt_ctx cx[1])
+ {
+@@ -42,6 +99,14 @@
+ 		panic("%s: inconsistent size for AES encrypt context", __FUNCTION__);
+ 	}
+ 
++#if XNU_HOSTED
++	const uint32_t hosted_ct = hosted_calltrace_inside();
++	if (hosted_ct) {
++		const int rc = cccbc_init(cbc, cx[0].ctx, key_len, key);
++		hosted_aes_trace_key(hosted_ct, "enc", key, key_len, rc);
++		return rc;
++	}
++#endif
+ 	return cccbc_init(cbc, cx[0].ctx, key_len, key);
+ }
+ 
+@@ -57,6 +122,18 @@
+ 		return rc;
+ 	}
+ 
++#if XNU_HOSTED
++	const uint32_t hosted_ct = hosted_calltrace_inside();
++	if (hosted_ct) {
++		unsigned char hosted_in[16] = { 0 };
++		if (num_blk) {
++			__builtin_memcpy(hosted_in, in_blk, 16);
++		}
++		const int result = cccbc_update(cbc, cx[0].ctx, ctx_iv, num_blk, in_blk, out_blk);
++		hosted_aes_trace_cbc(hosted_ct, "enc", hosted_in, in_iv, num_blk, out_blk, result);
++		return result;
++	}
++#endif
+ 	return cccbc_update(cbc, cx[0].ctx, ctx_iv, num_blk, in_blk, out_blk); //Actually cbc encrypt.
+ }
+ 
+@@ -79,6 +156,14 @@
+ 		panic("%s: inconsistent size for AES decrypt context", __FUNCTION__);
+ 	}
+ 
++#if XNU_HOSTED
++	const uint32_t hosted_ct = hosted_calltrace_inside();
++	if (hosted_ct) {
++		const int rc = cccbc_init(cbc, cx[0].ctx, key_len, key);
++		hosted_aes_trace_key(hosted_ct, "dec", key, key_len, rc);
++		return rc;
++	}
++#endif
+ 	return cccbc_init(cbc, cx[0].ctx, key_len, key);
+ }
+ 
+@@ -94,6 +179,18 @@
+ 		return rc;
+ 	}
+ 
++#if XNU_HOSTED
++	const uint32_t hosted_ct = hosted_calltrace_inside();
++	if (hosted_ct) {
++		unsigned char hosted_in[16] = { 0 };
++		if (num_blk) {
++			__builtin_memcpy(hosted_in, in_blk, 16);
++		}
++		const int result = cccbc_update(cbc, cx[0].ctx, ctx_iv, num_blk, in_blk, out_blk);
++		hosted_aes_trace_cbc(hosted_ct, "dec", hosted_in, in_iv, num_blk, out_blk, result);
++		return result;
++	}
++#endif
+ 	return cccbc_update(cbc, cx[0].ctx, ctx_iv, num_blk, in_blk, out_blk); //Actually cbc decrypt.
+ }
+ 
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -1477,8 +1477,14 @@
+ 	return host_get_special_port(host_priv, node, id, portp);
+ }
+ 
++#if XNU_HOSTED
++static kern_return_t
++hosted_host_get_special_port_orig
++#else
+ kern_return_t
+-host_get_special_port(host_priv_t host_priv, __unused int node, int id, ipc_port_t * portp)
++host_get_special_port
++#endif
++(host_priv_t host_priv, __unused int node, int id, ipc_port_t * portp)
+ {
+ 	ipc_port_t port;
+ 
+@@ -1507,6 +1513,29 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++#if XNU_HOSTED
++#if XNU_HOSTED
++extern uint32_t hosted_calltrace_take(void);
++extern void hosted_calltrace_restore(uint32_t seq);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++#endif /* XNU_HOSTED */
++kern_return_t
++host_get_special_port(host_priv_t host_priv, __unused int node, int id, ipc_port_t * portp)
++{
++	const uint32_t seq = hosted_calltrace_take();
++	const kern_return_t kr = hosted_host_get_special_port_orig(host_priv, node, id, portp);
++	if (seq) {
++		char text[120];
++		snprintf(text, sizeof(text), "kext host_get_special_port %d -> kr 0x%x port %s", id, kr,
++		    (kr == KERN_SUCCESS && portp != NULL && IP_VALID(*portp)) ? "valid" : "null");
++		hosted_calltrace_line(seq, text);
++		hosted_calltrace_restore(seq);
++	}
++	return kr;
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  *	host_get_io_main
+  *
+diff --git a/osfmk/kern/ipc_mig.c b/osfmk/kern/ipc_mig.c
+--- a/osfmk/kern/ipc_mig.c
++++ b/osfmk/kern/ipc_mig.c
+@@ -573,8 +573,14 @@
+ 
+ /* same as mach_msg_rpc_from_kernel but for kexts */
+ extern typeof(mach_msg_rpc_from_kernel) mach_msg_rpc_from_kernel_proper;
++#if XNU_HOSTED
++static mach_msg_return_t
++hosted_mach_msg_rpc_from_kernel_proper_orig
++#else
+ mach_msg_return_t
+-mach_msg_rpc_from_kernel_proper(
++mach_msg_rpc_from_kernel_proper
++#endif
++(
+ 	mach_msg_header_t       *msg,
+ 	mach_msg_size_t         send_size,
+ 	mach_msg_size_t         rcv_size)
+@@ -585,6 +591,34 @@
+ 	           options, NULL);
+ }
+ 
++#if XNU_HOSTED
++#if XNU_HOSTED
++extern uint32_t hosted_calltrace_take(void);
++extern void hosted_calltrace_restore(uint32_t seq);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++#endif /* XNU_HOSTED */
++mach_msg_return_t
++mach_msg_rpc_from_kernel_proper(mach_msg_header_t *msg, mach_msg_size_t send_size, mach_msg_size_t rcv_size)
++{
++	const uint32_t seq = hosted_calltrace_take();
++	const int send_id = (seq && msg) ? (int)msg->msgh_id : 0;
++	const mach_msg_return_t kr = hosted_mach_msg_rpc_from_kernel_proper_orig(msg, send_size, rcv_size);
++	if (seq) {
++		char text[200];
++		if (kr == MACH_MSG_SUCCESS && msg != NULL) {
++			snprintf(text, sizeof(text), "kext mach_msg_rpc id %d send %u receive limit %u -> kr 0x%x reply id %d size %u", send_id,
++			    send_size, rcv_size, kr, (int)msg->msgh_id, (unsigned)msg->msgh_size);
++		} else {
++			snprintf(text, sizeof(text), "kext mach_msg_rpc id %d send %u receive limit %u -> kr 0x%x", send_id, send_size, rcv_size, kr);
++		}
++		hosted_calltrace_line(seq, text);
++		hosted_calltrace_restore(seq);
++	}
++	return kr;
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  *	Routine:	mach_msg_destroy_from_kernel
+  *	Purpose:
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -367,13 +367,41 @@
+ }
+ 
+ /* export good random numbers to the rest of the kernel */
++#if XNU_HOSTED
++static void
++hosted_read_random_orig
++#else
+ __mockable void
+-read_random(void * buffer, u_int numbytes)
++read_random
++#endif
++(void * buffer, u_int numbytes)
+ {
+ 	prng_funcs.refresh(prng_ctx);
+ 	read_random_generate(buffer, numbytes);
+ }
+ 
++#if XNU_HOSTED
++#include <kern/misc_protos.h>
++#if XNU_HOSTED
++extern uint32_t hosted_calltrace_take(void);
++extern void hosted_calltrace_restore(uint32_t seq);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++#endif /* XNU_HOSTED */
++void
++read_random(void * buffer, u_int numbytes)
++{
++	const uint32_t seq = hosted_calltrace_take();
++	hosted_read_random_orig(buffer, numbytes);
++	if (seq) {
++		char text[48];
++		snprintf(text, sizeof(text), "kext read_random %u bytes", numbytes);
++		hosted_calltrace_line(seq, text);
++		hosted_calltrace_restore(seq);
++	}
++}
++#endif /* XNU_HOSTED */
++
+ static void
+ ensure_gsbase(void)
+ {
+diff --git a/security/mac_vfs_subr.c b/security/mac_vfs_subr.c
+--- a/security/mac_vfs_subr.c
++++ b/security/mac_vfs_subr.c
+@@ -192,8 +192,14 @@
+ 	return error;
+ }
+ 
++#if XNU_HOSTED
++static int
++hosted_mac_vnop_getxattr_orig
++#else
+ int
+-mac_vnop_getxattr(struct vnode *vp, const char *name, char *buf, size_t len,
++mac_vnop_getxattr
++#endif
++(struct vnode *vp, const char *name, char *buf, size_t len,
+     size_t *attrlen)
+ {
+ 	vfs_context_t ctx = vfs_context_current();
+@@ -212,6 +218,29 @@
+ 	return error;
+ }
+ 
++#if XNU_HOSTED
++#if XNU_HOSTED
++extern uint32_t hosted_calltrace_take(void);
++extern void hosted_calltrace_restore(uint32_t seq);
++extern void hosted_calltrace_line(uint32_t seq, const char *text);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++#endif /* XNU_HOSTED */
++int
++mac_vnop_getxattr(struct vnode *vp, const char *name, char *buf, size_t len, size_t *attrlen)
++{
++	const uint32_t seq = hosted_calltrace_take();
++	const int error = hosted_mac_vnop_getxattr_orig(vp, name, buf, len, attrlen);
++	if (seq) {
++		char text[200];
++		snprintf(text, sizeof(text), "kext getxattr \"%.100s\" -> errno %d length %llu", name ? name : "?", error,
++		    (unsigned long long)(attrlen ? *attrlen : 0));
++		hosted_calltrace_line(seq, text);
++		hosted_calltrace_restore(seq);
++	}
++	return error;
++}
++#endif /* XNU_HOSTED */
++
+ int
+ mac_vnop_removexattr(struct vnode *vp, const char *name)
+ {

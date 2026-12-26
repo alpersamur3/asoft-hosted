@@ -1,0 +1,234 @@
+# OneiOS: lazy BLOB_FLAG_MAPPABLE, MSM_BO_GPU_READONLY propagation, and BO-cache idle/active hints for Turnip's
+# Darwin virtio-gpu backend (tu_knl_darwin_virtgpu.{h,cc}, tu_knl_darwin.cc).
+#
+# 1. Only set DROIDVM_VIRTGPU_BLOB_FLAG_MAPPABLE on CREATE_BLOB when bo->user_address != 0 (BoImport / IOSurface
+#    no-copy buffers); keep DROIDVM_VIRTGPU_BLOB_FLAG_CREATE_GUEST_HANDLE on all guest BOs and keep MAPPABLE on
+#    HOST3D shmem. On first dwv_map() of a BoAlloc BO, mark bo->cpu_mapped = true and send a fire-and-forget
+#    non-fenced MSM_CCMD_GEM_SET_NAME ("map\0") before returning.
+# 2. Propagate NativeAdrenoAbiBoMap.permissions into dwv_create(): set MSM_BO_GPU_READONLY (0x2) in GEM_NEW.flags
+#    whenever (permissions & 2) == 0 (command streams, shaders, immutable buffers).
+# 3. Expose tu_darwin_virtgpu_set_idle(handle, idle) sending MSM_CCMD_GEM_SET_NAME ("idl\0" / "act\0") for
+#    CPU-mapped BOs parked in or reused from the Darwin BO cache, and prefer unmapped cached BOs in darwin_cache_get()
+#    when the caller does not require an existing CPU mapping.
+#
+# On Galaxy S24 Ultra (drm2kgsl), kgsl_ccmd_gem_set_name() returns 0 as a no-op and drm2kgsl accepts
+# MSM_BO_GPU_READONLY and guest-alloc blobs without MAPPABLE identically to before. On kgsl-svm hosts
+# (Xiaomi Mi A3 / Adreno 610), Private GPU-only BOs, GPU-readonly BOs, and idle cached BOs avoid redundant
+# per-submit host sync copies.
+
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 20c06ac..fe56854 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -835,6 +835,8 @@ darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, cons
+       if (small)
+          ++retire->cache_stats.small_evictions;
+    }
++   if (dw.virtgpu && bo->mapping)
++      tu_darwin_virtgpu_set_idle((uint32_t)bo->handle, true);
+    return true;
+ }
+ 
+@@ -849,11 +851,20 @@ darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_on
+    int best = -1;
+    for (unsigned i = 0; i < retire->cache_count; ++i) {
+       const struct darwin_cached_bo *e = &retire->cache[i];
+-      /* The class asked for, or a BO up to a quarter larger (the smallest such, then the most recent). */
+-      if (e->size >= size && e->size - size <= size / 4 && e->read_only == read_only && (!need_mapping || e->mapping) &&
+-          (best < 0 || e->size < retire->cache[best].size ||
+-           (e->size == retire->cache[best].size && e->stamp > retire->cache[best].stamp)))
+-         best = (int)i;
++      /* The class asked for, or a BO up to a quarter larger. When no CPU mapping is required yet, prefer an unmapped BO
++       * so Private GPU-only allocations do not needlessly inherit a CPU-mapped BO; within the same mappedness, take the
++       * smallest such, then the most recent. */
++      if (e->size >= size && e->size - size <= size / 4 && e->read_only == read_only && (!need_mapping || e->mapping)) {
++         const bool e_mapped = e->mapping != NULL;
++         const bool b_mapped = best >= 0 && retire->cache[best].mapping != NULL;
++         if (best < 0 ||
++             (!need_mapping && !e_mapped && b_mapped) ||
++             ((need_mapping || e_mapped == b_mapped) &&
++              (e->size < retire->cache[best].size ||
++               (e->size == retire->cache[best].size && e->stamp > retire->cache[best].stamp)))) {
++            best = (int)i;
++         }
++      }
+    }
+    if (best >= 0) {
+       *out = retire->cache[best];
+@@ -864,6 +875,8 @@ darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_on
+       ++retire->cache_stats.hits;
+       if (small)
+          ++retire->cache_stats.small_hits;
++      if (dw.virtgpu && out->mapping)
++         tu_darwin_virtgpu_set_idle((uint32_t)out->handle, false);
+    }
+    if (!(retire->cache_stats.lookups & 4095))
+       darwin_cache_log(retire);
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+index eac0582..2e285bf 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+@@ -39,6 +39,7 @@ enum {
+    DWV_SHMEM_BYTES = 16384,
+    DWV_CCMD_IOCTL_SIMPLE = 2,
+    DWV_CCMD_GEM_NEW = 3,
++   DWV_CCMD_GEM_SET_NAME = 6,
+    DWV_CCMD_GEM_SUBMIT = 7,
+    DWV_MSM_GET_PARAM = 0xc0186440,       /* DRM_IOCTL_MSM_GET_PARAM */
+    DWV_MSM_SUBMITQUEUE_NEW = 0xc00c644a, /* DRM_IOCTL_MSM_SUBMITQUEUE_NEW */
+@@ -47,6 +48,7 @@ enum {
+    DWV_MSM_PARAM_FAULTS = 0x09,
+    DWV_MSM_PARAM_VA_START = 0x0e,
+    DWV_MSM_PARAM_VA_SIZE = 0x0f,
++   DWV_MSM_BO_GPU_READONLY = 0x00000002,
+    DWV_MSM_BO_CACHED_COHERENT = 0x00080000,
+    DWV_MSM_BO_GUEST_ALLOC = 0x80000000u,
+    DWV_MSM_SUBMIT_CMD_BUF = 1,
+@@ -72,6 +74,7 @@ struct dwv_capset {
+  * its GPU address. */
+ struct dwv_bo {
+    bool used;
++   bool cpu_mapped;         /* BoImport (always), or set once on first dwv_map */
+    uint64_t size, iova;
+    uint64_t user_address;   /* BoImport: the caller's pages the blob is made of */
+    uint32_t kernel_handle, resource_id;
+@@ -414,10 +417,37 @@ dwv_new_handle(void)
+    return h;
+ }
+ 
++/* Fire-and-forget non-fenced GEM_SET_NAME ccmd (no response; drm2kgsl ignores it as a no-op). Called with dwv.lock held. */
++static void
++dwv_set_bo_name(uint32_t res_id, const char *tag)
++{
++   if (!dwv.conn || !dwv.shmem || !res_id || !tag)
++      return;
++   struct {
++      uint32_t header[4];
++      uint32_t res_id, str_len;
++      char name[4];
++   } ccmd = {};
++   static_assert(sizeof(ccmd) == 28, "GEM_SET_NAME ccmd must be 28 bytes");
++   ccmd.header[0] = DWV_CCMD_GEM_SET_NAME;
++   ccmd.header[1] = sizeof(ccmd);
++   ccmd.header[2] = ++dwv.seqno;
++   ccmd.header[3] = 0;
++   ccmd.res_id = res_id;
++   ccmd.str_len = 4;
++   memcpy(ccmd.name, tag, strnlen(tag, 3));
++   uint8_t exec[sizeof(struct droidvm_virtgpu_execbuffer) + sizeof(ccmd)];
++   const struct droidvm_virtgpu_execbuffer e = {0, 0, sizeof(ccmd), 0};
++   memcpy(exec, &e, sizeof(e));
++   memcpy(exec + sizeof(e), &ccmd, sizeof(ccmd));
++   struct droidvm_virtgpu_execbuffer_reply reply = {};
++   (void)vg_call(DROIDVM_VIRTGPU_EXECBUFFER, exec, sizeof(exec), &reply, sizeof(reply));
++}
++
+ /* GEM_NEW names the BO's address and blob id; the guest blob that carries it brings the pages: allocated by the kernel, or the
+  * caller's own for a BoImport (VK_EXT_external_memory_host). */
+ static kern_return_t
+-dwv_create(struct dwv_bo *bo, uint64_t iova)
++dwv_create(struct dwv_bo *bo, uint64_t iova, uint32_t permissions)
+ {
+    struct gem_new {
+       uint32_t header[4];
+@@ -433,14 +463,16 @@ dwv_create(struct dwv_bo *bo, uint64_t iova)
+       struct gem_new ccmd;
+    } user = {};
+    const uint64_t blob_id = dwv.next_blob_id++;
+-   const uint32_t flags = DROIDVM_VIRTGPU_BLOB_FLAG_MAPPABLE | DROIDVM_VIRTGPU_BLOB_FLAG_CREATE_GUEST_HANDLE;
++   const uint32_t flags = (bo->user_address ? DROIDVM_VIRTGPU_BLOB_FLAG_MAPPABLE : 0u) |
++                          DROIDVM_VIRTGPU_BLOB_FLAG_CREATE_GUEST_HANDLE;
+    struct gem_new *ccmd = bo->user_address ? &user.ccmd : &request.ccmd;
+    ccmd->header[0] = DWV_CCMD_GEM_NEW;
+    ccmd->header[1] = sizeof(*ccmd);
+    ccmd->header[2] = ++dwv.seqno;
+    ccmd->iova = iova;
+    ccmd->size = bo->size;
+-   ccmd->flags = DWV_MSM_BO_GUEST_ALLOC | DWV_MSM_BO_CACHED_COHERENT;
++   ccmd->flags = DWV_MSM_BO_GUEST_ALLOC | DWV_MSM_BO_CACHED_COHERENT |
++                 ((permissions & 2u) == 0 ? DWV_MSM_BO_GPU_READONLY : 0u);
+    ccmd->blob_id = (uint32_t)blob_id;
+    struct droidvm_virtgpu_create_blob_reply reply = {};
+    kern_return_t kr;
+@@ -457,6 +489,7 @@ dwv_create(struct dwv_bo *bo, uint64_t iova)
+    bo->kernel_handle = reply.handle;
+    bo->resource_id = reply.resource_id;
+    bo->iova = iova;
++   bo->cpu_mapped = bo->user_address != 0;
+    return KERN_SUCCESS;
+ }
+ 
+@@ -524,20 +557,41 @@ kern_return_t
+ dwv_map(uint64_t handle, void **address, uint64_t *bytes)
+ {
+    pthread_mutex_lock(&dwv.lock);
+-   const struct dwv_bo *bo = dwv_lookup(handle);
++   struct dwv_bo *bo = dwv_lookup(handle);
+    const struct droidvm_virtgpu_handle request = {bo ? bo->kernel_handle : 0, 0};
+    pthread_mutex_unlock(&dwv.lock);
+-   if (!bo || !request.handle)
++   if (!request.handle)
+       return kIOReturnBadArgument;
+    struct droidvm_virtgpu_map_reply reply = {};
+    kern_return_t kr = vg_call(DROIDVM_VIRTGPU_MAP, &request, sizeof(request), &reply, sizeof(reply));
+    if (kr == KERN_SUCCESS) {
++      pthread_mutex_lock(&dwv.lock);
++      bo = dwv_lookup(handle);
++      if (bo && !bo->cpu_mapped) {
++         bo->cpu_mapped = true;
++         dwv_set_bo_name(bo->resource_id, "map");
++      }
++      pthread_mutex_unlock(&dwv.lock);
+       *address = (void *)(uintptr_t)reply.address;
+       *bytes = reply.size;
+    }
+    return kr;
+ }
+ 
++void
++tu_darwin_virtgpu_set_idle(uint32_t handle, bool idle)
++{
++   if (!handle)
++      return;
++   pthread_mutex_lock(&dwv.lock);
++   if (dwv.conn && dwv.shmem) {
++      const struct dwv_bo *bo = dwv_lookup(handle);
++      if (bo && bo->resource_id && bo->cpu_mapped)
++         dwv_set_bo_name(bo->resource_id, idle ? "idl" : "act");
++   }
++   pthread_mutex_unlock(&dwv.lock);
++}
++
+ /* TU_DARWIN_VIRTGPU_TRACE=1: one stderr line per BO call and its result. */
+ static bool
+ dwv_trace(void)
+@@ -669,7 +723,7 @@ dwv_call_locked(uint32_t method, const void *in, size_t in_size, void *out, size
+          kr = kIOReturnNoResources;
+          break;
+       }
+-      dwv.bos[handle] = (struct dwv_bo){.used = true, .size = req->bytes, .user_address = req->address};
++      dwv.bos[handle] = (struct dwv_bo){.used = true, .cpu_mapped = true, .size = req->bytes, .user_address = req->address};
+       ((NativeAdrenoAbiBoAllocReply *)out)->handle = handle;
+       break;
+    }
+@@ -681,7 +735,7 @@ dwv_call_locked(uint32_t method, const void *in, size_t in_size, void *out, size
+          kr = bo && bo->resource_id ? kIOReturnBusy : kIOReturnBadArgument;
+          break;
+       }
+-      kr = dwv_create(bo, req->iova);
++      kr = dwv_create(bo, req->iova, req->permissions);
+       if (kr == KERN_SUCCESS)
+          ((NativeAdrenoAbiBoMapReply *)out)->iova = req->iova;
+       break;
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
+index fce1206..18a3a49 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
++++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
+@@ -23,5 +23,7 @@ void dwv_close(void);
+ kern_return_t dwv_call(uint32_t method, const void *in, size_t in_size, void *out, size_t out_size);
+ /* A BO's CPU view: its guest pages mapped into this task (it lasts until BoFree). */
+ kern_return_t dwv_map(uint64_t handle, void **address, uint64_t *bytes);
++/* Marks a cached BO idle (true: "idl") or active again (false: "act") for hosts that track live CPU-mapped BOs. */
++void tu_darwin_virtgpu_set_idle(uint32_t handle, bool idle);
+ 
+ #endif

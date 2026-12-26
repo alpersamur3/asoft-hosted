@@ -1,0 +1,43 @@
+# ASoftware's part of the hosted XNU series, applied after ../hosted-patches/series (0001-0076), in this order.
+# The names are final (asoft- for our switches and log lines). The number is the order; 0090 was a diagnostic and is
+# not applied (not-applied/).
+#
+# Checked on 2026-12-09 (../build-record/series-check.sh): applied to the 29 XNU files they touch, as the PC build
+# had them after 0001-0076 and the rename of our names, the result is byte for byte the source kit 5a1b537e's objects
+# were compiled from. Not checked: 0001-0076 applied to Apple's XNU from nothing (see the README, "The kernel").
+#
+# From OneiOS's later series, ported by hand (upstream 0116, 0082, 0120):
+0077-madvise-reusable-skip.patch
+0078-dyld-rw-data-const.patch
+0079-root-domain-grant.patch
+# Ours: a task whose Linux process is gone is signalled once, with interrupts on.
+0080-process-gone-interrupts.patch
+# The App Store's signing service (ports of upstream 0121 and 0124, then ours).
+0081-oneios-service-boot-addon.patch
+0082-sapd-dyld-inject.patch
+0083-sapd-dyld-policy-notes.patch
+# Ours: Messages' migration mark, so an incoming SMS shows its banner.
+0084-messages-migrated.patch
+0085-sapd-lib-mac-access.patch
+0086-sapd-lib-diagnostics.patch
+0087-sapd-appstore-app.patch
+0088-sapd-trace-off.patch
+# Ours: LaunchServices' database is kept only with the last boot's app file nodes.
+0089-ls-store-nodes.patch
+# Ours: TPIDR_EL0 holds the hosted kernel's current thread; nothing writes a user value into it.
+0091-tpidr-el0-is-the-kernel-thread.patch
+# Ours (visionOS, watchOS): the synthetic rooms' folder for named processes (asoft-rooms=1).
+0175-asoft-rooms-env.patch
+# The sapd hook's lines, then the rooms' line, print a copy of the program's name (ip_strings is pageable).
+0186-sapd-hook-lines-before-printf.patch
+0188-rooms-line-before-printf.patch
+# Ours (visionOS): three Mach calls of platform processes that the iPhone profile refuses (audiomxd, pointeruid).
+0189-asoft-sandbox-two-mach-calls.patch
+# Ours (visionOS): the eventlink syscall of platform processes that the iPhone profile ends backboardd for.
+0190-asoft-sandbox-eventlink-syscall.patch
+# Ours (visionOS): the message filters of the iPhone profile and a platform process (Safari).
+0191-asoft-msg-filter-check-in.patch
+# Ours (visionOS): mlock of platform processes (biometrickitd).
+0192-asoft-sandbox-mlock.patch
+# Ours: a ticket lock waiter sleeps in the host (needs an xnuhost with cpu_wait_kick; off without it).
+0193-asoft-ticket-lock-sleeps.patch
