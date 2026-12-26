@@ -1,0 +1,79 @@
+# Host profile for OneiOS on the Galaxy S23 (SM-S911B, Qualcomm SM8550 / Snapdragon 8 Gen 2).
+# Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
+# comes from its row in runtime/bridges/hw/host_device.rs (galaxy-s23, the source of truth: docs/hardware.md 7h).
+#
+# One file for every S23 model number: there is no separate config for the U/U1/N/0. They all match the same row by
+# ro.product.model's prefix "SM-S911" (host-tested: tools/oneios-tool/crates/oneios-phone/src/host.rs, scripts/port/
+# verify-host.sh; the OneOS fork's OneiosTest, ProfilesTest, OneiosScriptTest).
+#
+# Marks as in docs/s25.md and docs/s23.md: [F] read on a phone or in a source, [I] inferred, [U] unknown until one runs.
+
+[host]
+name = "galaxy-s23"
+label = "Galaxy S23 (SM-S911, SM8550)"
+models = ["SM-S911"]                 # [F] issue #111: SM-S911B (B/E/U/U1/N/0 are the same row)
+devices = ["dm1q"]                   # [F] S23 base = dm1q (dm2q = S23+, dm3q = S23 Ultra)
+socs = ["SM8550"]                    # [F]
+platforms = ["kalama"]               # [F] board kalama / SM8550
+takeover = false
+form = "bar"
+android_os = "Android 17 One UI 9 (S911BXXUAGZIF)" # [F] issue #111
+kernel = "5.15.197-android13"        # [F] issue #111 (GKI 5.15, /dev/udmabuf expected -> drm2kgsl path)
+root = "DirtyFrag"                   # [F] issue #111 (root by an exploit on a locked bootloader)
+
+[cpu]
+# [F] issue #111 (SM8550, first-gen Snapdragon 8 Gen 2):
+#   1x Cortex-X3   (MIDR 0x410FD4E0)
+#   2x Cortex-A715 (MIDR 0x410FD4D0)
+#   2x Cortex-A710 (MIDR 0x410FD470)
+#   3x Cortex-A510 (MIDR 0x410FD460)
+# All Arm implementer 0x41 (not Oryon): the bridges' topology rule makes the low-capacity A510 cluster E and the rest P.
+# ARMv9 (hardware PAC, LSE, RCpc): `non-pac-emu` stays off. No per-device cpufreq class mask (a normal big.LITTLE).
+topology = "x3-1 + a715-2 + a710-2 + a510-3"
+nvcpu_default = 8
+isa = "armv9.0"
+pac = true
+lse = true
+rcpc = true
+
+[memory]
+# [F] issue #111: 8 GB RAM, 6.9 GB usable + 4 GB swap. iOS's RAM is never swapped (docs/booter.md); the S23 has no
+#      per-device ram-* defaults yet — the built-in fit is used until an S23 session measures it ([U]).
+mem_total_gb = 8
+usable_gb = 6.9
+swap_gb = 4
+
+[gpu]
+# [F] issue #111: Adreno 740 v2 (/dev/kgsl-3d0, /dev/dri/card0+renderD128), the KGSL drm2kgsl path (gpu=auto), as the
+#      S24. No new host GPU model: gpu3d.rs reads the chip id generically.
+chip_name = "Adreno 740 v2"
+kgsl_device = "/dev/kgsl-3d0"
+dri_device = "/dev/dri/card0+renderD128"
+backend = "auto"
+udmabuf = "[I] 5.15 GKI has /dev/udmabuf (drm2kgsl); SVM fallback if not"
+
+[panel]
+# [F] issue #111: 1080x2340 FHD+, 120 Hz panel; the modes it reports are 120/96/60/48/40/32/30/24/20/10 Hz.
+#      panel-fallback=1080x2340@120 (host_device.rs); only the mode assumed where the panel cannot be read.
+native_resolution = "1080x2340"
+refresh_hz = 120
+fallback = "1080x2340@120"
+modes_hz = "120/96/60/48/40/32/30/24/20/10"
+
+[input]
+# [U] Samsung S23 touch/pen and side key evdev names (sec_touchscreen, etc.) not yet measured on an S23 with OneiOS.
+touch = "[U] sec_touchscreen (unverified)"
+side_keys = "[U] gpio-keys / pmic (never grab)"
+
+[peripherals]
+# [U] S23 hardware bridge status until booted: wifi/bt, audio, charger (SM8550 com.qc.slb / kyro pm8550), vibrator,
+#      camera all unverified.
+wifi_bt = "[U] Qualcomm (unverified)"
+audio = "[U] WCD9385 / SlimBus (unverified)"
+charger = "[U] PM8550 (unverified)"
+vibrator = "[U] (unverified)"
+camera = "[U] (unverified)"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1

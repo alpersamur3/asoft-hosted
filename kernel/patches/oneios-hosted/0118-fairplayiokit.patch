@@ -1,0 +1,33 @@
+diff --git a/osfmk/arm64/oneios_host.c b/osfmk/arm64/oneios_host.c
+index d60ecda0f10d3623660eecf01c816bb42740bcce..ec32993c0418d8ce240bdffea7dbe8c18d2c78a4 100644
+@@ -61,6 +61,21 @@
+ }
+ 
+ /*
++ * FairPlayIOKit (0118-fairplayiokit.patch): the real kext (com.apple.driver.FairPlayIOKit) is obfuscated and
++ * left out of the kernel collection (FORCE_OUT), so fairplayd finds no service and droidvm saw its services hang
++ * lockdownd and the apps behind it (2026-11-23 handoff). This is the software bridge of
++ * kernel/patches/oneios-hosted/fairplay: the class registers, IOServiceOpen succeeds and every
++ * IOConnectCallStructMethod selector is answered and logged (oneios-fairplay: selector N from NAME) — under the
++ * recovered wire shapes 21/22/23/26 (ABI-fairplayd.md), never returning 0xE00002BD (the lockdownd reopen
++ * trigger). On by default in this branch (oneios-fairplay=0 disables); no release before its S24 A/B boot.
++ * Not a security boundary; not the real FairPlay. Weak, as the others.
++ */
++__attribute__((weak)) void
++oneios_fairplay_start(void)
++{
++}
++
++/*
+  * The key store (0022-keystore.patch): the phone has no Secure Enclave and AppleSEPKeyStore is left out of the
+  * kernel collection, so launchd finds no AppleKeyStore service and MobileKeyBag cannot load a system keybag.
+  * UniXNU's AppleKeyStoreState with OneiOS's class keys and key wrap in software
+@@ -128,6 +142,8 @@
+ 	 * clients and the root mount do not wait for it.
+ 	 */
+ 	oneios_gpu3d_start();
++	/* before the first user process: fairplayd looks the FairPlayIOKit service up when it starts */
++	oneios_fairplay_start();
+ 	/* before the first user process: launchd looks the AppleKeyStore service up in its early boot tasks */
+ 	oneios_keystore_start();
+ 	/* 0026: the user backtraces asked for with oneios-ubt=NAME,... (off without it) */

@@ -1,0 +1,21 @@
+# Test switch (asoft/watch-tu-gmem-xr10): tu_attachment_unpadded answers false unless ASOFT_TU_UNPADDED=1, so a linear host-imported
+# attachment loads and stores through the ordinary blit events; the old 3D-load / CP_BLIT-store path comes back with the variable.
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -5492,6 +5492,16 @@
+ tu_attachment_unpadded(struct tu_cmd_buffer *cmd, const struct tu_image_view *iview)
+ {
+    const struct fd_dev_info *info = cmd->device->physical_device->info;
++   /* Test switch: unless ASOFT_TU_UNPADDED=1 (boot word asoft-tu-unpadded=1), every attachment takes the ordinary blit-event
++    * load and store. The imported linear images of an in-place texture are laid out with whole 4-row blocks, and the runtime
++    * keeps one in place only where that layout fits its imported memory. */
++   static int optin = -1;
++   if (optin < 0) {
++      const char *e = getenv("ASOFT_TU_UNPADDED");
++      optin = e && e[0] == '1';
++   }
++   if (!optin)
++      return false;
+    return iview->image->layout[0].tile_mode == TILE6_LINEAR &&
+           (iview->image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+            (iview->image->vk.external_handle_types &

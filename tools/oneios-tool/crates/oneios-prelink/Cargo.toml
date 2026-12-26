@@ -1,0 +1,29 @@
+[package]
+name = "oneios-prelink"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+oneios-common.workspace = true
+# `prelink build`: kernel.kc's chunk hash list, build.sh's last step (`oneios-tool image hashes`)
+oneios-image.workspace = true
+clap.workspace = true
+# The kernelcache's __PRELINK_INFO (an XML property list) is read with it; the prelink writes it back itself
+# (prelink_xml.rs: the kernel's parser reads three entities only).
+plist = { version = "1", default-features = false }
+# "serde": toml::Table (the crate builds alone with it; before, only another crate of the workspace turned it on)
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# Maps that keep Python's dict order (the pairs, the symbol table, the fixup chains): later steps iterate them.
+indexmap = "2"
+rayon.workspace = true
+sha2.workspace = true
+# The matcher's function digests (hashlib.md5 in fileset_match.py), the collection's FIPS seals (hmac), and
+# random.Random's generator for align's holdout sample (MT19937).
+md-5 = "0.10"
+hmac = "0.12"
+rand_mt = "5"
+# The prelink information's <data> elements and the search for the kexts' inline pools.
+base64 = "0.22"
+memchr = "2"

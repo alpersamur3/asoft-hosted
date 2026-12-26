@@ -1,0 +1,18 @@
+[package]
+name = "oneios-keystore-tee"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# The experiment is built independently of the normal runtime and package.
+[workspace]
+
+[dependencies]
+libc = "0.2"
+onebridges = { path = "../bridges" }
+xh-core = { path = "../core" }
+zeroize = "1.9"
+
+[dev-dependencies]
+aes-gcm = "0.10"

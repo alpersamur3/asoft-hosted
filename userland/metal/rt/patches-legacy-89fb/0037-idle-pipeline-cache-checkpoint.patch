@@ -1,0 +1,309 @@
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index c713432..847f81a 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -20,11 +20,10 @@
+ //!
+ //! The reaper writes the cache's data over the blob, a temporary file renamed over it and never
+ //! appended to, once creation is quiet (no creation running and none for [`QUIET_NANOS`]) after a
+-//! creation: at most once a quiet period, and only where the size the driver gives grew by more
+-//! than an eighth since the last write, so a run that makes nothing new writes nothing and a
+-//! device's writes over its life come to a few times the blob's size. The device's drop writes it
+-//! once more where the size changed at all. A crash between writes loses only the pipelines made
+-//! since the last. No guest call waits for a write.
++//! creation: substantial growth is saved as soon as creation is quiet. Smaller growth is
++//! coalesced into a checkpoint after a size-scaled delay (at least five seconds), so an idle process
++//! saves it without relying on device drop at guest shutdown. No growth means no checkpoint.
++//! Device drop still writes a final changed blob. File I/O runs outside the creation lock.
+ //!
+ //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
+ //! before it takes a cache until it ends, and the reaper's look holds it exclusive around its
+@@ -151,6 +150,41 @@ pub(crate) const PIPELINE_CACHE_BOUND: u64 = 128 << 20;
+ /// How long pipeline creation stays quiet, no creation running and none ending, before the
+ /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
+ const QUIET_NANOS: u64 = 20_000_000;
++/// Debounce small incremental Vulkan cache growth without depending on orderly guest exit.
++/// Substantial growth keeps the existing write threshold and quiet-window behavior.
++const SMALL_GROWTH_MIN_NANOS: u64 = 5_000_000_000;
++/// Rewriting large blobs for tiny additions should not exceed this average byte budget. The
++/// delay is based on the full blob size, not the incremental growth (the write is atomic).
++const SMALL_GROWTH_BYTES_PER_SECOND: u64 = 2 << 20;
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum PipelineCheckpoint {
++    Clean,
++    Later(u64),
++    Write,
++}
++
++fn pipeline_checkpoint(written: u64, size: u64, now: u64, scheduled: u64) -> PipelineCheckpoint {
++    if size <= written {
++        return PipelineCheckpoint::Clean;
++    }
++    if size - written > written / 8 || (scheduled != 0 && now >= scheduled) {
++        return PipelineCheckpoint::Write;
++    }
++    let deadline = if scheduled == 0 {
++        // Budget for the largest blob still eligible for this delayed write, so later
++        // subthreshold growth cannot bypass the delay or push the deadline farther out.
++        let delay = written
++            .saturating_add(written / 8)
++            .div_ceil(SMALL_GROWTH_BYTES_PER_SECOND)
++            .saturating_mul(1_000_000_000)
++            .max(SMALL_GROWTH_MIN_NANOS);
++        now.saturating_add(delay)
++    } else {
++        scheduled
++    };
++    PipelineCheckpoint::Later(deadline)
++}
+ /// The first bytes of a blob, before its data's length and checksum.
+ const MAGIC: &[u8; 8] = b"m2vblob1";
+ /// The start of a device's blob's name, under the cache directory.
+@@ -953,6 +987,8 @@ pub(crate) struct Caches {
+     created: AtomicU64,
+     /// Set by a creation's end, cleared by the reaper's look at the cache.
+     grown: AtomicBool,
++    /// The reaper's pending small-growth checkpoint, in host nanoseconds. Zero means none.
++    pipeline_checkpoint_at: AtomicU64,
+     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
+     bound: AtomicU64,
+     /// The lowerings, refusals and records waiting for the reaper to write them.
+@@ -1270,6 +1306,7 @@ impl Caches {
+             creating: AtomicUsize::new(0),
+             created: AtomicU64::new(0),
+             grown: AtomicBool::new(false),
++            pipeline_checkpoint_at: AtomicU64::new(0),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1605,17 +1642,26 @@ impl Caches {
+     }
+
+     /// When the reaper is to look at the cache ([`Caches::look`]), at `now` in nanoseconds of
+-    /// [`host_time`]: none where no creation ended since its last look; else once creation has
+-    /// been quiet, no creation running and none ending, for [`QUIET_NANOS`], zero once it has.
++    /// [`host_time`]: none with neither new creation nor a checkpoint due, otherwise no
++    /// earlier than the quiet window. An unexamined creation can trigger a substantial write
++    /// without waiting for a pending small-growth checkpoint.
+     pub(crate) fn look_in(&self, now: u64) -> Option<Duration> {
+-        if !self.grown.load(SeqCst) {
++        let checkpoint = self.pipeline_checkpoint_at.load(Relaxed);
++        let grown = self.grown.load(SeqCst);
++        if !grown && checkpoint == 0 {
+             return None;
+         }
+         if self.creating.load(SeqCst) > 0 {
+-            return Some(Duration::from_nanos(QUIET_NANOS));
++            let delay = if grown {
++                QUIET_NANOS
++            } else {
++                QUIET_NANOS.max(checkpoint.saturating_sub(now))
++            };
++            return Some(Duration::from_nanos(delay));
+         }
+         let quiet = self.created.load(Relaxed).saturating_add(QUIET_NANOS);
+-        Some(Duration::from_nanos(quiet.saturating_sub(now)))
++        let deadline = if grown { quiet } else { checkpoint.max(quiet) };
++        Some(Duration::from_nanos(deadline.saturating_sub(now)))
+     }
+
+     /// [`Caches::creations`] held shared, for a creation: at once where no look holds it, else
+@@ -1645,7 +1691,7 @@ impl Caches {
+
+     /// On the reaper, creation quiet: where no creation began since, holds [`Caches::creations`]
+     /// exclusive while it reads the cache's size, and past the bound starts a fresh cache, else
+-    /// reads its data where it grew by more than an eighth since the last write; then lets
++    /// reads its data where growth meets the immediate or delayed checkpoint rule; then lets
+     /// creations go on, writes the blob, and destroys each replaced cache no creation holds. Where
+     /// a creation began since creation was quiet, the look is skipped and counted
+     /// (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks again once creation is quiet
+@@ -1662,10 +1708,13 @@ impl Caches {
+             return;
+         };
+         self.grown.store(false, SeqCst);
++        // Consume the timer even if the cache is gone, oversized, read-only, or the driver
++        // refuses the read. Only newly observed small growth can rearm it below.
++        let scheduled = self.pipeline_checkpoint_at.swap(0, Relaxed);
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(true);
+         // SAFETY: the caller's contract; no creation runs while `alone` is held.
+-        let write = unsafe { self.look_alone(device, counters) };
++        let write = unsafe { self.look_alone(device, counters, scheduled) };
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(false);
+         drop(alone);
+@@ -1690,6 +1739,7 @@ impl Caches {
+         &self,
+         device: &ash::Device,
+         counters: &Counters,
++        scheduled: u64,
+     ) -> Option<(&Path, Vec<u8>, u64)> {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.alone_hold.pass();
+@@ -1712,9 +1762,15 @@ impl Caches {
+             return None;
+         }
+         let written = lock(&self.pipelines).written;
+-        let path = self
+-            .blob_to_write()
+-            .filter(|_| size > written + written / 8)?;
++        let path = self.blob_to_write()?;
++        match pipeline_checkpoint(written, size, host_time(), scheduled) {
++            PipelineCheckpoint::Clean => return None,
++            PipelineCheckpoint::Later(at) => {
++                self.pipeline_checkpoint_at.store(at, Relaxed);
++                return None;
++            }
++            PipelineCheckpoint::Write => {}
++        }
+         // SAFETY: the cache is the device's.
+         let data = unsafe { device.get_pipeline_cache_data(current.0) }.ok()?;
+         Some((path, data, size))
+@@ -1807,3 +1863,7 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
+         unsafe { device.destroy_pipeline_cache(cache.0, None) };
+     }
+ }
++
++#[cfg(test)]
++#[path = "tests/pipeline_checkpoint.rs"]
++mod pipeline_checkpoint_tests;
+diff --git a/crates/metal2vulkan-runtime/src/tests/pipeline_checkpoint.rs b/crates/metal2vulkan-runtime/src/tests/pipeline_checkpoint.rs
+new file mode 100644
+index 0000000..25a8360
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/pipeline_checkpoint.rs
+@@ -0,0 +1,133 @@
++//! Checkpoint pacing and real reaper lookup/write with a test Vulkan dispatch.
++
++use super::*;
++
++#[test]
++fn idle_small_growth_checkpoints_once_without_a_new_creation() {
++    let caches = Caches::new(None, DEFAULT_CAP, &Counters::new());
++    let now = 100_000_000;
++    assert_eq!(caches.look_in(now), None);
++    let PipelineCheckpoint::Later(at) = pipeline_checkpoint(800, 820, now, 0) else {
++        panic!("small growth should be deferred");
++    };
++    assert_eq!(at, now + SMALL_GROWTH_MIN_NANOS);
++    caches.pipeline_checkpoint_at.store(at, Relaxed);
++    assert_eq!(caches.look_in(now), Some(Duration::from_nanos(at - now)));
++    assert_eq!(caches.look_in(at), Some(Duration::ZERO));
++    assert_eq!(
++        pipeline_checkpoint(800, 840, at - 1, at),
++        PipelineCheckpoint::Later(at)
++    );
++    assert_eq!(
++        pipeline_checkpoint(800, 840, at, at),
++        PipelineCheckpoint::Write
++    );
++    assert_eq!(
++        pipeline_checkpoint(840, 840, at, at),
++        PipelineCheckpoint::Clean
++    );
++}
++
++#[test]
++fn large_blobs_do_not_checkpoint_tiny_changes_at_the_small_blob_rate() {
++    let written = 64 << 20;
++    let now = 100;
++    assert_eq!(
++        pipeline_checkpoint(written, written + 4096, now, 0),
++        PipelineCheckpoint::Later(now + 36_000_000_000),
++    );
++}
++
++#[test]
++fn deferred_reaper_look_persists_a_blob_without_another_creation() {
++    use ash::vk::Handle;
++    use std::ffi::c_void;
++
++    const SIZE: usize = 824;
++    const DATA: [u8; SIZE] = [0xa3; SIZE];
++
++    unsafe extern "system" fn get_cache_data(
++        _: vk::Device,
++        _: vk::PipelineCache,
++        size: *mut usize,
++        data: *mut c_void,
++    ) -> vk::Result {
++        if !data.is_null() {
++            // SAFETY: this is the size of the caller's output buffer, per the Vulkan ABI.
++            if unsafe { *size } < SIZE {
++                return vk::Result::INCOMPLETE;
++            }
++            // SAFETY: we checked that the buffer can hold SIZE bytes; DATA is separate.
++            unsafe { std::ptr::copy_nonoverlapping(DATA.as_ptr(), data.cast::<u8>(), SIZE) };
++        }
++        // SAFETY: Vulkan provides a writable size pointer even in the size-only query.
++        unsafe { *size = SIZE };
++        vk::Result::SUCCESS
++    }
++
++    // SAFETY: the only call made through this device is the named test getter.
++    let device = unsafe {
++        ash::Device::load_with(
++            |name| match name.to_bytes() {
++                b"vkGetPipelineCacheData" => get_cache_data as *const c_void,
++                _ => std::ptr::null(),
++            },
++            vk::Device::from_raw(1),
++        )
++    };
++    let counters = Counters::new();
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-checkpoint-{}-{}",
++        std::process::id(),
++        host_time()
++    ));
++    let caches = Caches::new(Some(&dir), DEFAULT_CAP, &counters);
++    let path = dir.join("pipelines-test");
++    caches.blob.set(path.clone()).unwrap();
++    {
++        let mut pipelines = lock(&caches.pipelines);
++        pipelines.written = 800;
++        pipelines.current = Some(Arc::new(PipelineCache(vk::PipelineCache::from_raw(2))));
++    }
++
++    // SAFETY: the fake cache belongs to the fake device; no creation thread exists.
++    unsafe { caches.look(&device, &counters) };
++    assert!(!path.exists(), "quiet look must defer subthreshold growth");
++    assert_ne!(caches.pipeline_checkpoint_at.load(Relaxed), 0);
++    assert!(!caches.grown.load(SeqCst));
++
++    // Simulate the timer expiring without a guest creation, then execute the real reaper
++    // lookup and write path. No five-second test sleep or driver needed.
++    let now = host_time().max(1);
++    caches.pipeline_checkpoint_at.store(now, Relaxed);
++    assert_eq!(caches.look_in(now), Some(Duration::ZERO));
++    // SAFETY: same fake device and exclusive test ownership as above.
++    unsafe { caches.look(&device, &counters) };
++    assert_eq!(unframe(&fs::read(&path).unwrap()), Some(DATA.as_slice()));
++    assert_eq!(lock(&caches.pipelines).written, SIZE as u64);
++    assert_eq!(caches.look_in(host_time()), None);
++    caches.join_removal();
++    drop(caches);
++    fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn substantial_growth_does_not_wait_and_checkpoint_respects_quiet_window() {
++    let caches = Caches::new(None, DEFAULT_CAP, &Counters::new());
++    let now = 100_000_000;
++    let at = now + SMALL_GROWTH_MIN_NANOS;
++    assert_eq!(
++        pipeline_checkpoint(800, 901, now, at),
++        PipelineCheckpoint::Write
++    );
++    caches.pipeline_checkpoint_at.store(at, Relaxed);
++    caches.grown.store(true, SeqCst);
++    caches.created.store(now, Relaxed);
++    assert_eq!(caches.look_in(now), Some(Duration::from_nanos(QUIET_NANOS)));
++    caches.grown.store(false, SeqCst);
++    caches.created.store(at - 1, Relaxed);
++    assert_eq!(
++        caches.look_in(at),
++        Some(Duration::from_nanos(QUIET_NANOS - 1))
++    );
++}

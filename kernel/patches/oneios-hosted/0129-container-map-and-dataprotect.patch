@@ -1,0 +1,433 @@
+# Remediate Sandbox system container mapping and akd/adid temp paths (opt-in), plus bounded __mac_syscall ENOTSUP diagnostics.
+# 1. With oneios-container-fix=1 (default 0 preserves S24 Ultra behavior):
+#    - Mark /private/var Data mount with MNTK_SYSTEM | MNTK_SYSTEMDATA (vfs_setmntsystem/data -> MNT_EXT_ROOT_DATA_VOL).
+#    - Expose MNT_CPROTECT in userland statfs/fstatfs/getfsstat/VFS_CTL_STATFS64/ATTR_VOL_MOUNTFLAGS for rw APFS when
+#      owner-dataprotect != 0, keeping mp->mnt_flag unchanged so apfs.kext never attempts SEP key wrapping and 0127's
+#      oneios_data_volume_unencrypted() continues to work identically.
+#    - Idempotently ensure /private/var/tmp (0:0 01777) and /private/var/containers/* + mobile/tmp + keybags exist pre-launchd.
+# 2. Always (unless oneios-mac-enotsup=0): log up to 32 __mac_syscall ENOTSUP (45) failures with process, policy, call, and stage.
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index d1834f0..3934670 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10001,6 +10001,125 @@ oneios_swap_folder(void)
+ 	vnode_put(vp);
+ }
+ 
++/*
++ * 0129: Ensure Data volume container hierarchy and /private/var/tmp exist
++ * before launchd runs (when oneios-container-fix=1). Existing directories
++ * keep their ownership and contents; /private/var/tmp is normalized to 01777.
++ */
++struct oneios_container_dir_spec {
++	const char *path;
++	uid_t uid;
++	gid_t gid;
++	mode_t mode;
++	bool enforce_existing;
++};
++
++static int
++oneios_ensure_dir_spec(vfs_context_t ctx, const struct oneios_container_dir_spec *spec,
++    bool *created_out, bool *fixed_out, bool *non_dir_out)
++{
++	*created_out = false;
++	*fixed_out = false;
++	*non_dir_out = false;
++
++	vnode_t vp = NULLVP;
++	bool made = false;
++	int error = vnode_lookup(spec->path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error == ENOENT) {
++		error = oneios_kern_mkdir(spec->path, (int)(spec->mode & ACCESSPERMS), ctx);
++		if (error == 0) {
++			made = true;
++			error = vnode_lookup(spec->path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++		}
++	}
++	if (error != 0) {
++		return error;
++	}
++	if (vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		*non_dir_out = true;
++		return 0;
++	}
++	if (made || spec->enforce_existing) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_uid);
++		VATTR_WANTED(&va, va_gid);
++		VATTR_WANTED(&va, va_mode);
++		error = vnode_getattr(vp, &va, ctx);
++		if (error == 0 && (va.va_uid != spec->uid || va.va_gid != spec->gid ||
++		    (va.va_mode & ALLPERMS) != spec->mode)) {
++			struct vnode_attr want;
++			VATTR_INIT(&want);
++			VATTR_SET(&want, va_uid, spec->uid);
++			VATTR_SET(&want, va_gid, spec->gid);
++			VATTR_SET(&want, va_mode, spec->mode);
++			error = vnode_setattr(vp, &want, ctx);
++			if (error == 0 && !made) {
++				*fixed_out = true;
++			}
++		}
++	}
++	vnode_put(vp);
++	*created_out = made;
++	return error;
++}
++
++static void
++oneios_container_dirs(void)
++{
++	if (!oneios_container_fix_enabled()) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t var_vp = NULLVP;
++	int error = vnode_lookup("/private/var", 0, &var_vp, ctx);
++	if (error != 0) {
++		printf("oneios-container: /private/var lookup failed (%d); skipping dir seed\n", error);
++		return;
++	}
++	mount_t var_mp = vnode_mount(var_vp);
++	bool rw_apfs = var_mp != NULL && !vfs_isrdonly(var_mp) &&
++	    strcmp(vfs_statfs(var_mp)->f_fstypename, "apfs") == 0;
++	vnode_put(var_vp);
++	if (!rw_apfs) {
++		printf("oneios-container: /private/var is not rw apfs; skipping dir seed\n");
++		return;
++	}
++
++	static const struct oneios_container_dir_spec specs[] = {
++		{ "/private/var/tmp",                         0,   0,   01777, true  },
++		{ "/private/var/mobile",                      501, 501, 0755,  false },
++		{ "/private/var/mobile/tmp",                  501, 501, 0755,  false },
++		{ "/private/var/containers",                  0,   0,   0755,  false },
++		{ "/private/var/containers/Bundle",           33,  33,  0755,  false },
++		{ "/private/var/containers/Data",             0,   0,   0755,  false },
++		{ "/private/var/containers/Data/System",      0,   0,   0755,  false },
++		{ "/private/var/containers/Shared",           0,   0,   0755,  false },
++		{ "/private/var/containers/Shared/SystemGroup", 0, 0, 0755,  false },
++		{ "/private/var/containers/Temp",             0,   0,   0755,  false },
++		{ "/private/var/keybags",                     0,   0,   0700,  false },
++	};
++	uint32_t ok = 0, created = 0, fixed = 0, non_dir = 0;
++	int first_err = 0;
++	const char *first_path = "none";
++	for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
++		bool made = false, rep = false, nd = false;
++		int rc = oneios_ensure_dir_spec(ctx, &specs[i], &made, &rep, &nd);
++		if (rc == 0) {
++			ok++;
++			if (made) created++;
++			if (rep) fixed++;
++			if (nd) non_dir++;
++		} else if (first_err == 0) {
++			first_err = rc;
++			first_path = specs[i].path;
++		}
++	}
++	printf("oneios-container: dirs ok=%u/%zu created=%u fixed=%u non_dir=%u err=%d (%s)\n",
++	    ok, sizeof(specs) / sizeof(specs[0]), created, fixed, non_dir, first_err, first_path);
++}
++
+ /*
+  * OneiOS hosted (0060): what lsd and iconservicesagent find of their stores when they start, said before launchd, so a
+  * boot's log tells whether the work they do at start is the stores' fault. lsd: each data container's Library/Caches
+@@ -11324,6 +11443,7 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	oneios_feature_flags_off(p, scratch);         /* 0048 */
+ 	oneios_jobs_disable();                        /* 0053 */
+ 	oneios_swap_folder();                         /* 0057 */
++	oneios_container_dirs();                      /* 0129 */
+ 	oneios_log_persist();                         /* 0070 */
+ 	oneios_audio_tunings(p, scratch);             /* 0078 */
+ 	oneios_cmcapture_model(p, scratch);           /* 0088 */
+@@ -11936,6 +12056,15 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ #endif
+ 	/* The probe owns its child and leaves the regular init path running. */
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++#if XNU_HOSTED
++	if (!error && data_mount != NULL && oneios_container_fix_enabled()) {
++		vfs_setmntsystem(data_mount);
++		vfs_setmntsystemdata(data_mount);
++		printf("oneios-container: /private/var marked MNTK_SYSTEM|MNTK_SYSTEMDATA "
++		    "(f_flags_ext=0x%x cp_vis=0x%x)\n",
++		    vfs_getextflags(data_mount), oneios_cp_emul_visflags(data_mount));
++	}
++#endif
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
+diff --git a/bsd/sys/mount_internal.h b/bsd/sys/mount_internal.h
+index 21456ac..ae49c84 100644
+--- a/bsd/sys/mount_internal.h
++++ b/bsd/sys/mount_internal.h
+@@ -516,6 +516,11 @@ extern int num_trailing_0(uint64_t n);
+ /* sync lock */
+ extern int sync_timeout_seconds;
+ 
++#if XNU_HOSTED
++int	 oneios_container_fix_enabled(void);
++uint32_t oneios_cp_emul_visflags(mount_t mp);
++#endif
++
+ KALLOC_TYPE_DECLARE(mount_zone);
+ 
+ __END_DECLS
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 3f519b3..48d13c7 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3823,6 +3823,54 @@ native_dataprotect_emulated(vnode_t vp)
+ 	       (vnode_isreg(vp) || vnode_isdir(vp));
+ }
+ 
++#if XNU_HOSTED
++/*
++ * 0129: Opt-in container mapping and MNT_CPROTECT visibility fix
++ * (oneios-container-fix=1). Default 0 keeps S24 Ultra behavior unchanged.
++ */
++int
++oneios_container_fix_enabled(void)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		uint32_t value = 0;
++		(void)PE_parse_boot_argn("oneios-container-fix", &value, sizeof(value));
++		enabled = (value == 1);
++	}
++	return enabled;
++}
++
++/*
++ * Report MNT_CPROTECT in userland statfs/ATTR_VOL_MOUNTFLAGS when 0022 xattr
++ * emulation and oneios-container-fix=1 are both active, while leaving
++ * mp->mnt_flag untouched so apfs.kext never attempts SEP key wrapping.
++ */
++uint32_t
++oneios_cp_emul_visflags(mount_t mp)
++{
++	static int dp_enabled = -1;
++	if (!oneios_container_fix_enabled() || mp == NULL) {
++		return 0;
++	}
++	if (dp_enabled < 0) {
++		uint32_t value = 1;
++		(void)PE_parse_boot_argn("owner-dataprotect", &value, sizeof(value));
++		dp_enabled = (value == 1);
++	}
++	if (!dp_enabled) {
++		return 0;
++	}
++	if ((vfs_flags(mp) & (MNT_CPROTECT | MNT_ROOTFS | MNT_RDONLY)) != 0) {
++		return 0;
++	}
++	if ((mp->mnt_kern_flag & MNTK_SYSTEMDATA) == 0 &&
++	    strcmp(vfs_statfs(mp)->f_fstypename, "apfs") != 0) {
++		return 0;
++	}
++	return MNT_CPROTECT;
++}
++#endif /* XNU_HOSTED */
++
+ static void
+ native_dataprotect_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ {
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index de5e05a..fbdc8e3 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -1581,7 +1581,11 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 		ab.actual.volattr |= ATTR_VOL_NAME;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTFLAGS) {
++#if XNU_HOSTED
++		ATTR_PACK_CAST(&ab, uint32_t, mnt->mnt_flag | oneios_cp_emul_visflags(mnt));
++#else
+ 		ATTR_PACK_CAST(&ab, uint32_t, mnt->mnt_flag);
++#endif
+ 		ab.actual.volattr |= ATTR_VOL_MOUNTFLAGS;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTEDDEVICE) {
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..a1acc96 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -5039,7 +5039,11 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+ 			struct user64_statfs *sfs = &sfsbuf->osfs64;
+ 
+ 			bzero(sfs, sizeof(*sfs));
++#if XNU_HOSTED
++			sfs->f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) | oneios_cp_emul_visflags(mp);
++#else
+ 			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++#endif
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 			sfs->f_bsize = (user64_long_t)sp->f_bsize;
+ 			sfs->f_iosize = (user64_long_t)sp->f_iosize;
+@@ -5060,7 +5064,11 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+ 			long temp;
+ 
+ 			bzero(sfs, sizeof(*sfs));
++#if XNU_HOSTED
++			sfs->f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) | oneios_cp_emul_visflags(mp);
++#else
+ 			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++#endif
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 
+ 			/*
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 17aafb5..c89fa68 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3844,7 +3844,11 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	sfs->f_fsid = vsfs->f_fsid;
+ 	sfs->f_owner = vsfs->f_owner;
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
++#if XNU_HOSTED
++	sfs->f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) | oneios_cp_emul_visflags(mp);
++#else
+ 	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++#endif
+ 	sfs->f_fssubtype = vsfs->f_fssubtype;
+ 	sfs->f_flags_ext = vfs_getextflags(mp);
+ 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
+@@ -14654,7 +14658,11 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		struct user64_statfs sfs;
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
++#if XNU_HOSTED
++		sfs.f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) | oneios_cp_emul_visflags(mp);
++#else
+ 		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++#endif
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
+@@ -14680,7 +14688,11 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+ 
++#if XNU_HOSTED
++		sfs.f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) | oneios_cp_emul_visflags(mp);
++#else
+ 		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++#endif
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 
+diff --git a/security/mac_base.c b/security/mac_base.c
+index 9f90247..c78ca38 100644
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -96,6 +96,10 @@
+ #include <kern/kalloc.h>
+ #include <kern/sched_prim.h>
+ #include <kern/task.h>
++#if XNU_HOSTED
++#include <os/atomic_private.h>
++#include <pexpert/pexpert.h>
++#endif
+ 
+ #if CONFIG_MACF
+ #include <security/mac.h>
+@@ -1545,6 +1549,41 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
+ 	return error;
+ }
+ 
++#if XNU_HOSTED
++/*
++ * 0129: Bounded lasting diagnostic for __mac_syscall ENOTSUP (errno 45) failures.
++ */
++#define ONEIOS_MAC_ENOTSUP_LOG_CAP 32
++static int oneios_mac_enotsup_logged = 0;
++
++static void
++oneios_log_mac_syscall_enotsup(proc_t p, const char *target, int call,
++    const char *stage, int error)
++{
++	static int enabled = -1;
++	if (error != ENOTSUP) {
++		return;
++	}
++	if (enabled < 0) {
++		uint32_t on = 1;
++		(void)PE_parse_boot_argn("oneios-mac-enotsup", &on, sizeof(on));
++		enabled = (on != 0);
++	}
++	if (!enabled) {
++		return;
++	}
++	if (os_atomic_inc_orig(&oneios_mac_enotsup_logged, relaxed) >= ONEIOS_MAC_ENOTSUP_LOG_CAP) {
++		return;
++	}
++	printf("oneios-mac-syscall: %s[%d] __mac_syscall(\"%s\", %d) -> ENOTSUP (%s)\n",
++	    p != NULL ? proc_best_name(p) : "?",
++	    p != NULL ? proc_getpid(p) : -1,
++	    target != NULL ? target : "?",
++	    call,
++	    stage != NULL ? stage : "?");
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  * __mac_syscall: Perform a MAC policy system call
+  *
+@@ -1568,6 +1607,9 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 	int error;
+ 	u_int i;
+ 	size_t ulen;
++#if XNU_HOSTED
++	const char *oneios_stage = "none";
++#endif
+ 
+ 	error = copyinstr(uap->policy, target, sizeof(target), &ulen);
+ 	if (error) {
+@@ -1578,7 +1620,12 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 
+ 	error = mac_proc_check_mac_syscall(p, target, uap->call);
+ 	if (error) {
++#if XNU_HOSTED
++		oneios_stage = "check";
++		goto done;
++#else
+ 		return error;
++#endif
+ 	}
+ 
+ 	error = ENOPOLICY;
+@@ -1591,6 +1638,9 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 
+ 		if (strcmp(mpc->mpc_name, target) == 0 &&
+ 		    mpc->mpc_ops->mpo_policy_syscall != NULL) {
++#if XNU_HOSTED
++			oneios_stage = "policy";
++#endif
+ 			error = mpc->mpc_ops->mpo_policy_syscall(p,
+ 			    uap->call, uap->arg);
+ 			goto done;
+@@ -1605,6 +1655,9 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 
+ 			if (strcmp(mpc->mpc_name, target) == 0 &&
+ 			    mpc->mpc_ops->mpo_policy_syscall != NULL) {
++#if XNU_HOSTED
++				oneios_stage = "policy";
++#endif
+ 				error = mpc->mpc_ops->mpo_policy_syscall(p,
+ 				    uap->call, uap->arg);
+ 				break;
+@@ -1614,6 +1667,11 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 	}
+ 
+ done:
++#if XNU_HOSTED
++	if (error == ENOTSUP) {
++		oneios_log_mac_syscall_enotsup(p, target, uap->call, oneios_stage, error);
++	}
++#endif
+ 	return error;
+ }
+ 

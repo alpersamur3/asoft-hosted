@@ -1,0 +1,16 @@
+[package]
+name = "oneios-sapd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "opt-in storefront-signing (sapd) staging for an already-built OneiOS image set"
+
+[dependencies]
+anyhow.workspace = true
+oneios-common.workspace = true
+oneios-tweaks.workspace = true
+oneios-ios.workspace = true
+# `sapd kit-fetch` (kit_transfer): the network is oneios-image's transfer (ureq, byte ranges), the kit's zstd
+# stream is read with ruzstd, so the phone needs no `zstd` program.
+oneios-image.workspace = true
+ruzstd.workspace = true

@@ -1,0 +1,27 @@
+# onecell: Android telephony parser (`onecell-parse`), `wifi=cell` uplink verdict, and direct Android Stable AIDL
+# `IRadio*` v2 host client + `cellctl` binary for Samsung S24 Ultra `rild` (docs/cellular.md).
+#   cargo test --manifest-path runtime/Cargo.toml -p onecell
+#   cargo build --release --manifest-path runtime/Cargo.toml --target aarch64-linux-android -p onecell --bin cellctl
+[package]
+name = "onecell"
+description = "Cellular state parser, wifi=cell verdict, and Android AIDL IRadio v2 host client for S24 Ultra rild"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cellctl"
+path = "src/bin/cellctl.rs"
+
+[dependencies]
+libc.workspace = true
+onebridges.workspace = true
+onecell-parse = { path = "parse" }
+
+[lints]
+workspace = true

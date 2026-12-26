@@ -1,0 +1,150 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4986,6 +4986,135 @@
+ 	    client ? client->getMetaClass()->getClassName() : "");
+ }
+ #endif
++
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0111): RunningBoard's GPU role, answered by a role-only client (oneios-gpu-role=1; off by default).
++ * -[RBXNUWrapper init] opens AGXAccelerator (adopted into IOGPU) with type 1 | options << 16, which NativeAdreno
++ * refuses (kIOReturnUnsupported), causing "setGPURole:pid: failed due to nil IOGPU device ref" on app transitions.
++ * With oneios-gpu-role=1, an open of AGXAccelerator with IOGPU's type (1, options < 0x100) by a process carrying
++ * com.apple.private.set-gpu-role (runningboardd) receives OneiOSGPURoleUserClient (chain adopts IOGPUDeviceUserClient),
++ * which answers IOGPUDeviceCreate's reads (selectors 0, 2, 4: 0x40, 0x218, 0x20 bytes of zeros) and
++ * IOGPUDeviceSetAppGPURole (selector 33, scalars {pid, role}) with success; all other selectors return unsupported.
++ * The boot-arg gate runs first before any IOKit/XNU pointer dereference or getMetaClass() call.
++ * GPU scheduling is unchanged; when disabled (default 0) the hook returns immediately.
++ */
++class OneiOSGPURoleUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(OneiOSGPURoleUserClient);
++public:
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	MIG_SERVER_ROUTINE virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
++	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(OneiOSGPURoleUserClient, IOUserClient)
++
++static SInt32 hosted_gpu_role_calls;
++
++IOReturn
++OneiOSGPURoleUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++OneiOSGPURoleUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
++    IOExternalMethodDispatch * dispatch __unused, OSObject * target __unused, void * reference __unused)
++{
++	if (!args) {
++		return kIOReturnBadArgument;
++	}
++	if (selector == 0 || selector == 2 || selector == 4) {
++		/* IOGPUDeviceCreateWithOptions' reads: IOConnectCallStructMethod with no input, struct output of this size */
++		const uint32_t size = selector == 0 ? 0x40 : selector == 2 ? 0x218 : 0x20;
++		if (args->scalarInputCount || args->structureInputSize || args->structureInputDescriptor || args->scalarOutputCount
++		    || args->structureOutputDescriptor || !args->structureOutput || args->structureOutputSize != size) {
++			return kIOReturnBadArgument;
++		}
++		bzero(args->structureOutput, size);
++		return kIOReturnSuccess;
++	}
++	if (selector == 33) {
++		/* IOGPUDeviceSetAppGPURole: IOConnectCallScalarMethod(33, {pid, role}, 2, NULL, NULL) */
++		if (args->scalarInputCount != 2 || args->structureInputSize || args->structureInputDescriptor || args->scalarOutputCount
++		    || args->structureOutputSize || args->structureOutputDescriptor) {
++			return kIOReturnBadArgument;
++		}
++		const int pid = (int) args->scalarInput[0];
++		const uint32_t role = (uint32_t) args->scalarInput[1];
++		const SInt32 call = OSIncrementAtomic(&hosted_gpu_role_calls) + 1;
++		if (call <= 32 || !(call % 1000)) {
++			IOLog("oneios-gpu-role: pid %d role %u (%s), call %d\n", pid, role,
++			    role == 0 ? "focal UI" : role == 1 ? "UI" : role == 2 ? "other" : "unknown", (int) call);
++		}
++		return kIOReturnSuccess;
++	}
++	return kIOReturnUnsupported;
++}
++
++/* true: it decided the open (the client made, or *res its failure); false: the service's newUserClient decides */
++static bool
++hosted_gpu_role_open(IOService * service, task_t owningTask, uint32_t type, IOUserClient ** client, IOReturn * res)
++{
++	static int wanted = -1;
++	static volatile UInt32 adoption;        /* 0 not tried, 1 being tried, 2 tried */
++	static bool adopted;
++	if (wanted < 0) {
++		uint32_t value = 0;
++		PE_parse_boot_argn("oneios-gpu-role", &value, sizeof(value));
++		wanted = value == 1;
++	}
++	if (!wanted) {
++		return false;
++	}
++	/* IOGPU's type: 1 with small options above it (not the Metal plug-in's progress markers, 0x4147xxxx) */
++	if (!service || !client || !res || (type & 0xffff) != 1 || (type >> 16) >= 0x100) {
++		return false;
++	}
++	const OSMetaClass * meta = service->getMetaClass();
++	if (!meta || strcmp(meta->getClassName(), "AGXAccelerator") != 0) {
++		return false;
++	}
++	if (!IOTaskHasEntitlement(owningTask, "com.apple.private.set-gpu-role")) {
++		return false;
++	}
++	/* the chain is adopted once, before the first instance (OSMetaClassAdoptSuperclass takes a class with none) */
++	if (OSCompareAndSwap(0, 1, &adoption)) {
++		adopted = OSMetaClassAdoptSuperclass("OneiOSGPURoleUserClient", "IOGPUDeviceUserClient");
++		OSMemoryBarrier();
++		adoption = 2;
++	} else if (adoption != 2) {
++		return false;
++	}
++	OneiOSGPURoleUserClient * role = new OneiOSGPURoleUserClient;
++	if (!role || !role->initWithTask(owningTask, (void *) owningTask, type)) {
++		OSSafeReleaseNULL(role);
++		*res = kIOReturnNoMemory;
++		return true;
++	}
++	if (!role->attach(service)) {
++		role->release();
++		*res = kIOReturnNotAttached;
++		return true;
++	}
++	if (!role->start(service)) {
++		role->detach(service);
++		role->release();
++		*res = kIOReturnError;
++		return true;
++	}
++	char name[33] = {};
++	proc_name(proc_selfpid(), name, sizeof(name));
++	IOLog("oneios-gpu-role: %s[%d] opens AGXAccelerator with IOGPU's type %#x: a role client (chain adopted: %s): "
++	    "IOGPUDeviceCreate's reads answered empty, IOGPUDeviceSetAppGPURole taken; the GPU's scheduling is unchanged\n",
++	    name, proc_selfpid(), type, adopted ? "yes" : "no");
++	*client = role;
++	*res = kIOReturnSuccess;
++	return true;
++}
++#endif /* XNU_HOSTED */
+ 
+ #if XNU_HOSTED
+ #define is_io_service_open_extended hosted_impl_is_io_service_open_extended
+@@ -5074,6 +5203,10 @@
+ 			}
+ 		}
+ #endif
++#if XNU_HOSTED
++		/* 0111: IOGPU's open of the accelerator by RunningBoard (oneios-gpu-role=1), else the service decides */
++		if (!hosted_gpu_role_open(service, owningTask, connect_type, &client, &res))
++#endif
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
+ 

@@ -1,0 +1,6 @@
+[gsm.network.type]: [LTE,Unknown]
+[gsm.sim.state]: [READY,ABSENT]
+[gsm.version.baseband]: [S928BXXS6EZJ1,S928BXXS6EZJ1]
+[persist.radio.airplane_mode_on]: [0]
+[persist.radio.multisim.config]: [dsds]
+[ril.data.intfprefix]: [rmnet_data]

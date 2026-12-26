@@ -1,0 +1,26 @@
+[package]
+name = "oneios-tweaks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# `oneios-tool image tweaks`: the root tweaks and the image build's userland hook (the port of userland/roottweak and
+# userland/image-hook). A library for
+# `serve`'s `tweaks` request and the image build on the phone; it starts no program.
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+sha2.workspace = true
+libc.workspace = true
+# json: the JSON records and reports; job: the request's stop and its byte count
+oneios-common.workspace = true
+# the OS volume read from its image (the phone mounts nothing): its APFS reader
+oneios-image.workspace = true
+# sha1: a code directory of hash type 1 (macho.rs; roottweak/macho.py uses hashlib)
+sha1 = "0.11"
+# the property lists, binary and XML, read and written (plist.rs)
+plist = { version = "1", default-features = false }
+# userland/config/*.toml as tomllib reads them (the tables' order kept)
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse", "preserve_order"] }
+# boot-check's launchd.log lines (roottweak/bootcheck.py)
+regex = "1"

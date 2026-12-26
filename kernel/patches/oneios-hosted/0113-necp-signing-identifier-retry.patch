@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Ported from brunostjohn/ios-on-switch-lmao (0150b66424, "xnu-12377: evaluate NECP SIGNING_IDENTIFIER outside APP_ID
+# with drop retry").
+#
+# iOS 27's networkd installs local-network NECP socket policies carrying NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER
+# without NECP_KERNEL_CONDITION_APP_ID, paired with DROP policies bearing flag 0x08
+# (NECP_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER). Stock xnu-12377.121.6 evaluates SIGNING_IDENTIFIER only inside the
+# APP_ID branch, omits it in necp_kernel_socket_policy_is_unnecessary(), and ignores drop flag 0x08 — dropping sharingd
+# / AirDrop local-network connections over awdl0. Under #if XNU_HOSTED, evaluate SIGNING_IDENTIFIER independently,
+# deferring standalone SIGNING_IDENTIFIER rules until a DROP with flag 0x08 rewinds and retries the session.
+diff --git a/bsd/net/necp.h b/bsd/net/necp.h
+--- a/bsd/net/necp.h
++++ b/bsd/net/necp.h
+@@ -269,6 +269,9 @@
+  * DROP Result Flags
+  */
+ #define NECP_POLICY_DROP_FLAG_LOCAL_NETWORK             0x01
+ #define NECP_POLICY_DROP_FLAG_SUPPRESS_ALERTS           0x02
++#if XNU_HOSTED
++#define NECP_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER  0x08
++#endif
+ 
+ /*
+@@ -1304,6 +1307,9 @@
+ 
+ #define NECP_KERNEL_POLICY_DROP_FLAG_LOCAL_NETWORK              NECP_POLICY_DROP_FLAG_LOCAL_NETWORK
+ #define NECP_KERNEL_POLICY_DROP_FLAG_SUPPRESS_ALERTS            NECP_POLICY_DROP_FLAG_SUPPRESS_ALERTS
++#if XNU_HOSTED
++#define NECP_KERNEL_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER   NECP_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER
++#endif
+ 
+ typedef union {
+ 	u_int                                           tunnel_interface_index;
+diff --git a/bsd/net/necp.c b/bsd/net/necp.c
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -5522,9 +5522,17 @@
+ 		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_APP_ID &&
+ 		    compared_policy->cond_app_id != policy->cond_app_id) {
+ 			continue;
+ 		}
+ 
++#if XNU_HOSTED
++		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER &&
++		    (compared_policy->cond_signing_identifier == NULL || policy->cond_signing_identifier == NULL ||
++		    strcmp(compared_policy->cond_signing_identifier, policy->cond_signing_identifier) != 0)) {
++			continue;
++		}
++#endif
++
+ 		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_REAL_APP_ID &&
+ 		    compared_policy->cond_real_app_id != policy->cond_real_app_id) {
+ 			continue;
+ 		}
+@@ -9133,7 +9141,13 @@
+     u_int32_t bound_interface_xflags,
+     struct necp_socket_info *info,
+     bool is_delegated,
+-    struct socket *socket)
++#if XNU_HOSTED
++    struct socket *socket,
++    bool check_signing_id,
++    bool *skipped_signing_id)
++#else
++    struct socket *socket)
++#endif
+ {
+ 	if (!(kernel_policy->condition_mask & NECP_KERNEL_CONDITION_ALL_INTERFACES)) {
+ 		if (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_BOUND_INTERFACE) {
+@@ -9203,32 +9217,67 @@
+ 				return FALSE;
+ 			}
+ 		}
++#if XNU_HOSTED
++	}
++
++	if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER ||
++	    kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
++		if (!check_signing_id && !(kernel_policy->condition_mask & NECP_KERNEL_CONDITION_APP_ID)) {
++			if (skipped_signing_id != NULL) {
++				*skipped_signing_id = true;
++			}
++			return FALSE;
++		}
++		u_int8_t matched = necp_boolean_state_false;
++		const char *signing_id __null_terminated = cs_identity_get(proc ? proc : current_proc());
++		NECP_DATA_TRACE_LOG_CONDITION_SOCKET_STR(debug, socket, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
++		    "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
++		    kernel_policy->cond_signing_identifier ? kernel_policy->cond_signing_identifier : "<n/a>",
++		    signing_id ? signing_id : "<n/a>");
++		if (signing_id != NULL && kernel_policy->cond_signing_identifier != NULL) {
++			if (strcmp(signing_id, kernel_policy->cond_signing_identifier) == 0) {
++				matched = necp_boolean_state_true;
++			}
++		}
++
++		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
++			if (matched == necp_boolean_state_true) {
++				return FALSE;
++			}
++		} else {
++			if (matched != necp_boolean_state_true) {
++				return FALSE;
++			}
++		}
++	}
++#else
+ 
+ 		// Check signing identifier only after APP ID matched
+ 		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER ||
+ 		    kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
+ 			u_int8_t matched = necp_boolean_state_false;
+ 			const char *signing_id __null_terminated = cs_identity_get(proc ? proc : current_proc());
+ 			NECP_DATA_TRACE_LOG_CONDITION_SOCKET_STR(debug, socket, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
+ 			    "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
+ 			    kernel_policy->cond_signing_identifier ? kernel_policy->cond_signing_identifier : "<n/a>",
+ 			    signing_id ? signing_id : "<n/a>");
+ 			if (signing_id != NULL) {
+ 				if (strcmp(signing_id, kernel_policy->cond_signing_identifier) == 0) {
+ 					matched = necp_boolean_state_true;
+ 				}
+ 			}
+ 
+ 			if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
+ 				if (matched == necp_boolean_state_true) {
+ 					return FALSE;
+ 				}
+ 			} else {
+ 				if (matched != necp_boolean_state_true) {
+ 					return FALSE;
+ 				}
+ 			}
+ 		}
+ 	}
++#endif
+ 
+ 	if (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_REAL_APP_ID) {
+@@ -10166,5 +10215,20 @@
+ 	*return_drop_dest_policy_result = NECP_KERNEL_POLICY_RESULT_NONE;
+ 
+ 	if (policy_search_array != NULL) {
++#if XNU_HOSTED
++		u_int32_t current_session_order = 0;
++		int session_start_index = -1;
++		bool check_signing_id = false;
++		bool skipped_signing_id = false;
++		u_int32_t saved_netagent_ids[NECP_MAX_NETAGENTS] = {};
++		u_int32_t saved_netagent_use_flags[NECP_MAX_NETAGENTS] = {};
++		size_t saved_netagent_cursor = 0;
++		size_t saved_route_rule_id_count = 0;
++		necp_kernel_policy_filter saved_return_filter = 0;
++		u_int32_t saved_flow_divert_aggregate_unit = 0;
++		necp_kernel_policy_id saved_skip_policy_id = NECP_KERNEL_POLICY_ID_NONE;
++		bool saved_skipped_ip_result = false;
++		u_int32_t saved_drop_order = 0;
++#endif
+ 		for (i = 0; policy_search_array[i] != NULL; i++) {
+ 			NECP_DATA_TRACE_LOG_POLICY_SOCKET(debug, so, "SOCKET", "EXAMINING");
+@@ -10202,5 +10266,28 @@
+ 					NECP_DATA_TRACE_LOG_POLICY_SOCKET(debug, so, "SOCKET", "SKIP (cleared saved skip)");
+ 				}
+ 			}
++#if XNU_HOSTED
++			if (session_start_index < 0 || policy_search_array[i]->session_order != current_session_order) {
++				current_session_order = policy_search_array[i]->session_order;
++				session_start_index = i;
++				check_signing_id = false;
++				skipped_signing_id = false;
++				memcpy(&saved_netagent_ids, &netagent_ids, sizeof(saved_netagent_ids));
++				memcpy(&saved_netagent_use_flags, &netagent_use_flags, sizeof(saved_netagent_use_flags));
++				saved_netagent_cursor = netagent_cursor;
++				saved_route_rule_id_count = route_rule_id_count;
++				if (return_filter != NULL) {
++					saved_return_filter = *return_filter;
++				}
++				if (return_flow_divert_aggregate_unit != NULL) {
++					saved_flow_divert_aggregate_unit = *return_flow_divert_aggregate_unit;
++				}
++				if (skip_policy_id != NULL) {
++					saved_skip_policy_id = *skip_policy_id;
++				}
++				saved_skipped_ip_result = skipped_ip_result;
++				saved_drop_order = info->drop_order;
++			}
++#endif
+ 			if (skip_order) {
+ 				if (policy_search_array[i]->order < skip_order) {
+@@ -10265,6 +10352,12 @@
+ 			    info->bound_interface_xflags,
+ 			    info,
+ 			    info->is_delegated,
+-			    so)) {
++#if XNU_HOSTED
++			    so,
++			    check_signing_id,
++			    &skipped_signing_id)) {
++#else
++			    so)) {
++#endif
+ 				if (!debug && necp_data_tracing_session_order) {
+ 					if ((necp_data_tracing_session_order == policy_search_array[i]->session_order) &&
+@@ -10408,8 +10501,37 @@
+ 					info->drop_order = 0;
+ 					continue;
+ 				}
+ 
++#if XNU_HOSTED
++				if (policy_search_array[i]->result == NECP_KERNEL_POLICY_RESULT_DROP &&
++				    skipped_signing_id &&
++				    (policy_search_array[i]->result_parameter.drop_flags & NECP_KERNEL_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER)) {
++					skipped_signing_id = false;
++					check_signing_id = true;
++					memcpy(&netagent_ids, &saved_netagent_ids, sizeof(netagent_ids));
++					memcpy(&netagent_use_flags, &saved_netagent_use_flags, sizeof(saved_netagent_use_flags));
++					netagent_cursor = saved_netagent_cursor;
++					route_rule_id_count = saved_route_rule_id_count;
++					if (return_filter != NULL) {
++						*return_filter = saved_return_filter;
++					}
++					if (return_flow_divert_aggregate_unit != NULL) {
++						*return_flow_divert_aggregate_unit = saved_flow_divert_aggregate_unit;
++					}
++					if (skip_policy_id != NULL) {
++						*skip_policy_id = saved_skip_policy_id;
++					}
++					skipped_ip_result = saved_skipped_ip_result;
++					info->drop_order = saved_drop_order;
++					skip_order = 0;
++					skip_session_order = 0;
++					NECP_DATA_TRACE_LOG_POLICY_SOCKET(debug, so, "SOCKET", "RETRY SESSION (Signing Identifier Drop)");
++					i = session_start_index - 1;
++					continue;
++				}
++#endif
++
+ 				// Passed all tests, found a match
+ 				matched_policy = policy_search_array[i];
+ 				NECP_DATA_TRACE_LOG_SOCKET_RESULT(debug, so, "SOCKET", "RESULT - MATCHED POLICY");
+ 				break;

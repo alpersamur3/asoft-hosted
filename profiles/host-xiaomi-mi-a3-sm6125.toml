@@ -1,0 +1,107 @@
+# Host profile for OneiOS on the Xiaomi Mi A3 (laurel_sprout, Qualcomm SM6125 / Snapdragon 665 / Trinket).
+# Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
+# comes from its row in runtime/bridges/hw/host_device.rs (xiaomi-mi-a3, the source of truth: docs/hardware.md 7h).
+#
+# First non-Samsung Project Treble test device for OneiOS (docs/laurel-sprout.md, docs/treble.md).
+#
+# Marks: [F] read from akshaynexus/iOSPlus10 laurel-sprout b2ffcac (docs/laurel_sprout/) or measured live on the Mi A3
+# with OneiOS (2026-11-30), [I] inferred from SM6125 / 4.14 LineageOS Treble conventions, [U] unknown until measured on
+# the Mi A3 with OneiOS.
+#
+# Status: Booted iOS 27.0.1 (24A446) on live Mi A3 (ARMv8.0 software PAC/LSE/RCpc/FP16 emulation, 2D CPU compositing,
+# direct DRM/KMS 720x1560@60 in standalone Treble mode, 4 E + 4 P Kryo 260 cores; see docs/laurel-sprout.md).
+# The Mi A3 RAM-fit defaults below are sized from live Mi A3 measurements (MemTotal 5590 MiB, 219 live tasks) so
+# ram=auto locks fixed guest RAM with mlock and 0 swap.
+
+[host]
+name = "xiaomi-mi-a3"
+label = "Xiaomi Mi A3 (laurel_sprout, SM6125)"
+models = ["Mi A3"]                 # [F]
+devices = ["laurel_sprout"]        # [F]
+socs = ["SM6125", "Trinket"]       # [F] (ro.soc.model may be empty on 4.14 LineageOS builds)
+platforms = ["trinket"]            # [F]
+takeover = false
+form = "bar"
+android_os = "LineageOS 24 (4.14 kernel, legacy HIDL vendor HALs)" # [F]
+bootloader = "unlocked (verifiedbootstate=orange), A/B slots (_b stock / _a dual-boot Android)" # [F]
+
+[cpu]
+# [F] Qualcomm SM6125 (Snapdragon 665, Trinket):
+#   4x Kryo 260 Gold   (MIDR 0x51AF8002, Cortex-A73 class)
+#   4x Kryo 260 Silver (MIDR 0x51AF8014, Cortex-A53 class)
+#   /proc/cpuinfo Features: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid
+#   ARMv8.0 ONLY: NO PAC (paca/pacg), NO LSE (atomics), NO RCpc (lrcpc), NO PAN.
+topology = "kryo260-8core-4g4s"
+nvcpu_default = 8
+isa = "armv8.0"
+pac = false
+lse = false
+rcpc = false
+ios_image_note = "Stock arm64e iOS 27 (24A446) requires hardware PAC; bring up with arm64 iOS 16.5 (profiles/ios-16.5-a56.toml, 20F66) first or PAC-lowered arm64e research."
+
+[memory]
+# [F] 6 GB RAM (MemTotal 5738336 kB / ~5590 MiB on live Mi A3). Live steady-state measurement (219 tasks): page tables
+#     116 MiB (~507 KiB/task), kernel stacks 38 MiB, 2D-only without /dev/udmabuf (no KGSL buffer overhead).
+#     Fixed, locked RAM (ram-giveback=0, prefault + mlock, 0 swap) via xnuhost ram=auto using the Mi A3 fit defaults:
+#     tasks_bytes = 100 * 2 MiB + 100 * 1 MiB = 300 MiB, fixed = 512 + 0 + 300 = 812 MiB (preserving
+#     RAM_UNLOCK_MIN + RAM_VALVE_MARGIN headroom). Locks ~2.75-3.0 GiB standalone (MemAvailable ~3800-4200 MiB) or
+#     ~1.5 GiB hosted beside Android (MemAvailable ~2600-2800 MiB).
+mem_total_kb = 5738336
+ram = "auto"
+ram-gpu-reserve = 0
+ram-tasks = 200
+ram-tasks-awake = 100
+ram-task-cost = "2M"
+ram-session-reserve = "512M"
+
+[gpu]
+# [F] Adreno 610 v1 (/dev/kgsl-3d0, chipid 0x06010000, a610, 320-950 MHz, no GMU).
+# [I] Downstream 4.14 Android kernels typically lack /dev/udmabuf (CONFIG_UDMABUF); gpu=auto falls back cleanly to 2D
+#     unless udmabuf is enabled in the host kernel.
+chip_name = "Adreno 610 v1"
+chip_id = "0x06010000"
+kgsl_device = "/dev/kgsl-3d0"
+freq_mhz = "320-950"
+gmu = false
+udmabuf = "[U] typically absent on downstream 4.14 kernel (2D fallback)"
+backend = "auto"
+astc = 0
+
+[panel]
+# [F] 720x1560 @ 60 Hz, 320 dpi (@2x scale = 360x780 pt), Samsung s6e8fco or GVO r692a9 AMOLED,
+#     DCS backlight max_brightness = 2047, waterdrop notch 179.2x53 px, rounded corners 75 px.
+native_resolution = "720x1560"
+refresh_hz = 60
+density_dpi = 320
+scale = 2
+fallback = "720x1560@60"
+backlight_max = 2047
+notch_px = "179.2x53"
+corner_radius_px = 75
+
+[input]
+# [F] Goodix GT9883 or FocalTech FT3518 evdev touchscreen (non-Samsung).
+# [F] PM6125 PON (KEY_POWER) + GPIO 5 side keys (KEY_VOLUMEUP/DOWN): never grabbed (way back to Android).
+touch = "Goodix GT9883 or FocalTech FT3518 (evdev)"
+side_keys = "PM6125 PON + GPIO 5 (never_grab)"
+
+[peripherals]
+# [F] Hardware inventory from akshaynexus/iOSPlus10 laurel-sprout b2ffcac; OneiOS runtime bridge status [U] until booted.
+wifi_bt = "WCN3990 (legacy HIDL supplicant/Bluetooth)"
+audio = "MAX98927 + WCD937x (AAudio / HIDL audio HAL)"
+charger = "PMI632 smb5"
+vibrator = "PMI632 LDO ERM (HIDL vibrator HAL)"
+camera = "CAMSS gen1 (legacy HIDL ICameraProvider)"
+
+[treble]
+hw_backend = "treble"
+hw_backend_fallback = 1
+return_graceful_ms = 4000
+vintf_mode = "legacy-hidl-4.14"
+
+[env]
+ONEIOS_BRIGHT_MAX = "2047"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1

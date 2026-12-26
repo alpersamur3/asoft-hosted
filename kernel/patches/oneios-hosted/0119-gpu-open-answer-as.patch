@@ -1,0 +1,125 @@
+# 0119 (2026-12-03): the hotfix for the backboardd crash loop (out/session-logs/2026-12-03-sbcrash): Apple's
+# shader-graph compiler (DG::GenerateFunctionDigraph frames) opens AGXAccelerator with its escaped device type
+# 0x41476e2x, which the NativeAdreno bridge does not serve; the kIOReturnUnsupported leaves the compiler on a nil
+# connection and backboardd takes a translation fault the same instant, re-spawning into the same refusal until
+# runningboardd drags SpringBoard and the widgets into the loop. The kernel answers the audited range
+# 0x41476e20..0x41476e23 by re-entering the same service with the proven device surface (0x4149,
+# AGXDeviceUserClient), once per type logged (oneios-gpu-open-answer:), boot-argument oneios-gpu-open-answer=0 off.
+# The plug-in's progress markers and every other refusal keep their answers (host test: the audited refusal set).
+# README.md, "0119"; the log line's shape in docs/gpu.md, "The Metal discovery".
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -5114,6 +5114,98 @@ hosted_gpu_role_open(IOService * service, task_t owningTask, uint32_t type, IOUs
+ 	*res = kIOReturnSuccess;
+ 	return true;
+ }
++
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0119): Apple's escaped device open of the accelerator, answered with this boot's proven device
++ * surface. out/session-logs/2026-12-03-sbcrash/xnuhost.log: every life of backboardd dies the same way, about 30 s
++ * after its spawn, in the shader-graph compile path (DG::GenerateFunctionDigraph, E5DB::GetE5FunctionInformation,
++ * DG::AddTensorLabel in the 27.2.1 cache's shapes): that code opens AGXAccelerator with an Apple AGX-family type the
++ * NativeAdreno bridge does not serve, and the kIOReturnUnsupported (0xe00002c7) answer leaves it running on a nil
++ * connection (x0=0, x1=0x200000003, x2=0x5080001513, the faulting registers' base 0x41476e20) until it takes a
++ * translation fault:
++ *   oneios-gpu-open: backboardd[63] AGXAccelerator type 0x41476e23 -> 0xe00002c7
++ *   sheng-exc: backboardd[63] exception type=0x1 code=0x2 subcode=0x1f6faebdc (far page managed=-1), the same instant;
++ *   the re-spawned instance repeats it (far 0x1e2826bdc), runningboardd takes SpringBoard and the widgets down with
++ *   it, and the loop restarts.
++ * Audited against clients that die on a refusal (the same log): only 0x41476e23 killed its asker, once per life,
++ * always the same instant as the fault; the bridge's other refusals stand. The plug-in's own progress markers
++ * (0x4147xxxx: 6700s, 6800s, 6a.., 6e01..04 at init, 7xxx text rows, 8000+ telemetry) must KEEP their by-design
++ * unsupported answer (NativeAdrenoMetalPlugin.mm reads it back); type 0x1 is IOGPU's (0111, opt-in, tolerated);
++ * the served types 0x4148 and 0x4149 never get here. The one Apple type that failed is served as the open type whose
++ * full connection works today (0x4149, AGXDeviceUserClient): an honest substitution, once per type logged:
++ *   oneios-gpu-open-answer: backboardd[63] AGXAccelerator type 0x41476e23 -> answered as 0x4149 (...)
++ * The low nibble of 0x41476e20..23 is the one client's privilege/channel bits (the faulting thread held the base
++ * 0x41476e20 in two registers), so the row answers that range and nothing else of 0x4147xxxx. Guards run before any
++ * IOKit/XNU pointer is evaluated. Boot argument oneios-gpu-open-answer=0 restores the plain refusal.
++ */
++
++/* oneios_gpu_open_answer_types_begin (the host test kernel/tests/host.sh extracts exactly this fragment: pure C) */
++#define HOSTED_GPU_OPEN_ANSWER_ROWS 1
++struct hosted_gpu_open_answer_row { uint32_t lo, hi, answer; };
++static const struct hosted_gpu_open_answer_row
++    hosted_gpu_open_answer_table[HOSTED_GPU_OPEN_ANSWER_ROWS] = {
++	{ 0x41476e20, 0x41476e23, 0x4149 },
++};
++
++/* 0 when the type is not ours to answer (leave the service's own refusal standing); else the row and the surface */
++static uint32_t
++hosted_gpu_open_answer_type(unsigned * row, uint32_t type)
++{
++	for (unsigned at = 0; at < HOSTED_GPU_OPEN_ANSWER_ROWS; ++at) {
++		const struct hosted_gpu_open_answer_row * const entry = &hosted_gpu_open_answer_table[at];
++		if (type >= entry->lo && type <= entry->hi) {
++			*row = at;
++			return entry->answer;
++		}
++	}
++	return 0;
++}
++/* oneios_gpu_open_answer_types_end */
++
++/* true: this function decided the open (*res and *client hold the final answer); false: nothing changed */
++static bool
++hosted_gpu_open_answer_as(IOService * service, task_t owningTask, uint32_t type, OSDictionary * properties,
++    IOUserClient ** client, IOReturn * res)
++{
++	static int wanted = -1;
++	static volatile SInt32 served[HOSTED_GPU_OPEN_ANSWER_ROWS];
++	if (wanted < 0) {
++		uint32_t enabled = 1;
++		PE_parse_boot_argn("oneios-gpu-open-answer", &enabled, sizeof(enabled));
++		wanted = enabled == 1;
++	}
++	if (!wanted || !service || !client || !res || !owningTask) {
++		return false;
++	}
++	if (*client || *res != kIOReturnUnsupported) {
++		return false;
++	}
++	const OSMetaClass * meta = service->getMetaClass();
++	if (!meta || strcmp(meta->getClassName(), "AGXAccelerator") != 0) {
++		return false;
++	}
++	unsigned row = 0;
++	const uint32_t answered = hosted_gpu_open_answer_type(&row, type);
++	if (!answered) {
++		return false;
++	}
++	const IOReturn retry = service->newUserClient(owningTask, (void *) owningTask, answered, properties, client);
++	*res = retry;
++	if (retry != kIOReturnSuccess || !*client) {
++		return true;
++	}
++	if (OSIncrementAtomic(&served[row]) == 0) {
++		char name[33] = {};
++		proc_name(proc_selfpid(), name, sizeof(name));
++		IOLog("oneios-gpu-open-answer: %s[%d] AGXAccelerator type %#x -> answered as %#x "
++		    "(this bridge's software AGX device surface, AGXDeviceUserClient)\n",
++		    name, proc_selfpid(), type, answered);
++	}
++	return true;
++}
++#endif /* XNU_HOSTED */
++
+ #endif /* XNU_HOSTED */
+ 
+ #if XNU_HOSTED
+@@ -5210,6 +5302,13 @@ is_io_service_open_extended(
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
+ 
++#if XNU_HOSTED
++		/* 0119: the escaped device open of the shader-graph compiler (hosted_gpu_open_answer_as), before
++		 * propertiesDict goes away: the answer re-enters the same service with the served device surface */
++		hosted_gpu_open_answer_as(service, owningTask, connect_type, propertiesDict, &client, &res);
++#endif
++
++
+ 		if (propertiesDict) {
+ 			propertiesDict->release();
+ 		}

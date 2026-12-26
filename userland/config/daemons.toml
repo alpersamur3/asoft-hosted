@@ -1,0 +1,244 @@
+# iOS 27 launchd jobs on the OneiOS host (Galaxy S24 Ultra, XNU as a process): keep, idle, replace or disable.
+#
+#   keep     must run; never disabled, whatever a group below names
+#   idle     runs with nothing to drive: its hardware is absent and it must come to rest, not crash-loop
+#   replace  disabled in the guest because the host or a OneiOS helper does its job
+#   disable  not needed here; disabled in groups, each with where its list was measured
+#
+# A group is applied when it is `default = true` or named with --group; --keep LABEL takes one label out.
+# A label the root's launchd cache does not have is reported and not written.
+#
+# Where a list was measured matters: only vphone's is from iOS 27 on an iPhone identity. The iPad lists
+# (UniXNU) and the iOS 16/26 lists (iOSPlus10) are named as such and are off unless stated.
+#
+# Since 2026-11-23 (the owner: "enable most of them apart from the ones that crash-looped") the groups base, extra and
+# signin are off by default: their jobs run, so iOS's features behind them work (vphone measured the list for memory and
+# idle CPU, and "no feature lost" was not true here: PosterBoard's wallpaper gallery waits on duetexpertd). On by
+# default still: replace, hardware (aned only), loops (the crash loops measured on this phone) and, since the evening of
+# 2026-11-23, telemetry (analytics and crash-report processing and upload: osanalyticshelper used 55-103 % of a CPU for
+# minutes after a Wi-Fi join). A Data store from an older seed gets the 118 jobs enabled by the kernel (hosted 0092,
+# through 0044's list; 134 before 0093 took the telemetry out) and the loops and telemetry disabled (hosted 0053, 0093).
+# The groups stay, for --group.
+
+# ---- keep -------------------------------------------------------------------------------------------------
+[keep]
+# vphone-cli 2.14.2 VPhoneDaemon/Daemon/GuestServiceProfile.swift `neverDisable`, measured on an iPhone
+# guest of iOS 27.0 (Research/Guest/service_trimming.md "Never disabled").
+labels = [
+  # the boot chain to the home screen
+  "com.apple.SpringBoard", "com.apple.backboardd", "com.apple.runningboardd",
+  "com.apple.lsd", "com.apple.lsd.system",
+  "com.apple.containermanagerd", "com.apple.containermanagerd.system",
+  "com.apple.cfprefsd.xpc.daemon", "com.apple.cfprefsd.xpc.daemon.system",
+  "com.apple.notifyd", "com.apple.configd", "com.apple.powerd", "com.apple.securityd",
+  "com.apple.MobileFileIntegrity", "com.apple.mobile.keybagd", "com.apple.mobileactivationd",
+  "com.apple.logd", "com.apple.logd_helper", "com.apple.diagnosticd",
+  "com.apple.timed", "com.apple.tzlinkd",
+  "com.apple.mDNSResponder.reloaded", "com.apple.mDNSResponderHelper.reloaded",
+  "com.apple.managedconfiguration.profiled", "com.apple.security.cryptexd",
+  # worse when off (each measured)
+  "com.apple.sleepd",
+  "com.apple.CommCenter", "com.apple.CommCenterMobileHelper", "com.apple.CommCenterRootHelper",
+  "com.apple.cloudd",
+  "com.apple.nanoregistryd", "com.apple.nanoregistrylaunchd",
+  "com.apple.siriactionsd", "com.apple.passd", "com.apple.financed",
+  "com.apple.generativeexperiencesd",
+  # apps, installs, debugging
+  "com.apple.mobile.installd", "com.apple.misagent", "com.apple.mobile.lockdown", "com.apple.remoted",
+  "com.apple.dt.remotepairingdeviced", "com.apple.diskimagesiod", "com.apple.diskimagesiod.ram",
+  "com.apple.mobileassetd", "com.apple.storekitd", "com.apple.pasteboard.pasted",
+  "com.apple.ReportCrash",
+  # the CoreAnalytics server: its clients retry a synchronous send when it is missing
+  "com.apple.analyticsd",
+  # media and location paths other daemons call synchronously
+  "com.apple.locationd", "com.apple.bluetoothd",
+  "com.apple.audiomxd", "com.apple.mediaplaybackd", "com.apple.mediaremoted", "com.apple.cameracaptured",
+  "com.apple.avconferenced",
+  # the Maps widget reconnects to it with no back-off when it is missing
+  "com.apple.navd",
+  # PosterBoard's wallpaper gallery is empty without it
+  "com.apple.duetexpertd",
+  # MobileMail retries its connection to it without end when it is missing
+  "com.apple.email.maild",
+]
+
+[keep.reasons]
+"com.apple.sleepd" = "without it SpringBoard and mobiletimerd reconnect with no back-off: 5000 log lines in 3 s, launchd 115 s of CPU in two minutes (vphone, iOS 27.0)"
+"com.apple.CommCenter" = "without it SpringBoard's SBTelephonyManager reconnects every second and resets the idle timer (vphone, iOS 27.0). See [idle]"
+"com.apple.cloudd" = "without it transparencyd and ScreenTimeSettingsAgent retry CloudKit and write more than an untrimmed guest (vphone)"
+"com.apple.nanoregistryd" = "locationd waits on it synchronously (vphone)"
+"com.apple.siriactionsd" = "every Control Center control and App Intents widget serializes its intent through it; without it the controls draw blank (vphone, list version 2)"
+"com.apple.passd" = "Wallet's first screen waits on it, and it on financed (vphone, list version 3)"
+"com.apple.generativeexperiencesd" = "in vphone-cli's list, but vphone-android keeps it: without it an idle iOS 27 guest spins launchd (android/vphone-native/src/services.rs KEEP)"
+"com.apple.bluetoothd" = "locationd calls it synchronously (vphone). iOSPlus10 dropped it on iOS 16 for a relaunch loop; on iOS 27 it stays and idles"
+"com.apple.analyticsd" = "without it backboardd spun at 217% CPU after a brightness change: CoreAnalytics::Client::retryXpcMessageHelper_sync makes a new connection for each retry of a synchronous send (__kernelrpc_mach_port_construct_trap in a loop) and the brightness never reached the panel (phone, 2026-11-12, oneios-ubt). vphone's base27 disables it; here the lookups found no service and the clients spun"
+"com.apple.navd" = "without it GeneralMapsWidget (MNNavigationServiceRemoteProxy) reconnects to com.apple.navigationService with no back-off: about 28000 `failed to do a bootstrap look-up: xpc_error=No such process` in the typing boot of 2026-11-22, the widget at 54-103% of a core with geod 30-46% and launchd 13-24% beside it, while Settings was typing (phone, xnuhost-s6.log). vphone's base27 disables it. A Data store made from an older seed gets it enabled by the kernel (hosted 0083, through 0044's list)"
+"com.apple.duetexpertd" = "PosterBoard's Add New Wallpaper gallery asks ATXFaceSuggestionClient (com.apple.proactive.FaceSuggestions.xpc, its service) for the gallery; without it launchd answers No such process, PosterBoard logs `_pushFaceGalleryConfigurationUpdate: no gallery received? Erroring out` and the gallery loads forever (phone, 2026-11-23 07:38 UTC, boot-rust). vphone's base27 disables it. A Data store made from an older seed gets it enabled by the kernel (hosted 0092)"
+"com.apple.email.maild" = "Mail's daemon: with it disabled MobileMail's EMRemoteConnection retried without end (164,779 + 138,314 log lines in one session; MobileMail took 1.1-2.6 s of CPU in the hitches around its close: YumikoHayamato/OneiOS take18, 2026-11-27, ported from e7de2a94). vphone's base27 disables it. A Data store made from an older seed gets it enabled by the kernel (hosted 0092)"
+"com.apple.security.cryptexd" = "needs /chosen/manifest-properties in the device tree, or it restarts every 10 s (iOSPlus10 notes 5167-5175)"
+
+# ---- idle -------------------------------------------------------------------------------------------------
+# Kept running; what each needs from the kernel or the device tree to rest instead of crash-looping.
+[idle]
+"com.apple.CommCenter" = "the two references disagree. UniXNU-droidvm disables it on the (Wi-Fi) iPad: it 'waits for hardware there is none of'. vphone keeps it on the iPhone: without it SpringBoard loops. Kept, as the iPhone measurement says; if it crash-loops on the first boot, --disable com.apple.CommCenter and its two helpers. Needs no `baseband` node in the device tree: its job has _LimitLoadToDeviceTree baseband and CommCenter-noncellular _LimitLoadFromDeviceTree baseband (iOSPlus10 cellular.md 40-62, read on 26.5.2; [U] on 27.0.1). vphone's guest runs it with no modem. No calls, SMS or cellular data"
+"com.apple.CommCenterMobileHelper" = "follows CommCenter"
+"com.apple.CommCenterRootHelper" = "follows CommCenter"
+"com.apple.bluetoothd" = "no controller. Kept: with it disabled audiomxd's BTAudioHALPlugin looked its service up 1900 times a second and launchd used 90 % of a CPU (UniXNU-droidvm DroidVMBootArgs27.c); locationd calls it too. The device tree gives it /bluetooth transport-encoding 10 (the virtual transport)"
+"com.apple.cameracaptured" = "no camera sensors published: Camera opens to a black preview. Kept: other media daemons wait on it"
+"com.apple.locationd" = "no GPS; 27.0's locationd also hangs or crashes with EXC_ARM_PAC_FAIL on vphone's guest (service_trimming.md). Location Services stay off. Its crash loop here (pc 0 from _dispatch_lane_serial_drain, 17 times a session) is CoreLocation's automatic cohort queues: CLAutoCohort is off on the Data volume (roottweak feature-flags, hosted 0048)"
+"com.apple.mobile.keybagd" = "no SEP: answered by the kernel's key-store stand-in (UniXNU AppleKeyStoreState); a keybag load failure is a reboot loop (iOSPlus10 notes 2747-2777)"
+"com.apple.biometrickitd" = "no Face ID sensor: its IOKit match never comes, it waits. Not disabled: Settings and SpringBoard ask it whether biometrics exist"
+"com.apple.thermalmonitord" = "no Apple thermal sensors: reports nominal. Kept (iOSPlus10 KEEP_FOR_PARITY)"
+"com.apple.wifid" = "no Apple Wi-Fi chip: the guest's network is the host's interface (HostNet); wifid sees no device"
+"com.apple.audiomxd" = "sound goes to the host driver (HostAudio); without it there is no route and it idles"
+
+# ---- replace ----------------------------------------------------------------------------------------------
+# Disabled in the guest; the right column is who does the job instead.
+[replace]
+default = true
+[replace.labels]
+"com.apple.watchdogd" = "no watchdog timer device here (UniXNU docs/guide/skip-setup.md: 'watchdogd has no watchdog backend'). The host's switch has its own dead-man timer (oneos/interface.md section 5)"
+"com.apple.mobile.softwareupdated" = "updates are a new image set built by image-build; an OTA would write a root the host cannot boot"
+"com.apple.softwareupdateservicesd" = "as softwareupdated"
+"com.apple.OTATaskingAgent" = "as softwareupdated"
+"com.apple.OTACrashCopier" = "as softwareupdated"
+
+# ---- disable groups ---------------------------------------------------------------------------------------
+[group.base]
+default = false
+source = "off by default since 2026-11-23 (the header). vphone-cli 2.14.2 GuestServiceProfile.swift base27 (list version 3): measured on an iPhone guest, iOS 27.0 24A435; memory -29 %, idle CPU -26 %, idle writes -60 %, no feature of the guest lost. Less generativeexperiencesd (kept), the OTA jobs (under replace) and its 16 analytics, telemetry and diagnostics jobs (group telemetry, on, since the evening of 2026-11-23)"
+labels = [
+  "com.apple.CallHistorySyncHelper", "com.apple.Maps.mapspushd", "com.apple.Maps.mapssyncd",
+  "com.apple.PerfPowerServicesExtended", "com.apple.PowerUIAgent", "com.apple.SafariBookmarksSyncAgent",
+  "com.apple.SensorKitALSHelper", "com.apple.SiriTTSTrainingAgent", "com.apple.StatusKitAgent",
+  "com.apple.ThreadCommissionerService", "com.apple.WirelessRadioManager", "com.apple.absd",
+  "com.apple.accessibility.heard", "com.apple.accessoryupdaterd", "com.apple.adid", "com.apple.amsengagementd",
+  "com.apple.ap.adprivacyd", "com.apple.ap.promotedcontentd",
+  "com.apple.appstorecomponentsd", "com.apple.askpermissiond", "com.apple.assistant_cdmd",
+  "com.apple.assistant_service", "com.apple.assistantd",
+  "com.apple.batteryintelligenced", "com.apple.biomesyncd", "com.apple.bookassetd", "com.apple.callintelligenced",
+  "com.apple.carkitd", "com.apple.cdpd", "com.apple.cmfsyncagent", "com.apple.coreidvd",
+  "com.apple.corespeechd",
+  "com.apple.eyereliefd", "com.apple.familycircled",
+  "com.apple.findmy.findmybeaconingd", "com.apple.findmy.findmylocated", "com.apple.finhealthd",
+  "com.apple.fitnesscoachingd", "com.apple.fitnessintelligenced", "com.apple.gamed",
+  "com.apple.homed", "com.apple.homeeventsd", "com.apple.hybridsearchd",
+  "com.apple.icloud.findmydeviced", "com.apple.icloud.fmflocatord", "com.apple.icloud.searchpartyd",
+  "com.apple.icloudmailagent", "com.apple.identityservicesd", "com.apple.imagent",
+  "com.apple.imcore.imtransferagent", "com.apple.ind",
+  "com.apple.intelligencecontextd", "com.apple.intelligenceflowd", "com.apple.intelligenceplatformd",
+  "com.apple.intelligencetasksd", "com.apple.itunescloudd", "com.apple.jetpackassetd",
+  "com.apple.knowledgeconstructiond", "com.apple.maps.destinationd",
+  "com.apple.mediaanalysisd", "com.apple.mediaanalysisd.service", "com.apple.milod", "com.apple.modelmanagerd",
+  "com.apple.nanobackupd", "com.apple.nanoprefsyncd.2", "com.apple.nanotimekitcompaniond",
+  "com.apple.ndoagent", "com.apple.nearbyd", "com.apple.nfcd", "com.apple.ospredictiond", "com.apple.parsec-fbf",
+  "com.apple.peopled", "com.apple.photoanalysisd", "com.apple.photosface",
+  "com.apple.powerexperienced", "com.apple.remindd", "com.apple.replicatord", "com.apple.routined",
+  "com.apple.safetyalertsd", "com.apple.seld", "com.apple.sensorkitd",
+  "com.apple.servicesintelligenced", "com.apple.seserviced", "com.apple.siri.sirireaderd",
+  "com.apple.siriinferenced", "com.apple.siriknowledged", "com.apple.sociallayerd", "com.apple.softposreaderd",
+  "com.apple.speechmaintenanced", "com.apple.spotlightknowledged", "com.apple.spotlightknowledged.updater",
+  "com.apple.syncdefaultsd", "com.apple.systemvoiceassistant", "com.apple.terminusd",
+  "com.apple.textunderstandingd", "com.apple.tipsd", "com.apple.triald", "com.apple.uarpassetmanagerd",
+  "com.apple.uarpd", "com.apple.uarphidd", "com.apple.uarppersonalizationd",
+  "com.apple.videosubscriptionsd", "com.apple.visioncompaniond", "com.apple.visualintelligenced",
+  "com.apple.voicebankingd", "com.apple.voicemail.vmd", "com.apple.watchlistd", "com.apple.watchpresenced",
+  "com.apple.weatherd",
+]
+
+[group.extra]
+default = false
+source = "off by default since 2026-11-23 (the header). vphone-android android/vphone-native/src/services.rs TRIMMED_EXTRA: momentsd used 0.67 of a guest CPU at rest in the 0.6.0 log; coreduetd, modelcatalogd and mstreamd are UniXNU-sheng's BootWatchdogPolicy labels from iPadOS 27.0.1 (coreduetd held half a core through the boot)"
+labels = ["com.apple.momentsd", "com.apple.coreduetd", "com.apple.modelcatalogd", "com.apple.mediastream.mstreamd"]
+
+[group.signin]
+default = false
+source = "off by default since 2026-11-23 (the header). vphone-cli signin_followup: the Apple Account follow-up prompts; a guest whose Setup was skipped has none to show"
+labels = ["com.apple.appleidsetupd", "com.apple.followupd"]
+
+[group.hardware]
+default = true
+source = "hardware this host has no stand-in for. aned: iOSPlus10 ios26-root-spec.py DROP_N104 ('no Neural Engine on this SoC'; read on 26.5.2, label [U] on 27.0.1). The NFC, Secure Element and UWB jobs are in base already"
+labels = ["com.apple.aned"]
+# fairplayd.H2 (the iPhone's; the iPad's is fairplayd.A2) was in this group's labels until 95889eee (2026-11-23) took it
+# out; it is in no group today and has no [job] entry: it RUNS because its LaunchDaemon job in the compiled cache
+# (System/Library/xpc/launchd.plist, read out of out/image/24A446/os.img, the same in 24B156) carries no `Disabled` key
+# and launchd's disabled.plist override defaults to the job's own state when the key is absent. The kernel's enable pass
+# (hosted 0092) is therefore not what keeps it on, and its "not disabled there" outcome is fine: on the live Data store
+# of 2026-12-04 launchd itself had dropped every one of the 120 enable-list keys (it rewrites the file keeping the
+# entries that differ from the job's own state; oneios-jobs: "0 of 120 labels enabled in disabled.plist, 120 not
+# disabled there (0092)") and every job of the list whose cache entry has no Disabled key ran anyway - including
+# fairplayd.H2, which the pulled iOS log shows spawning 132 times. What it does not do is stay up: it exit(0)s 0.2-1 s
+# after its container lookup (containermanagerd class 12, create = 1, "container_system_path_for_identifier: success")
+# without once opening the FairPlayIOKit bridge (zero `oneios-fairplay: selector` lines in the staged boot of
+# 2026-12-04, whose kernel does start the bridge) - KeepAlive then respawns it, the droidvm no-kext shape (see the
+# original reason it was kept below) with the bridge already running. Chasing the exit guard is the next fairplay
+# step. The other three of UniXNU's iPad list are covered: watchdogd (replace), identityservicesd and
+# accessoryupdaterd (base). Its fourth, CommCenter, is kept here: see [idle].
+# Why it must not be disabled: without the FairPlayIOKit kext, which the kernel collection does not carry, UniXNU-
+# droidvm saw it exit on iPadOS 27.0.1 with its Mach services registered and lockdownd, accountsd and the apps behind
+# them hang; on iOS 16 iOSPlus10 saw locationd deadlock the same way. Costs: App Store apps do not start.
+
+[group.loops]
+default = true
+source = "crash loops measured on this phone (2026-11-12, sheng-exc). axassetsd lists the speech synthesis audio units (TextToSpeech fetchExtensions for com.apple.AudioUnit-Speech) at load and again on com.apple.coreaudio.components.changed and LaunchServices.ApplicationsChanged: runningboardd launched SiriAUSP, MacinTalkAUSP, MauiAUSP and KonaSynthesizer for it (84 of 84 launches in iOS's log) and launchd killed each still in dyld ('Extension is hanging on launch', XPC_EXIT_REASON_EXTENSION_CHECK_IN_TIMEOUT; EXC_CRASH SIGKILL, code 0x9000000), in bursts every 8-10 s for about 50 s; the 4 corpses at a time used the kernel's corpse limit, so a later crash had no report. Costs: Accessibility's downloadable assets (extra voices, Sound Recognition, Magnifier, Back Tap and image-caption models); the built-in voices stay. A Data store from an older seed gets it from the kernel (hosted 0053). Respawn loops (this phone, 2026-11-22, the session logs' `triggered unnest` line, one per process start, and iOS's log): aonsensed (AONSense: always-on sensing) exits 0 at once, because there is no AON sensing here (wifid and locationd log 'AONSense.isAvailable,false'), and launchd starts it again as the publisher of com.apple.proximity.launch (deviceaccessd subscribes): 21 starts in about 15 min, every 10-20 s; prngseedd's seputil --daemonize-reseed (a reseed from the SEP, which this machine does not have) is started again by its xpc activity com.apple.prngseedd.reseed (interval 1800 s) about every 10 s: 16 starts. Each start is an xpcproxy, a dyld launch and a MobileGestalt cache load. Costs: none found (no AON hardware, no SEP; the kernel's entropy comes from /chosen random-seed). A Data store from an older seed gets both from the kernel (hosted 0053)"
+labels = ["com.apple.accessibility.axassetsd", "com.apple.aonsensed", "com.apple.prngseedd"]
+
+[group.telemetry]
+default = true
+source = "on by default since 2026-11-23 (the owner: turn off what a session does not need, analytics and crash-report submission). In the session of 2026-11-23 18:24 (runtime 0.1.18, kernel 0092) osanalyticshelper used 55-103 % of a CPU for minutes after the Wi-Fi join (oneios-cpu; oneios-top: 70895 page faults, 10.4 s of its 13.7 s), with every guest CPU busy (all 800 %) and the phone at its CPU limit. The others are the upload and diagnostics jobs of vphone's base27 (measured there with no feature lost): analytics agents, telemetry, diagnostic extensions and push, symptoms diagnostics, RTC reporting, power metrics. ReportCrash stays (keep): it writes a crash's .ips itself (24A446's OSAnalytics: +[OSALog createForSubmission:...writing:] with a writing block does not go through osanalyticshelper), so the crash reports of /private/var/mobile/Library/Logs/CrashReporter are still made; nothing is submitted. Costs: Settings > Privacy > Analytics has no new data; hang and power reports are not made. A Data store from an older seed gets the group from the kernel (hosted 0093, 0053's list)"
+labels = [
+# osanalyticshelper.agent: the same binary's second job ("agent-init", LaunchDaemons/com.apple.osanalytics.osanalyticshelper.agent.plist,
+# started by the notifyd event com.apple.trial.NamespaceUpdate.STEEL_ROSE_CHECK_IN_COHORT): with only the first label
+# disabled, osanalyticshelper still ran at 15-49 % of a CPU in the session of 2026-11-23 20:23 (hosted 0094).
+# Both labels (and diagnosticextensionsd, symptomsd-diag) are DisableAllowed = false in 24A446's jetsam properties, so on
+# the sealed root launchd ran them although disabled: with 0093 and 0094 in, osanalyticshelper still ran at 31-85 % in
+# the session of 2026-11-24 01:17. The kernel shows launchd the plist with that mark renamed (hosted 0098).
+  "com.apple.osanalytics.osanalyticshelper", "com.apple.osanalytics.osanalyticshelper.agent",
+  "com.apple.analyticsagent", "com.apple.audioanalyticsd", "com.apple.cloudtelemetryd", "com.apple.diagnosticextensionsd",
+  "com.apple.diagnosticspushd", "com.apple.ecosystemanalyticsd", "com.apple.geoanalyticsd", "com.apple.hangtelemetryd",
+  "com.apple.inputanalyticsd", "com.apple.libsqlite3.dbtelemetryd", "com.apple.perfpowermetricd", "com.apple.rtcreportingd",
+  "com.apple.symptomsd-diag", "com.apple.usbctelemetryd", "com.apple.wifianalyticsd", "com.apple.wirelessinsightsd",
+]
+
+[group.store]
+default = false
+source = "vphone-cli app_store: off with the store apps. Off by default here: App Store installs are a goal (plan M6)"
+labels = ["com.apple.appstored", "com.apple.itunesstored"]
+
+[group.fewest]
+default = false
+source = "vphone-android services.rs FEWEST_EXTRA: each costs a feature (AirDrop, widgets, FairPlay, erase, hang reports, push) and none was run on iOS 27"
+labels = [
+  "com.apple.sharingd", "com.apple.chronod", "com.apple.mobile.obliteration",
+  "com.apple.spindump", "com.apple.tailspind", "com.apple.aggregated", "com.apple.activityawardsd", "com.apple.apsd",
+]
+
+[group.bringup-26]
+default = false
+source = "iOSPlus10 scripts/laurel/ios26-root-spec.py DROP_LOAD_LOOPS and DROP_LOAD_HOT, less what keep holds: jobs that looped or ran hot on a 26.5.2 root with no SEP, NFC or watch. For a first boot that shows a crash loop; labels [U] on 27.0.1"
+labels = [
+  "com.apple.deviceaccessd", "com.apple.gamepolicyd", "com.apple.driverkitd", "com.apple.factory.NFQRCoded",
+  "com.apple.biometrickitd.pearl", "com.apple.cloudpaird", "com.apple.sirittsd", "com.apple.PerfPowerServices",
+  "com.apple.biomed",
+]
+
+# ---- jetsam memory floors: Metal-using system daemons and XPC services -------------------------------------
+# NativeAdrenoMetal + Turnip + metal2vulkan-rt carry a >16 MiB GPU slab baseline, which trips iOS's stock 15 MB
+# per-process daemon jetsam limit (JETSAM_REASON_MEMORY_PERPROCESSLIMIT). Raised via the Supplemental cryptex
+# jetsam overlay on a sealed root (/private/preboot/Cryptexes/Supplemental/System/Library/JetsamProperties/
+# com.apple.jetsamproperties.cryptex.plist, merged by iOS 27 launchd; /private/var/oneios/preboot is union-bound
+# over /private/preboot by hosted 0004) and in-place in com.apple.jetsamproperties.*.plist on a rw root.
+[[jetsam]]
+label = "com.apple.iconservices.iconservicesagent"
+kinds = ["Daemon"]
+active_soft_mb = 128
+inactive_hard_mb = 128
+source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): iconservicesagent loads NativeAdrenoMetal + libvulkan_freedreno.dylib (124 MiB GPU blobs) and was killed by memorystatus per-process-limit at 26742-28526 KB (JETSAM_REASON_MEMORY_PERPROCESSLIMIT) while rendering Home Screen icons"
+
+[[jetsam]]
+label = "com.apple.MapKit.SnapshotService"
+kinds = ["Daemon", "XPCService"]
+active_soft_mb = 128
+inactive_hard_mb = 128
+source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): com.apple.MapKit.SnapshotService was killed by memorystatus per-process-limit at 15959-16799 KB (type:daemon, JETSAM_REASON_MEMORY_PERPROCESSLIMIT) under Metal/RenderBox snapshot load"

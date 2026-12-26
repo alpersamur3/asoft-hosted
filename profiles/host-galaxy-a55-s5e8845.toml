@@ -1,0 +1,85 @@
+# Host profile for OneiOS on the Galaxy A55 5G (SM-A556, Samsung Exynos 1480 / s5e8845, Xclipse 530).
+# Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
+# comes from its row in runtime/bridges/hw/host_device.rs (galaxy-a55, the source of truth: docs/hardware.md 7h).
+#
+# One file for every A55 model number: there is no separate config for the B/E/0. They all match the same row by
+# ro.product.model's prefix "SM-A556" (host-tested: tools/oneios-tool/crates/oneios-phone/src/host.rs, scripts/port/
+# verify-host.sh; the OneOS fork's OneiosTest, OneiosScriptTest).
+#
+# Marks as in docs/s25.md and docs/a55.md: [F] read on a phone or in a source, [I] inferred, [U] unknown until one runs.
+# The facts below were read on the A55's own kernel on 2026-12-05 (6.1.162-android14-11, in a chroot beside One UI).
+
+[host]
+name = "galaxy-a55"
+label = "Galaxy A55 (SM-A556, Exynos 1480)"
+models = ["SM-A556"]                 # [F] SM-A556B/E/0 are the same row
+devices = ["a55x"]                   # [F]
+socs = ["s5e8845"]                   # [F] soc0.soc_id S5E8845; the device tree's compatible samsung,s5e8845
+platforms = ["s5e8845"]              # [F]
+takeover = false
+form = "bar"
+android_os = "Android 17 One UI 9.0" # [I] the OneOS probe of 2026-11-08 (SM-A556B); the kernel build is 2026-10-02
+kernel = "6.1.162-android14-11"      # [F] /proc/version
+root = "[U] (KernelSU on the owner's unit; not a port default)"
+
+[cpu]
+# [F] this kernel's CPU identification (MIDR, max frequency):
+#   4x Cortex-A55  (MIDR 0x412fd050), 0.53-2.05 GHz
+#   4x Cortex-A78  (MIDR 0x411fd412), 0.53-2.75 GHz
+# All Arm implementer 0x41: the bridges' topology rule makes the A55 cluster E and the A78s P (a normal big.LITTLE,
+# no per-device class mask). Features: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid
+# asimdrdm lrcpc dcpop asimddp - LSE atomics, RCpc and dot product, no PAC (no paca/pacg), no SVE/SVE2, no FP16
+# arithmetic, no I8MM, no BF16. ARMv8.2-class, so `non-pac-emu=auto` turns on.
+topology = "a78-4 + a55-4"
+nvcpu_default = 8
+isa = "armv8.2"
+pac = false
+lse = true
+rcpc = true
+
+[memory]
+# [F] 8 GB: MemTotal 7606432 kB, SwapTotal 6291452 kB. iOS's RAM is never swapped (docs/booter.md); the A55 has no
+#      per-device ram-* defaults yet, so the built-in fit is used until a session measures it ([U]).
+mem_total_gb = 8
+usable_gb = 7.2
+swap_gb = 6
+
+[gpu]
+# [F] no KGSL. The Xclipse 530 is on `sgpu`, which speaks the amdgpu UAPI: /dev/dri/renderD128 version 3.42.0,
+#      device 0x73a0, family 147 (AMDGPU_FAMILY_XCLIPSE), 2 CUs, 1 shader engine; /dev/udmabuf 64 MiB / 1024 runs.
+# gpu=2d [I] for the first path: xnuhost's amdgpu 3D renderer carries the A56's Xclipse 540 (GFX11) Metal plug-in,
+#      untested on this older GFX10.3 part. `gpu=auto` can try it later once a phone passes its self-test.
+chip_name = "Xclipse 530 (GFX10.3)"
+kgsl_device = "none"
+dri_device = "/dev/dri/renderD128"
+udmabuf = "[F] /dev/udmabuf, size_limit 64 MiB, list_limit 1024"
+backend = "2d"
+
+[panel]
+# [F] the DRM connector's modes: 1080x2340@120hs, 1080x2340@60hs, 1080x2340@60phs. backlight `panel`, max 761.
+#      panel-fallback=1080x2340@120 (host_device.rs); the guest frame is 720x1560 @2x at 60 Hz [I] (the A56's frame).
+native_resolution = "1080x2340"
+refresh_hz = 120
+fallback = "1080x2340@120"
+modes_hz = "120/60"
+guest_frame = "720x1560 @2x, 60 Hz"
+backlight_max = 761
+
+[input]
+# [F] this kernel's input devices: event5 sec_touchscreen (touch), event3 sec_vibrator_inputff (an evdev
+# force-feedback device), event0 gpio_keys and event1 s2mpu15-power-keys (side keys), event4 hall. Never grab event0,
+# event2, event4; the key readers find Volume Up/Down by name.
+touch = "sec_touchscreen"
+side_keys = "gpio_keys / s2mpu15-power-keys (never grab)"
+vibrator = "sec_vibrator_inputff (evdev)"
+
+[peripherals]
+# [U] hardware bridge status until the phone boots iOS: Wi-Fi/BT, audio, charger, camera all unverified.
+wifi_bt = "[U] (unverified)"
+audio = "[U] (unverified)"
+charger = "[U] (unverified)"
+camera = "[U] (unverified)"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1

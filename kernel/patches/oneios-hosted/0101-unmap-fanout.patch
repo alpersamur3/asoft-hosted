@@ -1,0 +1,725 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -374,6 +374,20 @@ pmap_user_tcr(uint64_t tcr)
+ static bool hosted_protect_changes(pmap_t pmap, pt_entry_t before, pt_entry_t after);
+ static bool hosted_protect_sparse(pmap_t pmap);
+ static void hosted_protect_count(unsigned runs);
++/*
++ * 0101: why the pmap flushes (hosted_pmap.h counts the flushes and the task unmaps they give by it, the oneios-perf
++ * "flushes by cause" line). Set right before the flush; the flush takes it and puts it back to OTHER.
++ */
++enum {
++	HOSTED_WHY_OTHER, HOSTED_WHY_REMOVE, HOSTED_WHY_PROTECT, HOSTED_WHY_PAGE_PROTECT, HOSTED_WHY_REFMOD,
++	HOSTED_WHY_UPGRADE, HOSTED_WHY_ENTER, HOSTED_WHY_TABLE, HOSTED_WHY_N
++};
++static void hosted_flush_why(unsigned why);
++/* 0101: whether the new entry only adds access to the same page (no host unmap needed: a fill maps the rest) */
++static bool hosted_upgrade_only(pmap_t pmap, pt_entry_t before, pt_entry_t after);
++#define HOSTED_WHY(w) hosted_flush_why(HOSTED_WHY_##w)
++#else
++#define HOSTED_WHY(w) do { } while (0)
+ #endif /* XNU_HOSTED */
+ 
+ MARK_AS_PMAP_TEXT void
+@@ -3153,6 +3167,7 @@ pmap_create_options_internal(
+ 	p->hosted_tlb_word = 0;
+ 	bzero(p->hosted_nested_seen, sizeof(p->hosted_nested_seen));
+ 	bzero(p->hosted_around, sizeof(p->hosted_around));            /* 0050 */
++	p->hosted_nested_pages = NULL;                                  /* 0101 */
+ #endif
+ 	p->type = PMAP_TYPE_USER;
+ 
+@@ -3486,6 +3501,7 @@ pmap_destroy_internal(
+ 	assert((tt_free_entry_t*)pmap->tt_entry_free == NULL);
+ 
+ 	if (__improbable(pmap->type == PMAP_TYPE_NESTED)) {
++		HOSTED_WHY(TABLE);
+ 		pmap_get_pt_ops(pmap)->flush_tlb_region_async(pmap->nested_region_addr, pmap->nested_region_size, pmap, false, false);
+ 		sync_tlb_flush();
+ 	} else {
+@@ -3965,6 +3981,7 @@ pmap_tte_remove(
+ 	FLUSH_PTE_STRONG();
+ 	// If given a VA range, we're being asked to flush the TLB before the table in ttep is freed.
+ 	if (va_end > va_start) {
++		HOSTED_WHY(TABLE);
+ 		PMAP_UPDATE_TLBS(pmap, va_start, va_end, need_strong_sync, false);
+ 	}
+ 
+@@ -4192,6 +4209,7 @@ pmap_remove_range(
+ 	int num_changed = pmap_remove_range_options(pmap, va, bpte, epte, NULL,
+ 	    &need_strong_sync, PMAP_OPTIONS_REMOVE);
+ 	if (num_changed > 0) {
++		HOSTED_WHY(REMOVE);
+ 		PMAP_UPDATE_TLBS(pmap, va,
+ 		    va + (pt_attr_page_size(pmap_get_pt_attr(pmap)) * (epte - bpte)), need_strong_sync, true);
+ 	}
+@@ -4563,6 +4581,7 @@ done:
+ 	}
+ 
+ 	if (remove_count > 0) {
++		HOSTED_WHY(REMOVE);
+ 		PMAP_UPDATE_TLBS(pmap, start, eva, need_strong_sync, true);
+ 	}
+ 	return eva;
+@@ -5337,6 +5356,7 @@ protect_skip_pve_pass1:
+ 		++pass2_updated;
+ 		if (remove || !flush_range || (flush_range->ptfr_pmap != pmap) ||
+ 		    (va >= flush_range->ptfr_end) || (va < flush_range->ptfr_start)) {
++			HOSTED_WHY(PAGE_PROTECT);
+ 			pmap_get_pt_ops(pmap)->flush_tlb_region_async(va,
+ 			    pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO, pmap, true, false);
+ 		}
+@@ -5811,9 +5831,11 @@ pmap_protect_options_internal(
+ 			const bool runs = !hosted_changed.wide && hosted_changed.n > 1 && hosted_protect_sparse(pmap);
+ 			hosted_protect_count(runs ? hosted_changed.n : 0);
+ 			if (!runs) {
++				HOSTED_WHY(PROTECT);
+ 				PMAP_UPDATE_TLBS(pmap, hosted_changed.lo, hosted_changed.hi, need_strong_sync, true);
+ 			} else {
+ 				for (unsigned i = 0; i < hosted_changed.n; i++) {
++					HOSTED_WHY(PROTECT);   /* 0101: each flush takes the cause and puts it back to OTHER */
+ 					PMAP_UPDATE_TLBS(pmap, hosted_changed.run[i].lo, hosted_changed.run[i].hi, need_strong_sync, true);
+ 				}
+ 			}
+@@ -6068,7 +6090,18 @@ pmap_enter_pte(pmap_t pmap, pt_entry_t *pte_p, pt_entry_t *old_pte, pt_entry_t n
+ 				need_strong_sync = true;
+ 			}
+ #endif /* HAS_FEAT_XS */
+-			PMAP_UPDATE_TLBS(pmap, v, v + amount, need_strong_sync, true);
++#if XNU_HOSTED
++			/*
++			 * 0101: the same page entered again with at least the access it had (the VM's write fault on a page it
++			 * mapped read-only, a wire): the task's host mapping, if any, has less access than the new entry, so the
++			 * next access the host refuses is filled from the new entry. No unmap (each one a fault again).
++			 */
++			if (!hosted_upgrade_only(pmap, *old_pte, new_pte))
++#endif /* XNU_HOSTED */
++			{
++				HOSTED_WHY(ENTER);
++				PMAP_UPDATE_TLBS(pmap, v, v + amount, need_strong_sync, true);
++			}
+ 		} else {
+ 			FLUSH_PTE();
+ 			__builtin_arm_isb(ISB_SY);
+@@ -7630,6 +7663,7 @@ phys_attribute_clear_range_internal(
+ 	}
+ 	pmap_unlock(pmap, PMAP_LOCK_SHARED);
+ 	if (flush_range.ptfr_flush_needed) {
++		HOSTED_WHY(REFMOD);
+ 		pmap_get_pt_ops(pmap)->flush_tlb_region_async(
+ 			flush_range.ptfr_start,
+ 			flush_range.ptfr_end - flush_range.ptfr_start,
+@@ -8414,6 +8448,7 @@ fff_skip_pve_pass1:
+ 
+ 		if (!flush_range || (flush_range->ptfr_pmap != pmap) ||
+ 		    (va >= flush_range->ptfr_end) || (va < flush_range->ptfr_start)) {
++			HOSTED_WHY(REFMOD);
+ 			pmap_get_pt_ops(pmap)->flush_tlb_region_async(va,
+ 			    pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO, pmap, true, false);
+ 		}
+@@ -8630,7 +8665,18 @@ arm_clear_fast_fault(
+ 
+ 		assert(spte != ARM_PTE_EMPTY);
+ 		if (spte != tmplate) {
+-			if ((spte & (~ARM_PTE_WRITEABLE)) != (tmplate & (~ARM_PTE_WRITEABLE))) {
++			if ((spte & (~ARM_PTE_WRITEABLE)) != (tmplate & (~ARM_PTE_WRITEABLE))
++#if XNU_HOSTED
++			    /*
++			     * 0101: this function only gives access (the reference bit, or write back to a page whose modified
++			     * bit was cleared). A task's host mapping of the page has at most what the old entry allowed, so it
++			     * stays: an access the host refuses faults and is filled from the new entry. The flush was an unmap
++			     * in every task of the page's mappings, for the shared region in every task that had filled its
++			     * 32 MiB block; none of them had the page (the reference clear had unmapped it everywhere).
++			     */
++			    && !hosted_upgrade_only(pmap, spte, tmplate)
++#endif /* XNU_HOSTED */
++			    ) {
+ #ifdef ARM_PTE_FF_MARKER
+ 				assert(!(spte & ARM_PTE_FF_MARKER));
+ 				tmplate |= ARM_PTE_FF_MARKER;
+@@ -8696,6 +8742,7 @@ cff_skip_pve_pass1:
+ 		const pmap_t pmap = ptdp->pmap;
+ 		const vm_map_address_t va = ptd_get_va(ptdp, pte_p);
+ 
++		HOSTED_WHY(UPGRADE);
+ 		pmap_get_pt_ops(pmap)->flush_tlb_region_async(va, pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO,
+ 		    pmap, true, false);
+ 
+@@ -10521,6 +10568,7 @@ pmap_unnest_options_internal(
+ unnest_subord_done:
+ 		if (flush_tlb) {
+ 			FLUSH_PTE_STRONG();
++			HOSTED_WHY(TABLE);
+ 			PMAP_UPDATE_TLBS(grand->nested_pmap, start, vrestart, false, true);
+ 		}
+ 
+@@ -10581,6 +10629,7 @@ unnest_subord_done:
+ 	}
+ 
+ 	FLUSH_PTE_STRONG();
++	HOSTED_WHY(TABLE);
+ 	PMAP_UPDATE_TLBS(grand, start, addr, false, false);
+ 
+ 	pmap_unlock(grand, PMAP_LOCK_EXCLUSIVE);
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -507,6 +507,9 @@ struct pmap {
+ 	uint64_t hosted_nested_seen[8];
+ 	/* 0050: the fault-around windows done since the task's last flush of them (base | 1; 16 slots by the base's bits) */
+ 	uint64_t hosted_around[16];
++	/* 0101: the pages of the nested region this task has host-mapped: per 32 MiB block a bitmap of 8192 bits (1 KiB),
++	 * made at the first fill in the block (hosted_pmap.h, hosted_nested_prepare). NULL: none yet (the 0045 bit then). */
++	uint64_t **hosted_nested_pages;
+ #endif /* XNU_HOSTED */
+ };
+ 
+diff --git a/osfmk/arm64/hosted/hosted.h b/osfmk/arm64/hosted/hosted.h
+--- a/osfmk/arm64/hosted/hosted.h
++++ b/osfmk/arm64/hosted/hosted.h
+@@ -164,6 +164,10 @@ extern void hosted_kernel_enter(uint64_t va, uint64_t size);
+ extern uint64_t hosted_kernel_pte(uint64_t va);
+ extern bool hosted_kernel_enter_same(uint64_t va, uint64_t before);
+ extern bool hosted_user_fill(struct pmap *pmap, uint64_t va, uint32_t access);
++/* 0101: the pmap's flush causes (HOSTED_WHY_*, osfmk/arm/pmap/pmap.c), for the report */
++#define HOSTED_WHY_COUNT 8
++/* 0101: the trap path's fill, which also takes a reference or modified fault (*fast: filled that way) */
++extern bool hosted_user_fill_trap(struct pmap *pmap, uint64_t va, uint32_t access, bool *fast);
+ extern void hosted_pmap_destroy(struct pmap *pmap);
+ extern uint64_t hosted_pmap_task(struct pmap *pmap);
+ extern int hosted_copy_user(struct pmap *pmap, uint64_t uaddr, void *kaddr, uint64_t size, bool to_user);
+diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -112,42 +112,206 @@ hosted_utlb_unlock(pmap_t pmap, uint32_t old)
+ /* 0045: the nested region's 32 MiB blocks a user pmap filled pages in (pmap->hosted_nested_seen). Its TLB word held. */
+ #define HOSTED_NESTED_BLOCK_SHIFT 25
+ #define HOSTED_NESTED_BITS        512
++
++/*
++ * 0101 (fix/unmap-fanout, 2026-11-24): the pages, not only the blocks. On the phone (2026-11-24 01:17-01:22) the user
++ * unmaps were 11-12 million per 30 s against 0.85-1.0 million maps: 37,000-42,500 shared-region flushes, each sent
++ * to the 240-290 tasks whose 32 MiB block bit was set (every task has filled pages in libsystem's blocks), almost
++ * none of which had that page. Each flush took every task's TLB word and queued a task_unmap in xnuhost.
++ * Now a task that fills a page of the region gets a 1 KiB bitmap of its block first (hosted_nested_prepare, in
++ * thread context before the fill takes its locks), the fill sets the page's bit under the task's TLB word, a flush
++ * sends task_unmap only to a task with a bit set in its range and clears those bits after the unmap
++ * (hosted_nested_forget). The 0045 block bit stays for a block that has no bitmap (the allocation failed, or
++ * oneios-nested-exact=0: the 0045 behaviour, block bits only): set, it means "maybe" until a whole-block unmap.
++ * Bitmaps are kept until the task ends; oneios-perf's "nested exact" part says how many there are.
++ */
++static TUNABLE(uint32_t, hosted_nested_exact, "oneios-nested-exact", 1);
++#define HOSTED_NESTED_PAGES       (1u << (HOSTED_NESTED_BLOCK_SHIFT - ARM_PGSHIFT))     /* pages of a block: 8192 */
++#define HOSTED_NESTED_LEAF_WORDS  (HOSTED_NESTED_PAGES / 64)                           /* 128 words, 1 KiB */
++#define HOSTED_NESTED_TABLE       (HOSTED_NESTED_BITS - 1)                             /* blocks with a bitmap */
++static uint64_t hosted_nested_leaves, hosted_nested_tables;     /* bitmaps and tables alive (relaxed atomics) */
++
++/* The block of va in pmap's nested region, or HOSTED_NESTED_BITS - 1 past the bits, or -1 outside the region. */
++static inline int64_t
++hosted_nested_block(pmap_t nested, uint64_t va)
++{
++	if (nested == NULL || va < nested->nested_region_addr || va - nested->nested_region_addr >= nested->nested_region_size) {
++		return -1;
++	}
++	uint64_t bit = (va - nested->nested_region_addr) >> HOSTED_NESTED_BLOCK_SHIFT;
++	return (int64_t)(bit >= HOSTED_NESTED_BITS - 1 ? HOSTED_NESTED_BITS - 1 : bit);
++}
++
++/* 0101: before a fill of va, in thread context with no lock held: the bitmap of va's block, if it is in the region. */
++static void
++hosted_nested_prepare(pmap_t pmap, uint64_t va)
++{
++	int64_t block = hosted_nested_exact ? hosted_nested_block(pmap->nested_pmap, va) : -1;
++
++	if (block < 0 || block >= HOSTED_NESTED_TABLE) {
++		return;
++	}
++	uint64_t **table = os_atomic_load(&pmap->hosted_nested_pages, acquire);
++	if (table == NULL) {
++		table = kalloc_data(HOSTED_NESTED_TABLE * sizeof(uint64_t *), Z_WAITOK | Z_ZERO);
++		if (table == NULL) {
++			return;
++		}
++		if (os_atomic_cmpxchg(&pmap->hosted_nested_pages, NULL, table, release)) {
++			os_atomic_inc(&hosted_nested_tables, relaxed);
++		} else {
++			kfree_data(table, HOSTED_NESTED_TABLE * sizeof(uint64_t *));
++			table = os_atomic_load(&pmap->hosted_nested_pages, acquire);
++		}
++	}
++	if (os_atomic_load(&table[block], acquire) != NULL) {
++		return;
++	}
++	uint64_t *leaf = kalloc_data(HOSTED_NESTED_LEAF_WORDS * sizeof(uint64_t), Z_WAITOK | Z_ZERO);
++	if (leaf == NULL) {
++		return;
++	}
++	if (os_atomic_cmpxchg(&table[block], NULL, leaf, release)) {
++		os_atomic_inc(&hosted_nested_leaves, relaxed);
++	} else {
++		kfree_data(leaf, HOSTED_NESTED_LEAF_WORDS * sizeof(uint64_t));
++	}
++}
++
++/* 0101: the bitmap of a block, or NULL (then the 0045 block bit counts). The pmap's TLB word held. */
++static inline uint64_t *
++hosted_nested_leaf(pmap_t pmap, int64_t block)
++{
++	uint64_t **table = pmap->hosted_nested_pages;
++	return table != NULL && block >= 0 && block < HOSTED_NESTED_TABLE ? os_atomic_load(&table[block], acquire) : NULL;
++}
++
+ static inline void
+ hosted_nested_mark(pmap_t pmap, uint64_t va)
+ {
+ 	pmap_t nested = pmap->nested_pmap;
+-	if (nested == NULL || va < nested->nested_region_addr || va - nested->nested_region_addr >= nested->nested_region_size) {
++	int64_t bit = hosted_nested_block(nested, va);
++	if (bit < 0) {
+ 		return;
+ 	}
+-	uint64_t bit = (va - nested->nested_region_addr) >> HOSTED_NESTED_BLOCK_SHIFT;
+-	if (bit >= HOSTED_NESTED_BITS - 1) {
+-		bit = HOSTED_NESTED_BITS - 1;
++	uint64_t *leaf = hosted_nested_leaf(pmap, bit);
++	if (leaf != NULL) {
++		uint64_t page = ((va - nested->nested_region_addr) >> ARM_PGSHIFT) & (HOSTED_NESTED_PAGES - 1);
++		leaf[page / 64] |= 1ULL << (page % 64);         /* 0101: the page itself */
++		return;
+ 	}
+ 	pmap->hosted_nested_seen[bit / 64] |= 1ULL << (bit % 64);
+ }
+ 
+-/* Whether the user pmap may have host mappings in [va, end) of its nested region. Its TLB word held. */
+-static inline bool
+-hosted_nested_seen(pmap_t pmap, pmap_t nested, uint64_t va, uint64_t end)
++/*
++ * 0101: whether any page of [first, last] (page numbers of one block, inclusive) is set in the bitmap; with `clear`,
++ * the bits are cleared too (after the unmap of that range).
++ */
++static bool
++hosted_nested_leaf_any(uint64_t *leaf, uint64_t first, uint64_t last, bool clear)
+ {
+-	const uint64_t *seen = pmap->hosted_nested_seen;
+-	if (seen[(HOSTED_NESTED_BITS - 1) / 64] >> ((HOSTED_NESTED_BITS - 1) % 64) & 1) {
+-		return true;
++	bool any = false;
++	for (uint64_t w = first / 64; w <= last / 64; w++) {
++		uint64_t lo = w == first / 64 ? first % 64 : 0, hi = w == last / 64 ? last % 64 : 63;
++		uint64_t mask = (hi == 63 ? ~0ULL : ((1ULL << (hi + 1)) - 1)) & ~((1ULL << lo) - 1);
++		if (leaf[w] & mask) {
++			any = true;
++			if (!clear) {
++				return true;
++			}
++			leaf[w] &= ~mask;
++		}
+ 	}
+-	if (end <= nested->nested_region_addr || va >= nested->nested_region_addr + nested->nested_region_size) {
++	return any;
++}
++
++/*
++ * Whether the user pmap may have host mappings in [va, end) of its nested region (0101: of the pages, where its block
++ * has a bitmap); with `forget`, what it had there is forgotten (its task was just sent the unmap of the range). Its TLB
++ * word held.
++ */
++static bool
++hosted_nested_walk(pmap_t pmap, pmap_t nested, uint64_t va, uint64_t end, bool forget)
++{
++	uint64_t *seen = pmap->hosted_nested_seen;
++	bool any = false;
++
++	if (nested == NULL || end <= nested->nested_region_addr || va >= nested->nested_region_addr + nested->nested_region_size) {
+ 		return true;            /* not in the region the bits describe: no claim */
+ 	}
+-	uint64_t first = va > nested->nested_region_addr ? (va - nested->nested_region_addr) >> HOSTED_NESTED_BLOCK_SHIFT : 0;
+-	uint64_t last = (end - 1 - nested->nested_region_addr) >> HOSTED_NESTED_BLOCK_SHIFT;
++	if (seen[(HOSTED_NESTED_BITS - 1) / 64] >> ((HOSTED_NESTED_BITS - 1) % 64) & 1) {
++		any = true;             /* filled past the bits: the 0045 rule (only a full flush clears it) */
++		if (!forget) {
++			return true;
++		}
++	}
++	uint64_t base = nested->nested_region_addr, top = base + nested->nested_region_size;
++	uint64_t from = va > base ? va : base, to = end < top ? end : top;
++	uint64_t first = (from - base) >> HOSTED_NESTED_BLOCK_SHIFT;
++	uint64_t last = (to - 1 - base) >> HOSTED_NESTED_BLOCK_SHIFT;
+ 	if (last >= HOSTED_NESTED_BITS - 1) {
+ 		last = HOSTED_NESTED_BITS - 2;
+ 	}
+ 	for (uint64_t bit = first; bit <= last; bit++) {
++		uint64_t block_va = base + (bit << HOSTED_NESTED_BLOCK_SHIFT);
++		uint64_t lo = from > block_va ? from : block_va;
++		uint64_t hi = to < block_va + (1ULL << HOSTED_NESTED_BLOCK_SHIFT) ? to : block_va + (1ULL << HOSTED_NESTED_BLOCK_SHIFT);
++		bool whole = lo == block_va && hi == block_va + (1ULL << HOSTED_NESTED_BLOCK_SHIFT);
+ 		if (seen[bit / 64] >> (bit % 64) & 1) {
+-			return true;
++			any = true;
++			if (!forget) {
++				return true;
++			}
++			if (whole) {
++				seen[bit / 64] &= ~(1ULL << (bit % 64));
++			}
++		}
++		uint64_t *leaf = hosted_nested_leaf(pmap, (int64_t)bit);
++		if (leaf != NULL && hosted_nested_leaf_any(leaf, (lo - block_va) >> ARM_PGSHIFT, (hi - 1 - block_va) >> ARM_PGSHIFT, forget)) {
++			any = true;
++			if (!forget) {
++				return true;
++			}
+ 		}
+ 	}
+-	return false;
++	return any;
++}
++
++static inline bool
++hosted_nested_seen(pmap_t pmap, pmap_t nested, uint64_t va, uint64_t end)
++{
++	return hosted_nested_walk(pmap, nested, va, end, false);
++}
++
++/* 0101: the task was sent the unmap of [va, va + size): its bits there are cleared. Its TLB word held. */
++static void
++hosted_nested_forget(pmap_t pmap, uint64_t va, uint64_t size)
++{
++	pmap_t nested = pmap->nested_pmap;
++	if (nested != NULL && va < nested->nested_region_addr + nested->nested_region_size && va + size > nested->nested_region_addr) {
++		(void)hosted_nested_walk(pmap, nested, va, va + size, true);
++	}
++}
++
++/* 0101: the task is gone; its bitmaps go. No lock held; called after the pmap left the pmap list. */
++static void
++hosted_nested_free(pmap_t pmap)
++{
++	uint32_t old = hosted_utlb_lock(pmap);
++	uint64_t **table = pmap->hosted_nested_pages;
++	pmap->hosted_nested_pages = NULL;
++	hosted_utlb_unlock(pmap, old);
++	if (table == NULL) {
++		return;
++	}
++	for (unsigned i = 0; i < HOSTED_NESTED_TABLE; i++) {
++		if (table[i] != NULL) {
++			kfree_data(table[i], HOSTED_NESTED_LEAF_WORDS * sizeof(uint64_t));
++			os_atomic_dec(&hosted_nested_leaves, relaxed);
++		}
++	}
++	kfree_data(table, HOSTED_NESTED_TABLE * sizeof(uint64_t *));
++	os_atomic_dec(&hosted_nested_tables, relaxed);
+ }
+ 
+ void hosted_top_note_unmap(pmap_t pmap);       /* 0080, hosted_user.c */
+@@ -158,6 +322,94 @@ static struct {
+ 	uint64_t own, fanned, nested_flushes, skipped;
+ } hosted_unmap_stats;
+ 
++/*
++ * 0101: the flushes of user, nested and commpage pmaps and the task unmaps they gave, by why the pmap flushed
++ * (HOSTED_WHY_*, pmap.c): one set per vCPU, added to with the flush's lock held (interrupts or preemption off, so the
++ * vCPU's own). The cause is set by the caller right before the flush, in a per-vCPU slot. Read without the locks.
++ * The slot names the thread that set it (from YMGPwcca/OneiOS 9d0aa6ed): a thread preempted between its HOSTED_WHY and
++ * its flush leaves its cause to itself, not to the next thread that flushes on this vCPU (that one counts OTHER). A
++ * report only: no flush depends on the cause.
++ */
++_Static_assert(HOSTED_WHY_N == HOSTED_WHY_COUNT, "hosted.h's HOSTED_WHY_COUNT is pmap.c's HOSTED_WHY_N");
++#define HOSTED_WHY_CPUS 16
++static struct hosted_why_cpu {
++	uint64_t flushes[HOSTED_WHY_N], unmaps[HOSTED_WHY_N];
++	thread_t thread;
++	uint8_t why;
++} hosted_why_cpu[HOSTED_WHY_CPUS] __attribute__((aligned(128)));
++#define hosted_why_here (hosted_why_cpu[(unsigned)cpu_number() & (HOSTED_WHY_CPUS - 1)])
++
++static void
++hosted_flush_why(unsigned why)
++{
++	uint32_t masked = hosted_irq_mask();    /* this vCPU's slot, set without a switch in between */
++	struct hosted_why_cpu *w = &hosted_why_here;
++	w->thread = current_thread();
++	w->why = (uint8_t)(why < HOSTED_WHY_N ? why : HOSTED_WHY_OTHER);
++	hosted_irq_restore(masked);
++}
++
++/* The cause the current thread set on this vCPU, taken (OTHER if it set none). Interrupts masked. */
++static unsigned
++hosted_take_why(void)
++{
++	struct hosted_why_cpu *w = &hosted_why_here;
++	if (w->thread != current_thread()) {
++		return HOSTED_WHY_OTHER;
++	}
++	unsigned why = w->why < HOSTED_WHY_N ? w->why : HOSTED_WHY_OTHER;
++	w->thread = THREAD_NULL;
++	w->why = HOSTED_WHY_OTHER;
++	return why;
++}
++
++/*
++ * 0101, oneios-upgrade-flush=1 to flush them as before: an entry changed to the same page with at least the access the
++ * host could have for the old one needs no unmap. The host maps no more than the old entry allowed (every change that
++ * takes access away flushes), so the task's mapping is a subset of the new entry: an access it refuses faults and is
++ * filled from the new entry. arm_clear_fast_fault (the reference or modified fault taken) and pmap_enter (the same page
++ * again, with write added or wired) asked for an unmap in every task that had the page, and for the shared region in
++ * every task that had filled its block. The kernel pmap keeps its flush (it maps its entries again at once).
++ * Only a strict upgrade keeps the host mapping (hardened from YMGPwcca/OneiOS 9d0aa6ed): both entries valid, the same
++ * page of the RAM window, and nothing changed but the access flag, the access permissions and the software write bit
++ * (a change of the memory type, execute, the wired or any other bit flushes as before).
++ */
++static TUNABLE(uint32_t, hosted_upgrade_flush, "oneios-upgrade-flush", 0);
++static uint64_t hosted_upgrades_kept;
++static uint32_t hosted_pte_prot(pt_entry_t pte, bool user);     /* below */
++static inline bool hosted_pa_in_window(pmap_paddr_t pa);        /* below */
++
++static bool
++hosted_upgrade_only(pmap_t pmap, pt_entry_t before, pt_entry_t after)
++{
++	if (hosted_upgrade_flush != 0 || pmap == kernel_pmap ||
++	    (before & ARM_PTE_TYPE_MASK) != ARM_PTE_TYPE_VALID || (after & ARM_PTE_TYPE_MASK) != ARM_PTE_TYPE_VALID ||
++	    pte_to_pa(before) != pte_to_pa(after) || !hosted_pa_in_window(pte_to_pa(after)) ||
++	    ((before ^ after) & ~(ARM_PTE_AF | ARM_PTE_APMASK | ARM_PTE_WRITEABLE)) != 0 ||
++	    (hosted_pte_prot(before, true) & ~hosted_pte_prot(after, true)) != 0) {
++		return false;
++	}
++	os_atomic_inc(&hosted_upgrades_kept, relaxed);
++	return true;
++}
++
++void hosted_pmap_why_stats(uint64_t flushes[HOSTED_WHY_N], uint64_t unmaps[HOSTED_WHY_N], uint64_t more[4]);
++void
++hosted_pmap_why_stats(uint64_t flushes[HOSTED_WHY_N], uint64_t unmaps[HOSTED_WHY_N], uint64_t more[4])
++{
++	for (unsigned k = 0; k < HOSTED_WHY_N; k++) {
++		flushes[k] = unmaps[k] = 0;
++		for (unsigned i = 0; i < HOSTED_WHY_CPUS; i++) {
++			flushes[k] += hosted_why_cpu[i].flushes[k];
++			unmaps[k] += hosted_why_cpu[i].unmaps[k];
++		}
++	}
++	more[0] = os_atomic_load(&hosted_upgrades_kept, relaxed);
++	more[1] = os_atomic_load(&hosted_nested_leaves, relaxed);
++	more[2] = os_atomic_load(&hosted_nested_tables, relaxed);
++	more[3] = hosted_nested_exact;
++}
++
+ /* 0041: the pmap's counters for the oneios-perf report: user maps, user unmaps, kernel maps, kernel unmaps, and the
+  * TLB lock's taken, contended, wait ticks, held ticks. Read without the lock: a report, not an exact sum. */
+ static uint64_t hosted_fault_around_maps;          /* 0046 (hosted_fill_around_locked) */
+@@ -851,6 +1103,7 @@ void
+ hosted_pmap_destroy(pmap_t pmap)
+ {
+ 	hosted_check_destroy(pmap);
++	hosted_nested_free(pmap);               /* 0101 */
+ 	uint32_t old = hosted_utlb_lock(pmap);
+ 	uint64_t task = pmap->hosted_task;
+ 	pmap->hosted_task = 0;
+@@ -919,8 +1172,21 @@ hosted_fill_around_locked(pmap_t pmap, uint64_t va)
+  * A user fault at va in pmap: fill it from the tables if they allow `access`. Thread context, no locks held.
+  * The pmap's lock keeps its table pages while they are walked.
+  */
++/*
++ * 0101: *soft (may be NULL) is set when the fill failed only because the entry waits for its reference or modified
++ * fault: a valid entry of a managed page with no access flag, or a write to a read-only entry that was writable
++ * (the modified bit was cleared). arm_fast_fault resolves that without vm_fault (hosted_user_fast_fault).
++ */
++static bool hosted_user_fill_soft(pmap_t pmap, uint64_t va, uint32_t access, bool *soft);
++
+ bool
+ hosted_user_fill(pmap_t pmap, uint64_t va, uint32_t access)
++{
++	return hosted_user_fill_soft(pmap, va, access, NULL);
++}
++
++static bool
++hosted_user_fill_soft(pmap_t pmap, uint64_t va, uint32_t access, bool *soft)
+ {
+ 	bool filled = false;
+ 
+@@ -929,10 +1195,16 @@ hosted_user_fill(pmap_t pmap, uint64_t va, uint32_t access)
+ 	}
+ 	va &= ~(uint64_t)ARM_PGMASK;
+ 	hosted_check_prepare(pmap, va);
++	hosted_nested_prepare(pmap, va);        /* 0101: the page bitmap of its block, before the locks */
+ 	pmap_lock(pmap, PMAP_LOCK_SHARED);
+ 	uint32_t old = hosted_utlb_lock(pmap);
+ 	pt_entry_t pte = hosted_walk(pmap, va);
+ 	uint32_t prot = hosted_pte_prot(pte, true);
++	if (soft != NULL && (pte & ARM_PTE_TYPE_MASK) == ARM_PTE_TYPE_VALID && pa_valid(pte_to_pa(pte)) &&
++	    hosted_pa_in_window(pte_to_pa(pte))) {
++		*soft = !(pte & ARM_PTE_AF) ||
++		    ((access & XH_PROT_WRITE) && (prot & XH_PROT_READ) && !(prot & XH_PROT_WRITE) && pte_was_writeable(pte));
++	}
+ 	if (prot != 0 && !(access & ~prot) && (hosted_pa_in_window(pte_to_pa(pte)) || hosted_pa_in_gpu_pool(pte_to_pa(pte))) &&
+ 	    pmap->hosted_task != 0) {
+ 		hosted_nested_mark(pmap, va);           /* 0045: before the map, under the same word a flush takes */
+@@ -950,6 +1222,55 @@ hosted_user_fill(pmap_t pmap, uint64_t va, uint32_t access)
+ 	return filled;
+ }
+ 
++/*
++ * 0101, oneios-fill-fast-fault=0 to leave it to the exception path: the user fault's fill, and when the entry only waits
++ * for its reference or modified fault, that fault taken here (arm_fast_fault: the entry gets its access flag, or write
++ * back) and the page filled at once. Before, the fault went the exception path (sleh's handle_user_abort, which calls
++ * arm_fast_fault and then returns to user mode, to be refilled at the return): on the phone 408,000-550,000 such
++ * trips per 30 s at 90-120 us each, mostly pages whose reference bit the pageout or an madvise had cleared. On an
++ * iPhone this is the cheap access-flag fault. Thread context, interrupts enabled, no lock held (arm_fast_fault takes
++ * the pmap's lock and the page's). *fast is set when the page was filled this way.
++ */
++static TUNABLE(uint32_t, hosted_fill_fast_fault, "oneios-fill-fast-fault", 1);
++static uint64_t hosted_fast_fills, hosted_fast_misses;
++
++bool hosted_user_fill_trap(pmap_t pmap, uint64_t va, uint32_t access, bool *fast);
++bool
++hosted_user_fill_trap(pmap_t pmap, uint64_t va, uint32_t access, bool *fast)
++{
++	bool soft = false;
++
++	*fast = false;
++	if (hosted_user_fill_soft(pmap, va, access, &soft)) {
++		return true;
++	}
++	/*
++	 * Only a data access of the current task's own map (from YMGPwcca/OneiOS 9d0aa6ed): an instruction fetch keeps the
++	 * exception path (vm_fault's code-signing and execute checks), and so does a fault on a pmap that is not the
++	 * current map's (arm_fast_fault on another task's tables).
++	 */
++	if (!soft || hosted_fill_fast_fault == 0 || (access & XH_PROT_EXEC) || pmap != current_map()->pmap) {
++		return false;
++	}
++	vm_prot_t type = VM_PROT_READ | ((access & XH_PROT_WRITE) ? VM_PROT_WRITE : 0);
++	if (arm_fast_fault(pmap, va & ~(uint64_t)ARM_PGMASK, type, !(access & XH_PROT_WRITE), true) == KERN_SUCCESS &&
++	    hosted_user_fill_soft(pmap, va, access, NULL)) {
++		os_atomic_inc(&hosted_fast_fills, relaxed);
++		*fast = true;
++		return true;
++	}
++	os_atomic_inc(&hosted_fast_misses, relaxed);
++	return false;
++}
++
++void hosted_pmap_fast_stats(uint64_t out[2]);
++void
++hosted_pmap_fast_stats(uint64_t out[2])
++{
++	out[0] = os_atomic_load(&hosted_fast_fills, relaxed);
++	out[1] = os_atomic_load(&hosted_fast_misses, relaxed);
++}
++
+ /* ---- flushes -------------------------------------------------------------------------------- */
+ 
+ /* The pmap's TLB word held. */
+@@ -972,6 +1293,7 @@ hosted_task_unmap_locked(pmap_t pmap, uint64_t va, uint64_t size)
+ 		if (va == 0 && va + size >= hosted_info.user_va_limit) {
+ 			bzero(pmap->hosted_nested_seen, sizeof(pmap->hosted_nested_seen));
+ 		}
++		hosted_nested_forget(pmap, va, size);   /* 0101: the pages of the range are not mapped now */
+ 	}
+ }
+ 
+@@ -980,7 +1302,14 @@ void
+ hosted_tlb_flush_region(pmap_t pmap, uint64_t va, uint64_t size)
+ {
+ 	uint64_t end = (va + size + ARM_PGMASK) & ~(uint64_t)ARM_PGMASK;
++	unsigned why = HOSTED_WHY_OTHER;
+ 
++	if (pmap != kernel_pmap) {
++		/* 0101: the caller's cause, taken (the next flush without one is OTHER) */
++		uint32_t masked = hosted_irq_mask();
++		why = hosted_take_why();
++		hosted_irq_restore(masked);
++	}
+ 	va &= ~(uint64_t)ARM_PGMASK;
+ 	if (pmap == kernel_pmap) {
+ 		if (va < hosted_kva_base) {
+@@ -1008,6 +1337,8 @@ hosted_tlb_flush_region(pmap_t pmap, uint64_t va, uint64_t size)
+ 	}
+ 	if (pmap->type == PMAP_TYPE_USER) {
+ 		uint32_t old = hosted_utlb_lock(pmap);
++		hosted_why_here.flushes[why]++;         /* 0101: masked, so this vCPU's */
++		hosted_why_here.unmaps[why] += pmap->hosted_task != 0;
+ 		hosted_task_unmap_locked(pmap, va, end - va);
+ 		os_atomic_inc(&hosted_unmap_stats.own, relaxed);
+ 		hosted_utlb_unlock(pmap, old);
+@@ -1020,6 +1351,7 @@ hosted_tlb_flush_region(pmap_t pmap, uint64_t va, uint64_t size)
+ 	 * entry changed (a fill that read the old entry still held the word, so its bit is seen).
+ 	 */
+ 	os_atomic_inc(&hosted_unmap_stats.nested_flushes, relaxed);
++	uint64_t fanned = 0, skipped = 0;
+ 	pmap_simple_lock(&pmaps_lock);
+ 	pmap_t user;
+ 	queue_iterate(&map_pmap_list, user, pmap_t, pmaps) {
+@@ -1027,15 +1359,19 @@ hosted_tlb_flush_region(pmap_t pmap, uint64_t va, uint64_t size)
+ 		    (pmap->type != PMAP_TYPE_NESTED || user->nested_pmap == pmap)) {
+ 			uint32_t old = hosted_utlb_lock(user);
+ 			if (pmap->type != PMAP_TYPE_NESTED || hosted_nested_seen(user, pmap, va, end)) {
+-				hosted_task_unmap_locked(user, va, end - va);
+-				os_atomic_inc(&hosted_unmap_stats.fanned, relaxed);
++				hosted_task_unmap_locked(user, va, end - va);     /* 0101: and forgets the range's pages */
++				fanned++;
+ 			} else {
+-				os_atomic_inc(&hosted_unmap_stats.skipped, relaxed);
++				skipped++;
+ 			}
+ 			hosted_utlb_unlock(user, old);
+ 		}
+ 	}
++	hosted_why_here.flushes[why]++;                 /* 0101: under pmaps_lock (preemption off), this vCPU's */
++	hosted_why_here.unmaps[why] += fanned;
+ 	pmap_simple_unlock(&pmaps_lock);
++	os_atomic_add(&hosted_unmap_stats.fanned, fanned, relaxed);
++	os_atomic_add(&hosted_unmap_stats.skipped, skipped, relaxed);
+ }
+ 
+ /* Everything the pmap ever mapped is invalid (its ASID is flushed). */
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1013,7 +1013,8 @@ hosted_user_loop(void)
+ 			(void)ml_set_interrupts_enabled(TRUE);
+ 			uint64_t fill_began = hosted_perf_now();
+ 			const uint32_t switches = thread->c_switch;
+-			bool filled = hosted_user_fill(thread->machine.hosted_pmap, far, access);
++			bool fast = false;      /* 0101: a reference or modified fault taken on the fill path (hosted_pmap.h) */
++			bool filled = hosted_user_fill_trap(thread->machine.hosted_pmap, far, access, &fast);
+ 			/*
+ 			 * 0075: the fill's own time only. The fill runs with interrupts on, and the interrupt that ended the stay
+ 			 * (or one that came meanwhile) is often taken right here, with its preemption: the thread then waits while
+@@ -1375,6 +1376,34 @@ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
+ 		 * own entries made again unchanged (no host map); the hints given to the host for its clocks */
+ 		printf("oneios-perf:   0075: fills switched out %llu (not in the fill time); kernel entries made again unchanged %llu "
+ 		    "(no host map); perf hints %llu\n", D(fills_switched), pm[17] - pmap_last[17], D(hints));
++		{
++			/*
++			 * 0101: the flushes of user, shared-region and commpage pmaps and the task unmaps they gave, by why the pmap
++			 * flushed; the entries made again with more access that kept their host mapping (oneios-upgrade-flush), the
++			 * reference or modified faults taken on the fill path (oneios-fill-fast-fault; "not": the fault still went
++			 * the exception path), and the shared region's page bitmaps (oneios-nested-exact). Two lines under 240.
++			 */
++			extern void hosted_pmap_why_stats(uint64_t flushes[HOSTED_WHY_COUNT], uint64_t unmaps[HOSTED_WHY_COUNT], uint64_t more[4]);
++			extern void hosted_pmap_fast_stats(uint64_t out[2]);
++			static uint64_t wf_last[HOSTED_WHY_COUNT], wu_last[HOSTED_WHY_COUNT], kept_last, fast_last[2];
++			uint64_t wf[HOSTED_WHY_COUNT], wu[HOSTED_WHY_COUNT], more[4], fast[2];
++			hosted_pmap_why_stats(wf, wu, more);
++			hosted_pmap_fast_stats(fast);
++#define W(k) wf[k] - wf_last[k], wu[k] - wu_last[k]
++			printf("oneios-perf:   0101: flushes/task unmaps: remove %llu/%llu, protect %llu/%llu, page_protect %llu/%llu, "
++			    "refmod %llu/%llu\n", W(1), W(2), W(3), W(4));
++			printf("oneios-perf:   0101: upgrade %llu/%llu, enter %llu/%llu, tables %llu/%llu, other %llu/%llu; kept mapped %llu; "
++			    "fast fills %llu (not %llu); nested exact=%llu: %llu KiB\n", W(5), W(6), W(7), W(0), more[0] - kept_last,
++			    fast[0] - fast_last[0], fast[1] - fast_last[1], more[3], more[1] + (more[2] * 4088 + 1023) / 1024);
++#undef W
++			for (unsigned k = 0; k < HOSTED_WHY_COUNT; k++) {
++				wf_last[k] = wf[k];
++				wu_last[k] = wu[k];
++			}
++			kept_last = more[0];
++			fast_last[0] = fast[0];
++			fast_last[1] = fast[1];
++		}
+ #undef D
+ #undef KN
+ #undef KT

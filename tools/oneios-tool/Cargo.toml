@@ -1,0 +1,58 @@
+# oneios-tool: OneiOS's host tools in Rust (the symbolizer, the log analyzer, the kernel collection's pairing and
+# build, the image tool). One binary, `oneios-tool`, with a subcommand per tool; one library crate per tool.
+# Build: cargo build --release --manifest-path tools/oneios-tool/Cargo.toml   (binary: target/release/oneios-tool)
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+memmap2 = "0.9"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+# No `preserve_order` here or in any crate of this workspace: features are shared by the whole binary, and with it
+# macos-unifiedlogs writes the keys of a decoded state dump in another order than its own unifiedlog_iterator
+# (tests/ioslog/compare.sh found this). The tools' own JSON keeps its key order in oneios-common::json's tree.
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"
+# A pure Rust zstd decoder: the phone's `sapd kit-fetch` unpacks the kit's .tar.zst with it, so it needs no `zstd`
+# program on the phone (the tool has no zstd library of its own; the host paths still use the program).
+ruzstd = "0.8"
+oneios-common = { path = "crates/oneios-common" }
+oneios-sym = { path = "crates/oneios-sym" }
+oneios-ksym = { path = "crates/oneios-ksym" }
+oneios-log = { path = "crates/oneios-log" }
+oneios-image = { path = "crates/oneios-image" }
+oneios-prelink = { path = "crates/oneios-prelink" }
+oneios-kernel = { path = "crates/oneios-kernel" }
+oneios-ioslog = { path = "crates/oneios-ioslog" }
+oneios-phone = { path = "crates/oneios-phone" }
+oneios-package = { path = "crates/oneios-package" }
+oneios-testkit = { path = "crates/oneios-testkit" }
+oneios-serve = { path = "crates/oneios-serve" }
+oneios-tweaks = { path = "crates/oneios-tweaks" }
+oneios-sapd = { path = "crates/oneios-sapd" }
+oneios-imagebuild = { path = "crates/oneios-imagebuild" }
+oneios-json = { path = "crates/oneios-json" }
+oneios-ios = { path = "crates/oneios-ios" }
+oneios-conf = { path = "crates/oneios-conf" }
+oneios-a64 = { path = "crates/oneios-a64" }
+oneios-corefp = { path = "crates/oneios-corefp" }
+# xnuhost's switch catalog (runtime/switches, a member of runtime/'s workspace): one list for xnuhost and `switches`/`conf`
+oneios-switches = { path = "../../runtime/switches" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug = "line-tables-only"
+
+# Tests hash and walk real inputs of gigabytes: run them optimized too.
+[profile.test]
+opt-level = 2

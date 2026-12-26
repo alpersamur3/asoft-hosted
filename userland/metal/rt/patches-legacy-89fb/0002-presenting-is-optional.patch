@@ -1,0 +1,123 @@
+OneiOS rt 0002: VK_KHR_surface and VK_KHR_swapchain are optional: Turnip on iOS is built with no window system (tu_wsi.h: no TU_USE_WSI_PLATFORM for platforms=macos) and the runtime calls neither; only a consumer's swapchain does.
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index f7bc4b6c2..72b5f2ab7 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -5484,8 +5484,8 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ 
+ | Extension | Where | Used for |
+ |---|---|---|
+-| `VK_KHR_surface` | instance | presenting |
+-| `VK_KHR_swapchain` | device | presenting |
++| `VK_KHR_surface` | instance, where offered | presenting through a swapchain; a driver built with no window system (Turnip on iOS) offers neither it nor the swapchain, and the runtime calls neither |
++| `VK_KHR_swapchain` | device, where listed | presenting through a swapchain |
+ | `VK_EXT_robustness2` | device | null descriptors, and image reads out of range answered by the device |
+ | `VK_EXT_calibrated_timestamps` | device | GPU times on the host clock: the device calibrates its own clock (`VK_TIME_DOMAIN_DEVICE_EXT`) with the host's (`floor::TIME_DOMAINS`) |
+ | `VK_EXT_line_rasterization` | device | lines drawn by Bresenham's rule, through `bresenhamLines` below; every venue's driver lists this name (RADV, ANV, lavapipe, NVIDIA's, KosmicKrisp, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 0e165934f..5fe2cc3cf 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -17,18 +17,22 @@ pub const VERSION: u32 = vk::API_VERSION_1_3;
+ 
+ /// The instance extensions the runtime requires: presenting goes through a swapchain on the
+ /// runtime's own device.
+-pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
++pub const INSTANCE_EXTENSIONS: &[&CStr] = &[];
+ 
+ /// The instance extensions instance creation enables where the loader offers them: the listing of
+ /// portability devices, which the floor then checks as it checks any device.
+-pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
++pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[
++    ash::khr::portability_enumeration::NAME,
++    // Presenting: a driver built with no window system (Turnip on iOS) lists neither it nor the
++    // swapchain; the runtime calls neither, a consumer that presents through a swapchain does.
++    ash::khr::surface::NAME,
++];
+ 
+ /// The device extensions the runtime requires and device creation enables: presenting, null
+ /// descriptors and image reads out of range answered by the device, the GPU's clock read with
+ /// the host's, for GPU times on the host clock ([`host_time`](crate::host_time)), and lines drawn
+ /// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
+ pub const DEVICE_EXTENSIONS: &[&CStr] = &[
+-    ash::khr::swapchain::NAME,
+     ash::ext::robustness2::NAME,
+     ash::ext::calibrated_timestamps::NAME,
+     ash::ext::line_rasterization::NAME,
+@@ -64,6 +68,8 @@ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
+ /// buffer access 2, and `VK_KHR_maintenance8` ([`MAINTENANCE8`]), for the
+ /// optional feature of its own.
+ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
++    // Presenting, where the driver has a window system (see OPTIONAL_INSTANCE_EXTENSIONS).
++    ash::khr::swapchain::NAME,
+     ash::khr::shader_maximal_reconvergence::NAME,
+     ash::khr::shader_subgroup_uniform_control_flow::NAME,
+     ash::khr::shader_quad_control::NAME,
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 8e03e9515..023b76821 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -291,16 +291,16 @@ fn an_instance_enables_what_the_loader_or_the_drivers_offer_and_direct_loading_w
+     // loading too, though the loader offers it.
+     assert_eq!(
+         names(enabled(&loader, &[], &[metal], false)),
+-        owned(&[surface, portability])
++        owned(&[portability])
+     );
+     // Drivers: what they list counts, each name once, direct loading among them.
+     assert_eq!(
+         names(enabled(&loader, &drivers, &[metal, metal, direct], true)),
+-        owned(&[surface, portability, metal, direct])
++        owned(&[portability, surface, metal, direct])
+     );
+     assert_eq!(
+         names(enabled(&loader, &drivers, &[], true)),
+-        owned(&[surface, portability, direct])
++        owned(&[portability, surface, direct])
+     );
+     assert!(matches!(
+         enabled(&owned(&[portability]), &drivers, &[], true),
+@@ -314,11 +314,11 @@ fn an_instance_enables_what_the_loader_or_the_drivers_offer_and_direct_loading_w
+     let loader = owned(&[direct, portability, headless]);
+     assert_eq!(
+         names(enabled(&loader, &[], &[headless], false)),
+-        owned(&[surface, portability, headless])
++        owned(&[portability, headless])
+     );
+     assert_eq!(
+         names(enabled(&loader, &drivers, &[headless], true)),
+-        owned(&[surface, portability, direct])
++        owned(&[portability, surface, direct])
+     );
+ }
+ 
+@@ -1301,7 +1301,6 @@ fn every_missing_item_is_named_at_once() {
+     assert_eq!(
+         below.missing,
+         [
+-            Missing::Extension(ash::khr::swapchain::NAME),
+             Missing::Extension(ash::ext::robustness2::NAME),
+             Missing::Extension(ash::ext::calibrated_timestamps::NAME),
+             Missing::Extension(ash::ext::line_rasterization::NAME),
+@@ -1325,7 +1324,7 @@ fn every_missing_item_is_named_at_once() {
+     );
+     assert_eq!(
+         below.to_string(),
+-        "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
++        "the device is below the runtime's floor: it lacks \
+          VK_EXT_robustness2; VK_EXT_calibrated_timestamps; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
+          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 86676e4b3..0f85a858f 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1119,7 +1119,6 @@
+     },
+     "m2v_runtime_floor": {
+       "extensions": {
+-        "VK_KHR_swapchain": 1,
+         "VK_EXT_robustness2": 1,
+         "VK_EXT_calibrated_timestamps": 1,
+         "VK_EXT_line_rasterization": 1

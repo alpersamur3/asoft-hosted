@@ -1,0 +1,63 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9101,5 +9101,46 @@
+ 	"com.apple.fairplayd.H2"
+ ;
++/* The older S24 runtime left this launchd entry disabled in the Data store. Restore it without
++ * replacing the selected enable list or fighting either explicit disable list. */
++static bool
++oneios_jobs_has_exact_label(const char *list, const char *label)
++{
++	size_t len = strlen(label);
++	while (*list) {
++		const char *end = list;
++		while (*end && *end != ',') {
++			end++;
++		}
++		if ((size_t)(end - list) == len && !memcmp(list, label, len)) {
++			return true;
++		}
++		list = *end ? end + 1 : end;
++	}
++	return false;
++}
++
++static bool
++oneios_jobs_restore_camera(char *labels, size_t size, const char *disabled, const char *added)
++{
++	static const char camera[] = "com.apple.cameracaptured";
++	if (!labels[0] || !strcmp(labels, "-") ||
++	    oneios_jobs_has_exact_label(labels, camera) ||
++	    oneios_jobs_has_exact_label(disabled, camera) ||
++	    oneios_jobs_has_exact_label(added, camera)) {
++		return false;
++	}
++	size_t used = strlen(labels);
++	size_t comma = labels[used - 1] != ',';
++	if (used + comma + sizeof(camera) > size) {
++		return false;
++	}
++	if (comma) {
++		labels[used++] = ',';
++	}
++	memcpy(labels + used, camera, sizeof(camera));
++	return true;
++}
++
+ static void
+ oneios_jobs_enable(const char *more)                                    /* 0096: more labels, or NULL */
+ {
+@@ -9121,5 +9162,12 @@
+ 	if (labels[0] == 0 || !strcmp(labels, "-")) {
+ 		return;
+ 	}
++	/* The disable pass still comes later. Use its exact buffer sizes to avoid an opposite
++	 * write on every boot when the user explicitly wants this daemon disabled. */
++	static char disabled[1024], added[512];
++	disabled[0] = added[0] = 0;
++	(void)PE_parse_boot_argn("oneios-disable-jobs", disabled, sizeof(disabled));
++	(void)PE_parse_boot_argn("oneios-disable-jobs-add", added, sizeof(added));
++	(void)oneios_jobs_restore_camera(labels, sizeof(labels), disabled, added);
+ 	vnode_t vp = NULLVP;
+ 	off_t size = -1;

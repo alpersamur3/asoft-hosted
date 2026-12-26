@@ -1,0 +1,21 @@
+# Devices akshaynexus/OneiOS owns, merges port support from, or tracks forks for: scripts/tracker/sync-readme.sh
+# renders README.md "Devices" from these rows and the live iOSOnAnd tracker (https://hackios.appaiproxy.com).
+# One row per tracker device slug, fields separated by ONE tab; "-" is an empty field (bash read joins empty tabs).
+#   slug          the tracker slug (/api/devices/SLUG; a slug the tracker does not list yet is shown as such)
+#   label         the device name in README
+#   model_soc     model number(s) and SoC
+#   photo_path    a photo under docs/images/, relative to README.md, or -
+#   role          home (this repo's own target; its row also gets the <!-- tracker:SLUG:* --> block), merged, ported, fork
+#   source_repos  comma-separated GitHub OWNER/REPO the port came from, or -
+#   notes_link    the doc in this repo about the device, or -
+# Order here is the order in README.
+slug	label	model_soc	photo_path	role	source_repos	notes_link
+s24-ultra	Galaxy S24 Ultra	SM-S928, SM8650	docs/images/s24-ultra.jpg	home	-	docs/hardware.md
+s25-ultra	Galaxy S25 Ultra	SM-S938, SM8750	docs/images/s25-ultra.jpg	merged	YumikoHayamato/OneiOS,denis0001-dev/OneiOS-S25-Ultra,xaxaapple/s25ver	docs/s25.md
+s25-plus	Galaxy S25+	SM-S936, SM8750	-	merged	Clysmic590/OneIOS-s25plus	docs/s25.md
+s25	Galaxy S25	SM-S931, SM8750	-	merged	NoNameBuilder/OneiOS,xaxaapple/s25ver	docs/s25.md
+s26-ultra	Galaxy S26 Ultra	SM-S948, SM8850	docs/images/s26-ultra.jpg	merged	YMGPwcca/OneiOS	docs/s26.md
+s26	Galaxy S26	SM-S941/SM-S942/SC-51G, SM8850 or Exynos	-	merged	burugou05-wq/OneiOS	docs/s26.md
+s23	Galaxy S23	SM-S911, SM8550	-	merged	-	docs/s23.md
+a56	Galaxy A56	SM-A566E, Exynos 1580	docs/images/a56.jpg	merged	Musicalista/OneiOS-A56	docs/a56.md
+a55	Galaxy A55	SM-A556, Exynos 1480	-	merged	-	docs/a55.md
