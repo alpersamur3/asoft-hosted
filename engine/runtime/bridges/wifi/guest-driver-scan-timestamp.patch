@@ -1,0 +1,96 @@
+From: OneiOS Wi-Fi driver: the scan and current-network records carry their TIMESTAMP
+
+kernel/patches/oneios-hosted/net/OneiOSWifi.cpp of /root/work/oneios (read only for the K2 side session; apply it there, or
+with 'git apply'/'patch -p1' from the repository's root). Compiles clean with the kernel build's own recorded command
+(-Wall -Wextra -Werror, clang 23.1.6): the control (the unpatched file) gives the build's OneiOSWifi.o byte for byte.
+---
+--- a/kernel/patches/oneios-hosted/net/OneiOSWifi.cpp
++++ b/kernel/patches/oneios-hosted/net/OneiOSWifi.cpp
+@@ -137,9 +137,16 @@
+ };
+ // 24A446's scan record is 2280 bytes (IO80211.framework's __addScanResultToList reads fields up to 0x8e6 and asks
+ // CURRENT_NETWORK with that length): the 1164-byte record's fields at the same places, a longer element area, and a
+-// tail (an address at 0x8d0, flags and counts at 0x8d8 to 0x8e6) that is zero here. A caller with a buffer of that
+-// size gets the whole record, so the tail is never what its buffer held before.
+-enum { kScanRecord27 = 2280 };
++// tail (a 64-bit time at 0x8d0, flags and counts at 0x8d8 to 0x8e6). A caller with a buffer of that size gets the
++// whole record, so the tail is never what its buffer held before.
++//
++// The time at 0x8d0 is the scan dictionary's TIMESTAMP (__addScanResultToList does CFNumberCreate(kCFNumberSInt64Type,
++// record + 0x8d0)), and CoreWiFi's -[CWFScanResult age] is (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - TIMESTAMP) / 10^6:
++// the time the radio last saw the network, in nanoseconds of mach_continuous_time(). A record with 0 there is as old as
++// the device's uptime, and CWFFilteredScanResults drops it when the scan carries a maximum age or a minimum timestamp
++// (wifid's auto-join scans do: maxCacheAge 5 to 20 s in its log): "All scan results are filtered out", the auto-join
++// finds nothing and never joins a known network by itself (the Settings list and a tap do not go through that filter).
++enum { kScanRecord27 = 2280, kScanTimestamp = 0x8d0 };
+ static_assert(sizeof(apple80211req) == 0x28, "request layout");
+ static_assert(sizeof(scan_result) == 1164 && __builtin_offsetof(scan_result, ssid_length) == 0x60 &&
+               __builtin_offsetof(scan_result, age_ms) == 0x84 && __builtin_offsetof(scan_result, elements) == 0x8c, "scan result layout");
+@@ -157,7 +164,7 @@
+ enum { kStaOff = OW_LINK_OFF, kStaIdle = OW_LINK_IDLE, kStaScanning = OW_LINK_SCANNING, kStaAuth = OW_LINK_AUTH, kStaAssoc = OW_LINK_ASSOC,
+        kStaKeys = OW_LINK_KEYS, kStaUp = OW_LINK_UP };
+ enum { kMaxNetworks = 64, kScanTimeoutMs = 10000, kJoinTimeoutMs = 30000 };
+-struct Net { ow_bss bss; uint8_t ies[OW_MAX_IES]; };
++struct Net { ow_bss bss; uint8_t ies[OW_MAX_IES]; uint64_t seen_ns; };   // seen_ns: when the radio saw it, in the scan record's TIMESTAMP's scale
+ 
+ static IOLock *gLock;                  // everything below
+ static Net *gScan, *gFill;             // the last finished scan, and the one the host is sending
+@@ -193,9 +200,11 @@
+ static uint32_t since_start_ms() {
+     uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gStartTime, &ns); return static_cast<uint32_t>(ns / 1000000);
+ }
++// The scan record's TIMESTAMP's scale: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) is mach_continuous_time() in nanoseconds.
++static uint64_t monotonic_raw_ns() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns; }
+ static unsigned iokit_busy() { IOService *root = IOService::getServiceRoot(); return root ? root->getBusyState() : 0; }
+ // The first time each of these happened (one line each, with the time and who did it).
+-enum { kSeenNamed, kSeenEnabled, kSeenRequest, kSeenPower, kSeenScan, kSeenJoin, kSeenCount };
++enum { kSeenNamed, kSeenEnabled, kSeenRequest, kSeenPower, kSeenScan, kSeenJoin, kSeenStamp, kSeenCount };
+ static bool gSeen[kSeenCount];
+ static void first_time(unsigned what, const char *text) {
+     if (what >= kSeenCount || __atomic_exchange_n(&gSeen[what], true, __ATOMIC_RELAXED)) return;
+@@ -320,6 +329,7 @@
+     bool notify = false;
+     if (gState == kStaUp) leave_locked(false, 0, &notify);
+     memset(&gCurrent, 0, sizeof gCurrent);
++    gCurrent.seen_ns = monotonic_raw_ns();
+     gCurrent.bss.ssid_length = j.ssid_length; memcpy(gCurrent.bss.ssid, j.ssid, j.ssid_length); memcpy(gCurrent.bss.bssid, j.bssid, 6);
+     for (unsigned i = 0; i < gScanCount; i++) {   // what the last scan knew of it, until the host says
+         if (gScan[i].bss.ssid_length == j.ssid_length && !memcmp(gScan[i].bss.ssid, j.ssid, j.ssid_length)) { gCurrent = gScan[i]; break; }
+@@ -357,6 +367,8 @@
+ // ---- the host's messages (the transport's receive worker) ----
+ static void copy_bss(Net &to, const ow_bss &bss, const uint8_t *ies, size_t available) {
+     to.bss = bss;
++    const uint64_t now = monotonic_raw_ns(), age = static_cast<uint64_t>(bss.age_ms) * 1000000ull;   // seen: the host's message, less the age it gave
++    to.seen_ns = age < now ? now - age : now;
+     size_t n = bss.ie_length;
+     if (n > available) n = available;
+     if (n > OW_MAX_IES) n = OW_MAX_IES;
+@@ -463,6 +475,8 @@
+     const uint16_t ies = n.bss.ie_length > sizeof r.elements ? sizeof r.elements : n.bss.ie_length;
+     r.elements_length = ies; memcpy(r.elements, n.ies, ies);
+ }
++// The record's tail (the whole record, for a caller whose buffer has room: kScanRecord27): the time the network was seen.
++static void fill_tail(uint8_t *record, const Net &n) { memcpy(record + kScanTimestamp, &n.seen_ns, sizeof n.seen_ns); }
+ static int copy_out(const apple80211req &rq, const void *src, size_t size) {
+     if (rq.req_len == 0 || !rq.req_data) return EINVAL;
+     return copyout(src, rq.req_data, rq.req_len < size ? rq.req_len : size);
+@@ -560,7 +574,7 @@
+     char country[3] = { gCountry[0], gCountry[1], 0 };
+     bool have = false;
+     if (type == kScanResult) {
+-        if (gScanCursor < gScanCount) { fill_result(out.res, gScan[gScanCursor++]); have = true; } else gScanCursor = 0;
++        if (gScanCursor < gScanCount) { const Net &seen = gScan[gScanCursor++]; fill_result(out.res, seen); fill_tail(out.raw, seen); have = true; } else gScanCursor = 0;
+     }
+     IOLockUnlock(gLock);
+     switch (type) {
+@@ -599,8 +613,8 @@
+                                           5640, 5660, 5680, 5700, 5720, 5745, 5765, 5785, 5805, 5825 };
+         for (uint16_t f : known) { fill_channel(out.chans.list[n], f); out.chans.list[n].flags |= 0x80; n++; }
+         out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
+-    case kScanResult: if (!have) return EIO; return copy_out(rq, out.raw, rq.req_len >= kScanRecord27 ? kScanRecord27 : sizeof out.res);   // EIO after the last record
+-    case kCurrentNetwork: if (state < kStaAssoc) return ENOENT; fill_result(out.res, current); out.res.rssi = static_cast<int16_t>(rssi); return copy_out(rq, out.raw, rq.req_len >= kScanRecord27 ? kScanRecord27 : sizeof out.res);
++    case kScanResult: if (!have) return EIO; first_time(kSeenStamp, "scan record with a time (TIMESTAMP)"); return copy_out(rq, out.raw, rq.req_len >= kScanRecord27 ? kScanRecord27 : sizeof out.res);   // EIO after the last record
++    case kCurrentNetwork: if (state < kStaAssoc) return ENOENT; fill_result(out.res, current); fill_tail(out.raw, current); out.res.rssi = static_cast<int16_t>(rssi); return copy_out(rq, out.raw, rq.req_len >= kScanRecord27 ? kScanRecord27 : sizeof out.res);
+     default: return EOPNOTSUPP;
+     }
+ }

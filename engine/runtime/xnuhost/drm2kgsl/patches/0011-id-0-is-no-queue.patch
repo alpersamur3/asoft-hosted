@@ -1,0 +1,24 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -2777,6 +2777,10 @@
+    }
+    case DRM_MSM_SUBMITQUEUE_CLOSE: {
+       uint32_t id = *(uint32_t *)payload;
++      if (!id) {   /* ONEIOS: KGSL makes no context 0, and 0 is the queue table's reserved key (hash_table.c asserts on it) */
++         rsp->ret = -EINVAL;
++         break;
++      }
+       kgsl_drawctxt_destroy(kctx, id);
+       _mesa_hash_table_remove_key(kctx->sq_to_ring_idx_table,
+                                   (void *)(uintptr_t)id);
+@@ -3339,8 +3343,8 @@
+       }
+    }
+ 
+-   const struct hash_entry *entry = _mesa_hash_table_search(
+-      kctx->sq_to_ring_idx_table, (void *)(uintptr_t)req->queue_id);
++   const struct hash_entry *entry = !req->queue_id ? NULL :   /* ONEIOS: 0, the reserved key, is no queue */
++      _mesa_hash_table_search(kctx->sq_to_ring_idx_table, (void *)(uintptr_t)req->queue_id);
+    if (!entry) {
+       drm_err("unknown submitqueue: %u", req->queue_id);
+       free(kcmds);

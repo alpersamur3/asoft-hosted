@@ -1,0 +1,61 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9149,6 +9149,49 @@
+ 	return said;
+ }
+ 
++/*
++ * ASoftware hosted (0074): with boot-arg asoft-log-private=1, /private/var/preferences/Logging/com.apple.system.logging.plist on
++ * the Data volume gets Enable-Private-Data = true, which libsystem_trace reads, so os_log stops redacting <private> values
++ * (/Library/Preferences in the guest is a symlink to ../private/var/preferences). The folder is made when missing; a file that
++ * already has this content is left; without the boot-arg nothing is touched. One line per boot:
++ *   asoft-logprivate: written | already there | not written (ERRNO at STEP)
++ */
++static void
++asoft_log_private(proc_t p, user_addr_t scratch)
++{
++	static const char path[] = "/private/var/preferences/Logging/com.apple.system.logging.plist";
++	static const char text[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n"
++	    "<dict>\n"
++	    "\t<key>Enable-Private-Data</key>\n"
++	    "\t<true/>\n"
++	    "</dict>\n"
++	    "</plist>\n";
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("asoft-log-private", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	int error = native_gpu_addon_write(path, (const uint8_t *)text, sizeof(text) - 1, 0644, vfs_context_current());
++	const char *step = "file";
++	if (error == ENOENT) {
++		step = "folder";
++		error = native_gpu_addon_parents(p, scratch, path);
++		if (!error) {
++			step = "file after folder";
++			error = native_gpu_addon_write(path, (const uint8_t *)text, sizeof(text) - 1, 0644, vfs_context_current());
++		}
++	}
++	if (error < 0) {
++		printf("asoft-logprivate: %s already there\n", path);
++	} else if (error) {
++		printf("asoft-logprivate: %s not written (%d at %s)\n", path, error, step);
++	} else {
++		printf("asoft-logprivate: %s written\n", path);
++	}
++}
++
+ static void
+ oneios_feature_flags_off(proc_t p, user_addr_t scratch)
+ {
+@@ -9649,6 +9692,7 @@
+ 	oneios_lsd_first_boot_done(p, scratch);       /* 0037 */
+ 	oneios_store_report(p, scratch);              /* 0060 */
+ 	oneios_jobs_enable();                         /* 0044 */
++	asoft_log_private(p, scratch);               /* 0074 */
+ 	oneios_feature_flags_off(p, scratch);         /* 0048 */
+ 	oneios_jobs_disable();                        /* 0053 */
+ 	oneios_swap_folder();                         /* 0057 */

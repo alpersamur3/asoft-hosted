@@ -1,0 +1,94 @@
+From 7fc8edc99eada55bc648c1211dd940f7b4585cba Mon Sep 17 00:00:00 2001
+From: Alper Samur <85391235+alpersamur3@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:21:12 +0300
+Subject: [PATCH 11/13] turnip: dynamic feedback loops in GMEM (OneiOS
+ ff463128)
+
+OneiOS upstream userland/metal/turnip-dynamic-feedback-gmem.patch as of 6d82440 (ff463128). Applied unchanged.
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 34 ++++++++++++++++-----------
+ 1 file changed, 20 insertions(+), 14 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 025b6dc..e43130a 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -3164,6 +3164,10 @@ tu_renderpass_begin(struct tu_cmd_buffer *cmd)
+     */
+    BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
+               MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX);
++   if (cmd->vk.dynamic_graphics_state.feedback_loops) {
++      BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
++                 MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE);
++   }
+ 
+    cmd->state.fdm_enabled = cmd->state.pass->has_fdm;
+ 
+@@ -8457,7 +8461,8 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
+ {
+    struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+ 
+-   if (!fs->fs.dynamic_input_attachments_used)
++   if ((!fs || !fs->fs.dynamic_input_attachments_used) &&
++       !cmd->vk.dynamic_graphics_state.feedback_loops)
+       return;
+ 
+    /* Input attachments may read data from a load op, so we have to invalidate
+@@ -8526,7 +8531,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable)
+       rp->drawcall_bandwidth_per_sample_sum += stencil_bandwidth * 2;
+ 
+-   if (cmd->state.dirty & TU_CMD_DIRTY_FS)
++   if ((cmd->state.dirty & TU_CMD_DIRTY_FS) ||
++       cmd->vk.dynamic_graphics_state.feedback_loops)
+       tu_flush_dynamic_input_attachments(cmd);
+ 
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+@@ -8568,7 +8574,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+ 
+    /* Early exit if there is nothing to emit, saves CPU cycles */
+    uint32_t dirty = cmd->state.dirty;
+-   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS))
++   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS) &&
++       BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty))
+       return VK_SUCCESS;
+ 
+    struct tu_tess_params *tess_params = &cmd->state.tess_params;
+@@ -8647,17 +8654,14 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
+    }
+ 
+-   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE)) {
+-      if (cmd->vk.dynamic_graphics_state.feedback_loops &&
+-          !cmd->state.rp.disable_gmem) {
+-         perf_debug(
+-            cmd->device,
+-            "Disabling gmem due to VK_EXT_attachment_feedback_loop_layout");
+-         cmd->state.rp.disable_gmem = true;
+-         cmd->state.rp.gmem_disable_reason =
+-            "MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE";
+-      }
++   if (cmd->vk.dynamic_graphics_state.feedback_loops &&
++       !cmd->state.rp.disable_gmem) {
++      perf_debug(
++         cmd->device,
++         "Disabling gmem due to VK_EXT_attachment_feedback_loop_layout");
++      cmd->state.rp.disable_gmem = true;
++      cmd->state.rp.gmem_disable_reason =
++         "MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE";
+    }
+ 
+    if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
+@@ -10007,6 +10011,8 @@ tu_CmdEndRendering2EXT(VkCommandBuffer commandBuffer,
+          tu_disable_draw_states(cmd_buffer, &cmd_buffer->cs);
+       } else {
+          TU_CALLX(cmd_buffer->device, tu_cmd_render)(cmd_buffer, fdm_offsets);
++         cmd_buffer->state.cache.pending_flush_bits |=
++            cmd_buffer->state.renderpass_cache.pending_flush_bits;
+       }
+ 
+       tu_reset_render_pass(cmd_buffer);
+-- 
+2.43.0
+

@@ -1,0 +1,191 @@
+--- a/drm2kgsl_renderer.c	2026-11-21 19:02:45.941677978 +0300
++++ b/drm2kgsl_renderer.c	2026-11-21 19:02:46.017677959 +0300
+@@ -530,6 +530,12 @@
+    uint64_t va_slice_size;
+    int va_slice_idx;
+ 
++   /* The context's first commands, printed when it goes (kgsl_trace). */
++   struct { char kind; int32_t ret; uint64_t a, b; } trace[40];
++   uint32_t trace_n, trace_total, trace_bos, trace_submits;
++   uint64_t trace_born_ms;
++   char trace_name[24];
++
+    /* The blessed arena object (gem_new covering the whole reported VA range):
+     * one backing + one bind + one guest map for the context's lifetime; every
+     * non-SCANOUT BO afterwards is bookkeeping aliasing into it.  NULL until
+@@ -605,6 +611,57 @@
+    return ret;
+ }
+ 
++/* A context's first commands and their answers, kept in the context and printed as one or two lines when it is
++ * destroyed (rootless S25, 2026-11-21: a guest process's Vulkan device open fails now and then with
++ * VK_ERROR_OUT_OF_DEVICE_MEMORY after one BO, with no error line on this side; the failures come when two processes
++ * open at once). Kinds: P a parameter read (a = param, b = value), S the shmem blob (a = size), Q a queue made
++ * (a = priority, b = id), N GEM_NEW (a = iova, b = size), B the blob's import and bind (a = iova, b = size). */
++static uint64_t
++kgsl_trace_now_ms(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
++}
++
++static void
++kgsl_trace(struct kgsl_context *kctx, char kind, int ret, uint64_t a, uint64_t b)
++{
++   kctx->trace_total++;
++   if (kctx->trace_n < ARRAY_SIZE(kctx->trace)) {
++      kctx->trace[kctx->trace_n].kind = kind;
++      kctx->trace[kctx->trace_n].ret = ret;
++      kctx->trace[kctx->trace_n].a = a;
++      kctx->trace[kctx->trace_n].b = b;
++      kctx->trace_n++;
++   }
++}
++
++static void
++kgsl_trace_print(struct kgsl_context *kctx, uint32_t ctx_id)
++{
++   _drm_log(VIRGL_LOG_LEVEL_WARNING,
++            "trace: context %u (%s) slice %d [0x%" PRIx64 " +%lluM) lived %llu ms: %u commands, %u BOs bound, %u submits\n",
++            ctx_id, kctx->trace_name, kctx->va_slice_idx, kctx->va_slice_base,
++            (unsigned long long)(kctx->va_slice_size >> 20),
++            (unsigned long long)(kgsl_trace_now_ms() - kctx->trace_born_ms), kctx->trace_total, kctx->trace_bos,
++            kctx->trace_submits);
++   /* A context that came to work is not listed: the lines are for the ones that stopped early. */
++   if (kctx->trace_bos > 8)
++      return;
++   char line[900];
++   size_t at = 0;
++   for (uint32_t i = 0; i < kctx->trace_n && at + 64 < sizeof line; i++) {
++      int n = snprintf(line + at, sizeof line - at, " %c(0x%" PRIx64 ",0x%" PRIx64 ")=%d", kctx->trace[i].kind,
++                       kctx->trace[i].a, kctx->trace[i].b, kctx->trace[i].ret);
++      if (n < 0)
++         break;
++      at += (size_t)n;
++   }
++   line[at < sizeof line ? at : sizeof line - 1] = 0;
++   _drm_log(VIRGL_LOG_LEVEL_WARNING, "trace: context %u:%s\n", ctx_id, line);
++}
++
+ /* Guest turnip allocates every BO from the VA range returned by GET_PARAM.
+  * That range is per renderer context in the KGSL nctx backend, even though
+  * the backing VBO is shared by the host process. Keep the check overflow-safe
+@@ -2752,6 +2809,7 @@
+       struct drm_msm_param *p = (void *)payload;
+       p->value = kgsl_msm_param(kctx, p->param);
+       rsp->ret = 0;
++      kgsl_trace(kctx, 'P', 0, p->param, p->value);
+       break;
+    }
+    case DRM_MSM_SET_PARAM:
+@@ -2763,6 +2821,7 @@
+       uint32_t id;
+       bool constrained = kgsl_queue_constrained(q->flags);
+       rsp->ret = kgsl_drawctxt_create(kctx, q->prio, constrained, &id);
++      kgsl_trace(kctx, 'Q', rsp->ret, q->prio, rsp->ret ? 0 : id);
+       if (!rsp->ret) {
+          q->id = id;
+          if (constrained)
+@@ -2847,9 +2906,11 @@
+ 
+    drm_dbg("guest-alloc obj=%p blob_id=%u iova=0x%" PRIx64 " size=0x%" PRIx64,
+            (void *)obj, req->blob_id, req->iova, blob_size);
++   kgsl_trace(kctx, 'N', 0, req->iova, blob_size);
+    return 0;
+ 
+ out_error:
++   kgsl_trace(kctx, 'N', ret, req->iova, blob_size);
+    if (kctx->shmem)
+       kctx->shmem->async_error++;
+    return ret;
+@@ -3171,6 +3232,7 @@
+ {
+    const struct msm_ccmd_gem_submit_req *req = to_msm_ccmd_gem_submit_req(hdr);
+    struct kgsl_context *kctx = to_kgsl_context(dctx);
++   kctx->trace_submits++;
+ 
+    size_t sz = sizeof(*req);
+    sz = size_add(sz, size_mul(req->nr_bos, sizeof(struct drm_msm_gem_submit_bo)));
+@@ -4313,6 +4375,7 @@
+          ? kgsl_get_arena_shmem_blob(kctx, blob_size, blob_flags, blob)
+          : drm_context_get_shmem_blob(dctx, "kgsl-shmem", sizeof(*kctx->shmem),
+                                       blob_size, blob_flags, blob);
++      kgsl_trace(kctx, 'S', ret, blob_size, 0);
+       if (ret)
+          return ret;
+       if (kgsl_diag_enabled())
+@@ -4376,6 +4439,9 @@
+       const bool by_pieces = kgsl_pieces_make(kctx, obj, chunks, n, !!(obj->flags & (MSM_BO_CACHED_COHERENT | MSM_BO_CACHED)));
+       uint64_t sgen = 0;
+       if (!by_pieces && kgsl_chunks_import_runs(kctx, dctx->fd, chunks, n, kgsl_flags, &sid, obj->iova, &sgen)) {
++         drm_err("guest-alloc import failed blob_id=%" PRIu64 " iova=0x%" PRIx64 " size=0x%" PRIx64 " (%u chunks): %s",
++                 blob_id, obj->iova, obj->blob_size, n, strerror(errno));
++         kgsl_trace(kctx, 'B', -ENOMEM, obj->iova, obj->blob_size);
+          kgsl_chunks_drop(dctx->fd, chunks, n);
+          kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+          return -ENOMEM;
+@@ -4392,9 +4458,12 @@
+       if (bret) {
+          drm_err("guest-alloc bind failed blob_id=%" PRIu64 " iova=0x%" PRIx64 " (%u chunks)",
+                  blob_id, obj->iova, n);
++         kgsl_trace(kctx, 'B', bret, obj->iova, obj->blob_size);
+          kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+          return bret;
+       }
++      kgsl_trace(kctx, 'B', 0, obj->iova, obj->blob_size);
++      kctx->trace_bos++;
+       drm_dbg("guest-alloc completed blob_id=%" PRIu64 " chunks=%u iova=0x%" PRIx64,
+               blob_id, n, obj->iova);
+    } else if (obj->guest_alloc) {
+@@ -4411,6 +4480,9 @@
+ 
+       uint32_t mem_id = kgsl_import_dmabuf(dctx->fd, gfd, kgsl_flags);
+       if (!mem_id) {
++         drm_err("guest-alloc import failed blob_id=%" PRIu64 " iova=0x%" PRIx64 " size=0x%" PRIx64 ": %s",
++                 blob_id, obj->iova, obj->blob_size, strerror(errno));
++         kgsl_trace(kctx, 'B', -ENOMEM, obj->iova, obj->blob_size);
+          close(gfd);
+          kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+          return -ENOMEM;
+@@ -4422,9 +4494,12 @@
+       if (bret) {
+          drm_err("guest-alloc bind failed blob_id=%" PRIu64 " iova=0x%" PRIx64,
+                  blob_id, obj->iova);
++         kgsl_trace(kctx, 'B', bret, obj->iova, obj->blob_size);
+          kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+          return bret;
+       }
++      kgsl_trace(kctx, 'B', 0, obj->iova, obj->blob_size);
++      kctx->trace_bos++;
+       drm_dbg("guest-alloc completed blob_id=%" PRIu64 " mem_id=%u iova=0x%" PRIx64,
+               blob_id, mem_id, obj->iova);
+    }
+@@ -4609,6 +4684,7 @@
+    struct kgsl_context *kctx = to_kgsl_context(dctx);
+ 
+    kgsl_diag_report("context-destroy");
++   kgsl_trace_print(kctx, vctx->ctx_id);
+ 
+    for (unsigned i = 0; i < g_nr_timelines; i++)
+       drm_timeline_fini(&kctx->timelines[i]);
+@@ -4765,6 +4841,9 @@
+ 
+    kctx->use_wait_timestamp = kgsl_use_wait_timestamp();
+    kctx->pending_guest_fd = -1;   /* calloc gives 0, which is a valid fd */
++   kctx->trace_born_ms = kgsl_trace_now_ms();
++   if (debug_name && debug_len)
++      snprintf(kctx->trace_name, sizeof kctx->trace_name, "%.*s", (int)debug_len, debug_name);
+    kctx->unbind_freed = !getenv("NCTX_KEEP_FREED_RANGES");
+    if (!kctx->unbind_freed)
+       drm_log("context %.*s: freed guest BOs stay bound (NCTX_KEEP_FREED_RANGES)",
+@@ -4812,6 +4891,9 @@
+       drm_log("context %.*s: GPU addresses [0x%" PRIx64 ", +%uGB); %u contexts hold %u of %u GiB",
+               (int)(debug_name ? strnlen(debug_name, debug_len) : 0), debug_name ? debug_name : "",
+               kctx->va_slice_base, units, g_va_contexts_live, g_va_units_live, g_va_units);
++      _drm_log(VIRGL_LOG_LEVEL_WARNING, "trace: context made (%.*s) slice %d [0x%" PRIx64 " +%uG)\n",
++               (int)(debug_name ? strnlen(debug_name, debug_len) : 0), debug_name ? debug_name : "", idx,
++               kctx->va_slice_base, units);
+    }
+ 
+    if (!drm_context_init(&kctx->base, fd, ccmd_dispatch, ARRAY_SIZE(ccmd_dispatch)))

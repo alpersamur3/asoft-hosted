@@ -1,0 +1,30 @@
+--- a/src/slirp.c	2024-05-09 22:38:35.000000000 +0300
++++ b/src/slirp.c	2026-11-23 01:53:16.230408162 +0300
+@@ -363,7 +363,13 @@
+ #if defined(__HAIKU__)
+ #define RESOLV_CONF_PATH "/boot/system/settings/network/resolv.conf"
+ #else
+-#define RESOLV_CONF_PATH "/etc/resolv.conf"
++/* The resolver file is settable: an Android app has no /etc/resolv.conf (xnuhost's wifi=user writes its own). */
++static const char *slirp_resolv_conf_path = "/etc/resolv.conf";
++void slirp_set_resolv_conf(const char *path)
++{
++    slirp_resolv_conf_path = path;
++}
++#define RESOLV_CONF_PATH slirp_resolv_conf_path
+ #endif
+ 
+ static int get_dns_addr_cached(void *pdns_addr, void *cached_addr,
+--- a/src/libslirp.h	2024-05-09 22:38:35.000000000 +0300
++++ b/src/libslirp.h	2026-11-23 01:53:16.230408162 +0300
+@@ -216,6 +216,10 @@
+ SLIRP_EXPORT
+ void slirp_cleanup(Slirp *slirp);
+ 
++/* Where the host's nameservers are read from, in place of /etc/resolv.conf (not on Windows, macOS, Haiku). path is
++ * kept, not copied. */
++void slirp_set_resolv_conf(const char *path);
++
+ /* This is called by the application when it is about to sleep through poll().
+  * *timeout is set to the amount of virtual time (in ms) that the application intends to
+  * wait (UINT32_MAX if infinite). slirp_pollfds_fill updates it according to

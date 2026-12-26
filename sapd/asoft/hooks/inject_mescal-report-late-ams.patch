@@ -1,0 +1,365 @@
+# Ours on hakios's inject_mescal.m (507298ae): every say() line also goes to sapd (GET /hello, POST /hooklog) through a
+# reporter thread, and the AMS method swaps are done when AppleMediaServices arrives if its classes are not there at the
+# library's initialiser. Not run on a phone.
+--- a/inject_mescal.m
++++ b/inject_mescal.m
+@@ -22,17 +22,67 @@
+ #include <objc/message.h>
+ #include <objc/runtime.h>
+ #include <dispatch/dispatch.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <mach-o/dyld.h>
+ #include <mach-o/loader.h>
++#include <pthread.h>
+ #include <stdarg.h>
++#include <stdio.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <sys/time.h>
+ 
+ #define SAPD_URL "http://127.0.0.1:8099/sign"   /* sapd runs on the phone itself (tools/sapd, rc.jobs); no host */
+ 
+ static bool ours;
+ 
++/*
++ * Every say() line is also kept for the reporter thread below, which forwards it to sapd. The store daemons are
++ * sandboxed, so /dev/console and fd 2 may not be reachable from here and say() can be silent; sapd is not
++ * sandboxed and prints the lines for us (its log is readable). say() only takes this mutex and signals the
++ * condition: it never waits for the network and is safe from any thread, also under dyld's loader lock. When
++ * the buffer is full the new line is dropped and counted. If sapd never answers, the reporter stops and
++ * buffering stops with it.
++ */
++#define REP_BUFSIZE 8192
++
++static pthread_mutex_t rep_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t rep_cond = PTHREAD_COND_INITIALIZER;
++static char rep_buf[REP_BUFSIZE];
++static size_t rep_len;
++static unsigned rep_drops;
++static bool rep_active = true;
++static char rep_name[65];
++static int rep_pid;
++
++static void
++report_append(const char *line, int n)
++{
++	if (n <= 0) {
++		return;
++	}
++	pthread_mutex_lock(&rep_lock);
++	if (rep_active) {
++		bool newline = line[n - 1] == '\n';
++
++		if (rep_len + (size_t)n + (newline ? 0 : 1) <= sizeof(rep_buf)) {
++			memcpy(rep_buf + rep_len, line, (size_t)n);
++			rep_len += (size_t)n;
++			if (!newline) {
++				rep_buf[rep_len++] = '\n';
++			}
++		} else {
++			rep_drops++;
++		}
++		pthread_cond_signal(&rep_cond);
++	}
++	pthread_mutex_unlock(&rep_lock);
++}
++
+ static void
+ say(const char *format, ...)
+ {
+@@ -43,6 +93,9 @@
+ 	va_start(ap, format);
+ 	n = vsnprintf(line, sizeof(line), format, ap);
+ 	va_end(ap);
++	if (n < 0) {
++		return;
++	}
+ 	if (n > (int)sizeof(line) - 1) {
+ 		n = (int)sizeof(line) - 1;
+ 	}
+@@ -52,6 +105,7 @@
+ 		close(fd);
+ 	}
+ 	write(2, line, (size_t)n);
++	report_append(line, n);
+ }
+ 
+ /* POST the bytes to sapd and wait for the signature; a straight line, so it blocks on the reply */
+@@ -314,6 +368,11 @@
+ 	say("hakios: mescal: -[NSPPrivateAccessTokenFetcher fetchTokenWithQueue:completionHandler:] refuses at once\n");
+ }
+ 
++static bool ams_done;       /* the AMS method swaps are in */
++static bool ams_arrived;    /* the AppleMediaServices image has been seen */
++
++static void install_ams_hooks(void);
++
+ /*
+  * NetworkServiceProxy is soft-linked by AMS, so it usually arrives after this library. Its image is told by
+  * its own name, read from its header: this runs under dyld's loader lock, and nothing that could want
+@@ -325,7 +384,8 @@
+ 	const struct load_command *command;
+ 	const char *name = NULL, *base;
+ 
+-	if (pat_hooked || header == NULL || header->magic != MH_MAGIC_64) {
++	if (header == NULL || header->magic != MH_MAGIC_64 ||
++	    (pat_hooked && __atomic_load_n(&ams_done, __ATOMIC_ACQUIRE))) {
+ 		return;
+ 	}
+ 	command = (const struct load_command *)((const struct mach_header_64 *)(const void *)header + 1);
+@@ -337,38 +397,194 @@
+ 		command = (const struct load_command *)(const void *)((const char *)command + command->cmdsize);
+ 	}
+ 	base = name != NULL ? strrchr(name, '/') : NULL;
+-	if (base != NULL && strcmp(base + 1, "NetworkServiceProxy") == 0) {
++	if (base != NULL && !pat_hooked && strcmp(base + 1, "NetworkServiceProxy") == 0) {
+ 		hook_pat_fetcher();
+ 	}
++	if (__atomic_load_n(&ams_done, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	if (base != NULL && strcmp(base + 1, "AppleMediaServices") == 0) {
++		ams_arrived = true;
++		say("hakios: mescal: AppleMediaServices arrived, hooking\n");
++		install_ams_hooks();
++	} else if (ams_arrived) {
++		install_ams_hooks();    /* the classes were not registered yet at arrival: try again */
++	}
++}
++
++/*
++ * The reporter: one detached thread, started once from the constructor, that forwards the say() lines to
++ * sapd. Plain BSD sockets only: no Foundation, no ObjC, no dispatch, no os_log -- it starts under dyld's
++ * loader lock and must neither block the constructor nor crash the daemon. It first says hello (a GET, retried
++ * every 3 s up to 20 times); if sapd never answers it gives up and say() stops buffering. Then it waits for
++ * lines and POSTs them to /hooklog, one retry after a second, then the text is dropped.
++ */
++static int
++sapd_exchange(const char *head, size_t headlen, const char *body, size_t bodylen)
++{
++	struct sockaddr_in sin;
++	struct timeval tv;
++	char buf[128];
++	int fd, one = 1;
++
++	fd = socket(AF_INET, SOCK_STREAM, 0);
++	if (fd < 0) {
++		return -1;
++	}
++	tv.tv_sec = 2;
++	tv.tv_usec = 0;
++	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++	memset(&sin, 0, sizeof(sin));
++	sin.sin_len = sizeof(sin);
++	sin.sin_family = AF_INET;
++	sin.sin_port = htons(8099);
++	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
++		close(fd);
++		return -1;
++	}
++	for (int part = 0; part < 2; part++) {
++		const char *p = part == 0 ? head : body;
++		size_t left = part == 0 ? headlen : bodylen;
++
++		while (p != NULL && left > 0) {
++			ssize_t w = write(fd, p, left);
++
++			if (w < 0 && errno == EINTR) {
++				continue;
++			}
++			if (w <= 0) {
++				close(fd);
++				return -1;
++			}
++			p += w;
++			left -= (size_t)w;
++		}
++	}
++	(void)read(fd, buf, sizeof(buf));    /* the answer is not needed; this waits until sapd is done */
++	close(fd);
++	return 0;
++}
++
++static void *
++reporter_thread(void *arg)
++{
++	static char out[REP_BUFSIZE + 64];
++	char head[256];
++	size_t n;
++	unsigned drops;
++	int len, tries;
++
++	(void)arg;
++	len = snprintf(head, sizeof(head), "GET /hello?name=%s&pid=%d HTTP/1.1\r\nHost: 127.0.0.1\r\n"
++	    "Connection: close\r\n\r\n", rep_name, rep_pid);
++	for (tries = 0; tries < 20; tries++) {
++		if (tries > 0) {
++			sleep(3);
++		}
++		if (sapd_exchange(head, (size_t)len, NULL, 0) == 0) {
++			break;
++		}
++	}
++	if (tries == 20) {
++		pthread_mutex_lock(&rep_lock);
++		rep_active = false;
++		rep_len = 0;
++		pthread_mutex_unlock(&rep_lock);
++		return NULL;
++	}
++	for (;;) {
++		pthread_mutex_lock(&rep_lock);
++		while (rep_len == 0 && rep_drops == 0) {
++			pthread_cond_wait(&rep_cond, &rep_lock);
++		}
++		n = rep_len;
++		memcpy(out, rep_buf, n);
++		rep_len = 0;
++		drops = rep_drops;
++		rep_drops = 0;
++		pthread_mutex_unlock(&rep_lock);
++		if (drops != 0) {
++			n += (size_t)snprintf(out + n, sizeof(out) - n, "hakios: mescal: %u lines dropped\n", drops);
++		}
++		len = snprintf(head, sizeof(head), "POST /hooklog?name=%s&pid=%d HTTP/1.1\r\nHost: 127.0.0.1\r\n"
++		    "Content-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", rep_name, rep_pid, n);
++		if (sapd_exchange(head, (size_t)len, out, n) != 0) {
++			sleep(1);
++			(void)sapd_exchange(head, (size_t)len, out, n);
++		}
++	}
++	return NULL;
+ }
+ 
+-__attribute__((constructor))
+ static void
+-hakios_mescal_init(void)
++start_reporter(const char *name)
++{
++	size_t n = 0;
++	pthread_attr_t attr;
++	pthread_t thread;
++
++	for (; name != NULL && name[n] != '\0' && n < 64; n++) {
++		char c = name[n];
++
++		rep_name[n] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
++		    c == '.' || c == '_' || c == '-') ? c : '_';
++	}
++	rep_name[n] = '\0';
++	rep_pid = (int)getpid();
++	if (pthread_attr_init(&attr) == 0) {
++		(void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++		if (pthread_create(&thread, &attr, reporter_thread, NULL) == 0) {
++			(void)pthread_attr_destroy(&attr);
++			return;
++		}
++		(void)pthread_attr_destroy(&attr);
++	}
++	/* no thread: nothing will ever drain the buffer */
++	pthread_mutex_lock(&rep_lock);
++	rep_active = false;
++	rep_len = 0;
++	pthread_mutex_unlock(&rep_lock);
++}
++
++/*
++ * The AMS classes are usually not there yet when this library is initialised: dyld initialises inserted
++ * libraries first, before the daemon's own dependencies (AppleMediaServices) are loaded. So the method swaps
++ * are done by install_ams_hooks(), at once if the classes are already present, otherwise when the
++ * AppleMediaServices image arrives (see pat_image_added). It is idempotent and safe from two threads.
++ */
++static pthread_mutex_t ams_lock = PTHREAD_MUTEX_INITIALIZER;
++static bool ams_none_told;
++
++static bool
++mescal_classes_present(void)
++{
++	return objc_getClass("AMSMescalSession") != Nil || objc_getClass("AMSMescal") != Nil ||
++	    objc_getClass("AMSMescalFairPlay") != Nil;
++}
++
++static void
++install_ams_hooks(void)
+ {
+-	const char *name = getprogname();
+ 	Class cls;
+ 	Method method;
+ 
+-	/*
+-	 * Any process that has the AMS Mescal classes signs the way the App Store and Weather do -- its CoreFP
+-	 * returns -42184 here, so its signature is wrong and its authenticated request is refused -- and all of
+-	 * them want the same thing: sapd's signature in X-Apple-ActionSignature. So this activates wherever those
+-	 * classes are present (the kernel is told to insert the library into the store/media/account processes,
+-	 * etc.; see etc/inject.conf), not for a fixed list of names. A process without AMS (the library may be
+-	 * inserted broadly) has none of the classes, every hook below is skipped, and it does nothing.
+-	 *
+-	 * (Weather is one of these: WeatherDataService signs every forecast request with the same Mescal session
+-	 * ("Error while creating local signature ... Mescal Failed"), and an unsigned request is never sent -- the
+-	 * app shows its cities with no weather at all. The widget extension asks the same way.)
+-	 */
+-	ours = objc_getClass("AMSMescalSession") != Nil || objc_getClass("AMSMescal") != Nil ||
+-	    objc_getClass("AMSMescalFairPlay") != Nil;
+-	say("hakios: mescal: ours is in, loaded by \"%s\"%s\n", name != NULL ? name : "(null)",
+-	    ours ? "" : " (no AMS Mescal here, watching nothing)");
+-	if (!ours) {
++	pthread_mutex_lock(&ams_lock);
++	if (ams_done) {
++		pthread_mutex_unlock(&ams_lock);
+ 		return;
+ 	}
++	if (!mescal_classes_present()) {
++		if (!ams_none_told) {
++			ams_none_told = true;
++			say("hakios: mescal: AppleMediaServices arrived but no Mescal class found\n");
++		}
++		pthread_mutex_unlock(&ams_lock);
++		return;
++	}
++	ours = true;
+ 	cls = objc_getClass("AMSMescalSession");
+ 	method = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("signData:bag:error:")) : NULL;
+ 	if (method != NULL) {
+@@ -443,5 +659,35 @@
+ 			say("hakios: mescal: -[AMSMescalSession signData:bag:] not found\n");
+ 		}
+ 	}
++	__atomic_store_n(&ams_done, true, __ATOMIC_RELEASE);
++	pthread_mutex_unlock(&ams_lock);
++}
++
++__attribute__((constructor))
++static void
++hakios_mescal_init(void)
++{
++	const char *name = getprogname();
++	bool present;
++
++	start_reporter(name);
++	/*
++	 * Any process that has the AMS Mescal classes signs the way the App Store and Weather do -- its CoreFP
++	 * returns -42184 here, so its signature is wrong and its authenticated request is refused -- and all of
++	 * them want the same thing: sapd's signature in X-Apple-ActionSignature. So this activates wherever those
++	 * classes are present (the kernel is told to insert the library into the store/media/account processes,
++	 * etc.; see etc/inject.conf), not for a fixed list of names. A process without AMS (the library may be
++	 * inserted broadly) has none of the classes, every hook below is skipped, and it does nothing.
++	 *
++	 * (Weather is one of these: WeatherDataService signs every forecast request with the same Mescal session
++	 * ("Error while creating local signature ... Mescal Failed"), and an unsigned request is never sent -- the
++	 * app shows its cities with no weather at all. The widget extension asks the same way.)
++	 */
++	present = mescal_classes_present();
++	say("hakios: mescal: ours is in, loaded by \"%s\"%s\n", name != NULL ? name : "(null)",
++	    present ? "" : " (AMS not loaded yet, waiting for it)");
++	if (present) {
++		install_ams_hooks();
++	}
+ 	_dyld_register_func_for_add_image(pat_image_added);    /* also called for every image already there */
+ }

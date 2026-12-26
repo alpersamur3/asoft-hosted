@@ -1,0 +1,693 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -191,6 +191,108 @@
+ }
+ 
+ /*
++ * (0075) Like hosted_calltrace_begin for the current process, without taking a line number: 1 when it is named and
++ * the limit is not reached yet. The Mach trap hook (osfmk/arm64/bsd_arm64.c) asks this before a mach_msg trap, to
++ * note the destination port while its name still holds the right, and takes the number at the trap's return.
++ */
++uint32_t hosted_calltrace_named(void);
++uint32_t
++hosted_calltrace_named(void)
++{
++	if (hosted_calltrace_state == 0) {
++		return 0;
++	}
++	if (hosted_calltrace_state < 0) {
++		(void)PE_parse_boot_argn("asoft-calltrace-max", &hosted_calltrace_max, sizeof(hosted_calltrace_max));
++		hosted_calltrace_state = PE_parse_boot_argn("asoft-calltrace", hosted_calltrace_names, sizeof(hosted_calltrace_names)) &&
++		    hosted_calltrace_names[0];
++		if (hosted_calltrace_state == 0) {
++			return 0;
++		}
++	}
++	if (__atomic_load_n(&hosted_calltrace_seq, __ATOMIC_RELAXED) >= hosted_calltrace_max) {
++		return 0;
++	}
++	struct proc *p = current_proc();
++	if (p == NULL) {
++		return 0;
++	}
++	const char *name = proc_best_name(p);
++	const size_t length = strlen(name);
++	for (const char *list = hosted_calltrace_names; *list;) {
++		const char *end = strchr(list, ',');
++		const size_t n = end ? (size_t)(end - list) : strlen(list);
++		if ((n == 1 && list[0] == '*') || (n == length && !strncmp(list, name, n))) {
++			return 1;
++		}
++		list += n + (end ? 1 : 0);
++	}
++	return 0;
++}
++
++/*
++ * (0075) With asoft-calltrace-bt=N (frames, at most 16; off without it): the user stack of the current thread after a
++ * traced call's line, with the call's #N (no number of its own): the saved pc and lr, then the return addresses up the
++ * frame-pointer chain, raw (a signed return address keeps its PAC bits). Printed after every sysctl and sysctlbyname
++ * line (hosted_calltrace below) and after every mach_msg line that sends (osfmk/arm64/bsd_arm64.c):
++ *   asoft-calltrace: #13 adid[301] bt pc 0x1c5e1b2c4 lr 0x1c5e1a0f0: 0x1c5e19f3c 0x1f2a0c518 0x1f29f8e10
++ * At most 7 return addresses a line, so that the line stays below the 255 characters at which the console's printf
++ * cuts it (osfmk/console/serial_general.c); the rest follow on lines "bt +7:" and "bt +14:" (the index of their first
++ * address). The chain starts at the saved x29; each frame is 16 bytes { next fp, return address } read with copyin;
++ * the walk ends at a failed copyin, a zero or unaligned fp, a next fp that is not above the current one (that frame's
++ * return address is still printed), or after N frames. Only for a 64-bit user state, nothing is locked or allocated.
++ */
++#define HOSTED_CT_BT_MAX        16
++#define HOSTED_CT_BT_PER_LINE   7
++static int hosted_calltrace_bt_frames = -1;
++
++void hosted_calltrace_bt(uint32_t seq, struct arm_saved_state *state);
++void __attribute__((noinline))
++hosted_calltrace_bt(uint32_t seq, struct arm_saved_state *state)
++{
++	if (hosted_calltrace_bt_frames < 0) {
++		int n = 0;
++		(void)PE_parse_boot_argn("asoft-calltrace-bt", &n, sizeof(n));
++		hosted_calltrace_bt_frames = n < 0 ? 0 : (n > HOSTED_CT_BT_MAX ? HOSTED_CT_BT_MAX : n);
++	}
++	const int frames = hosted_calltrace_bt_frames;
++	if (frames <= 0 || seq == 0 || state == NULL || !is_saved_state64(state) || !PSR64_IS_USER(get_saved_state_cpsr(state))) {
++		return;
++	}
++	uint64_t returns[HOSTED_CT_BT_MAX];
++	int count = 0;
++	uint64_t fp = (uint64_t)get_saved_state_fp(state);
++	while (count < frames && fp != 0 && (fp & 7) == 0) {
++		uint64_t frame[2];      /* { next fp, return address } */
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		returns[count++] = frame[1];
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	struct proc *p = current_proc();
++	const char *name = p ? proc_best_name(p) : "?";
++	const int pid = p ? proc_pid(p) : -1;
++	char text[HOSTED_CT_BT_PER_LINE * sizeof(" 0x0123456789abcdef") + 1];
++	for (int first = 0; first == 0 || first < count; first += HOSTED_CT_BT_PER_LINE) {
++		size_t used = 0;
++		text[0] = 0;
++		for (int i = first; i < count && i < first + HOSTED_CT_BT_PER_LINE && used < sizeof(text); i++) {
++			used += (size_t)snprintf(text + used, sizeof(text) - used, " 0x%llx", (unsigned long long)returns[i]);
++		}
++		if (first == 0) {
++			printf("asoft-calltrace: #%u %s[%d] bt pc 0x%llx lr 0x%llx:%s\n", seq, name, pid,
++			    (unsigned long long)get_saved_state_pc(state), (unsigned long long)get_saved_state_lr(state), text);
++		} else {
++			printf("asoft-calltrace: #%u %s[%d] bt +%d:%s\n", seq, name, pid, first, text);
++		}
++	}
++}
++
++/*
+  * The "inside an external method" marker: while a traced IOKit external method runs (IOUserClient.cpp, 0029's hook), the
+  * kext's own registry reads (IORegistryEntry.cpp) and AES calls (libkern/crypto/corecrypto_aes.c) of that thread print
+  * lines with the call's #N. One slot: a second traced call while it is taken is simply not marked. No lock: the
+@@ -553,6 +655,10 @@
+ 	}
+ 	printf("asoft-calltrace: #%u %s[%d] sys %u %s(%s%s%s%s%s) -> errno %d rv %lld\n", seq, proc_best_name(p), proc_pid(p),
+ 	    (unsigned)code, call, path, path2[0] ? " -> " : "", path2, (path[0] && extra[0]) ? ", " : "", extra, error, rv);
++	/* 0075: who asked (asoft-calltrace-bt); the user registers are not yet changed for the return */
++	if (code == SYS_sysctl || code == SYS_sysctlbyname) {
++		hosted_calltrace_bt(seq, find_user_regs(current_thread()));
++	}
+ }
+ #endif /* XNU_HOSTED */
+ 
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -45,6 +45,9 @@
+ #include <kern/spl.h>
+ #include <kern/syscall_sw.h>
+ #include <ipc/ipc_port.h>
++#include <ipc/ipc_right.h>
++#include <ipc/ipc_space.h>
++#include <pexpert/pexpert.h>
+ #include <vm/vm_kern.h>
+ #include <mach/thread_status.h>
+ #include <vm/pmap.h>
+@@ -190,6 +193,509 @@
+ extern bool debug_syscall_rejection_handle(int syscall_mach_trap_number);
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
++/*
++ * ASoftware hosted (0075), a debugging aid: the Mach traps of the processes 0072's asoft-calltrace names, one line each at
++ * the trap's return, numbered in 0072's sequence (hosted_calltrace_begin, bsd/dev/arm/systemcalls.c), so that a daemon's
++ * BSD calls, IOKit methods and Mach traps read as one story. For adid, whose provisioning fails without a failed
++ * system call: which daemons it talks to (fairplayd, mobileactivationd, launchd's bootstrap lookups) and what comes
++ * back. Boot arguments:
++ *   asoft-calltrace=NAME[,NAME...]   the processes (0072); off without it
++ *   asoft-calltrace-max=N            at most N lines, 0072's and these together (default 4000)
++ *   asoft-calltrace-msgbody=N        also the first N bytes (at most 256) of each sent message's body and of each
++ *                                     received one (after the 24-byte header) in hex: XPC dictionaries, the service
++ *                                     name of a bootstrap lookup, what the daemon answers
++ *   asoft-calltrace-bt=N             also the user stack (N return addresses, at most 16) after each mach_msg line
++ *                                     that sends (hosted_calltrace_bt, systemcalls.c; 0072's sysctl lines get it too)
++ * The line is printed in mach_syscall, or in thread_syscall_return (sleh.c) when the trap blocked with a continuation
++ * (mach_msg's receive does) and so never returns to mach_syscall. A mach_msg line is followed by lines with the same
++ * #N that take no number from asoft-calltrace-max: the destination, the sent body, the reply's header, the received
++ * body (bodies 64 bytes a line), the user stack. Each is a line of its own because the console's printf cuts a line at
++ * 255 characters (osfmk/console/serial_general.c, console_printbuf_putc); each of these lines stays below that:
++ *   asoft-calltrace: #12 adid[301] mach 18 _kernelrpc_mach_port_deallocate_trap(0x103, 0x1307) -> kr 0x0
++ *   asoft-calltrace: #13 adid[301] mach 47 mach_msg2_trap(send+rcv opt 0x200000003: id 1234 size 64 bits 0x1513
++ *       dest 0x1307, local 0x2003, rcv_name 0x2003) -> kr 0x0
++ *   asoft-calltrace: #13 adid[301] dest 0x1307 = port IOT_SERVICE_PORT of fairplayd[88]
++ *   asoft-calltrace: #13 adid[301] sent body 40 of 40: 0100000005000000...
++ *   asoft-calltrace: #13 adid[301] reply id 1334 size 36 bits 0x12 retcode 0xfffffecc
++ *   asoft-calltrace: #13 adid[301] rcvd body 12 of 12: 0000000001000000ccfeffff
++ *   asoft-calltrace: #13 adid[301] bt pc 0x1c5e1b2c4 lr 0x1c5e1a0f0: 0x1c5e19f3c 0x1f2a0c518 0x1f29f8e10
++ * (the first two one line; "retcode" only for a 36-byte simple reply, a mig_reply_error_t: header, NDR record,
++ * RetCode; the body lines only with asoft-calltrace-msgbody, "K of TOTAL": K bytes shown of the TOTAL after the
++ * header, a body over 64 bytes continues on lines "sent body K of TOTAL +0x40:" and so on; "bt" only with
++ * asoft-calltrace-bt). The sent body is copied before the trap, since a send+rcv receives into the same buffer; the
++ * received one is read after a successful receive, from where it landed: mach_msg's msg, mach_msg_overwrite's
++ * rcv_msg (or msg), mach_msg2's data or, for a vector, its msgv_rcv_addr (or msgv_data); its TOTAL is the received
++ * msgh_size less the header. The destination is looked up before the trap, while its name still holds the right
++ * (a move-send or move-send-once right is gone after it): in the caller's own space with ipc_right_lookup_read (the
++ * lookup of ipc_port_translate_send, without its send-right check, so that a send-once destination resolves too),
++ * which returns the port locked and gives no reference (and io_unlock releases it, as ipc_object_translate does).
++ * Under that lock the port's kobject type, or the space that holds its receive right and that space's task's process
++ * (name and pid copied out), are read, then the lock is dropped: the receive right is in that space while the lock is
++ * held, so the space, its task and the process (allocated together with the task) are alive. A port whose receive
++ * right is gone while the caller's entry still names it (the entry becomes a dead name only when next checked) prints
++ * as "dead". Nothing is taken, moved or changed; what cannot be resolved prints "?". The noted send waits for the
++ * return in one of 32 slots keyed by the thread's id (claimed and released with compare-and-swap); a thread that never
++ * returns (killed while it waits) leaves its slot, which is reused oldest-first when all are taken, and the owner then
++ * prints its send as "?". User memory is read with copyin only, and no lock is held across a copyin or a printf; a
++ * failed copyin leaves that part out.
++ * Left out as too frequent: mach_reply_port, thread_self_trap, task_self_trap, host_self_trap,
++ * thread_get_special_reply_port, the semaphore traps (signal and wait), pfz_exit, swtch, swtch_pri, thread_switch,
++ * clock_sleep_trap, mach_timebase_info_trap, mach_wait_until_trap and the mk_timer traps (mach_absolute_time and
++ * mach_continuous_time are the commpage's, no traps). A debugging aid, nothing else changes.
++ */
++extern uint32_t hosted_calltrace_begin(struct proc *p);
++extern uint32_t hosted_calltrace_named(void);
++extern void hosted_calltrace_hex(char *out, size_t capacity, const void *data, size_t length);
++extern void hosted_calltrace_bt(uint32_t seq, struct arm_saved_state *state);
++extern char *proc_best_name(struct proc *p);
++void hosted_mach_trace_return(struct arm_saved_state *state, int call_number, kern_return_t kr);
++
++#define HOSTED_MT_MACH_MSG              31
++#define HOSTED_MT_MACH_MSG_OVERWRITE    32
++#define HOSTED_MT_MACH_MSG2             47
++#define HOSTED_MT_BODY_MAX              256
++#define HOSTED_MT_BODY_PER_LINE         64
++#define HOSTED_MT_SLOTS                 32
++
++/* The user's mach_msg_header_t (mach_msg_user_header_t): 24 bytes. */
++struct hosted_mt_header {
++	uint32_t bits, size, remote, local, voucher;
++	int32_t id;
++};
++
++struct hosted_mt_slot {
++	uint64_t tid;                   /* the owner thread's id; 0: free */
++	uint32_t stamp;                 /* claim order, for the oldest-first reuse */
++	uint32_t body_length;           /* bytes copied into body */
++	uint32_t body_total;            /* bytes after the header in the sent message */
++	struct hosted_mt_header header;
++	char dest[96];
++	uint8_t body[HOSTED_MT_BODY_MAX];
++};
++static struct hosted_mt_slot hosted_mt_slots[HOSTED_MT_SLOTS];
++static uint32_t hosted_mt_stamp, hosted_mt_used;
++static int hosted_mt_body = -1;
++
++/* asoft-calltrace-msgbody, at most HOSTED_MT_BODY_MAX bytes; 0: off. */
++static int
++hosted_mt_body_bytes(void)
++{
++	if (hosted_mt_body < 0) {
++		int n = 0;
++		(void)PE_parse_boot_argn("asoft-calltrace-msgbody", &n, sizeof(n));
++		hosted_mt_body = n < 0 ? 0 : (n > HOSTED_MT_BODY_MAX ? HOSTED_MT_BODY_MAX : n);
++	}
++	return hosted_mt_body;
++}
++
++static bool
++hosted_mt_skipped(int call)
++{
++	switch (call) {
++	case 26: case 27: case 28: case 29:     /* mach_reply_port, thread_self_trap, task_self_trap, host_self_trap */
++	case 33 ... 39:                         /* semaphore_signal*, semaphore_wait*, semaphore_timedwait* */
++	case 50:                                /* thread_get_special_reply_port */
++	case 58 ... 62:                         /* pfz_exit, swtch_pri, swtch, thread_switch, clock_sleep_trap */
++	case 89: case 90:                       /* mach_timebase_info_trap, mach_wait_until_trap */
++	case 91 ... 95:                         /* mk_timer_create/destroy/arm/cancel/arm_leeway */
++		return true;
++	default:
++		return false;
++	}
++}
++
++static const char *
++hosted_mt_type_name(ipc_object_type_t type)
++{
++#define HOSTED_MT_TYPE(t) case t: return #t
++	switch (type) {
++		HOSTED_MT_TYPE(IOT_PORT_SET);
++		HOSTED_MT_TYPE(IOT_PORT);
++		HOSTED_MT_TYPE(IOT_SERVICE_PORT);
++		HOSTED_MT_TYPE(IOT_BOOTSTRAP_PORT);
++		HOSTED_MT_TYPE(IOT_WEAK_SERVICE_PORT);
++		HOSTED_MT_TYPE(IOT_CONNECTION_PORT);
++		HOSTED_MT_TYPE(IOT_CONNECTION_PORT_WITH_PORT_ARRAY);
++		HOSTED_MT_TYPE(IOT_NOTIFICATION_PORT);
++		HOSTED_MT_TYPE(IOT_EXCEPTION_PORT);
++		HOSTED_MT_TYPE(IOT_TIMER_PORT);
++		HOSTED_MT_TYPE(IOT_REPLY_PORT);
++		HOSTED_MT_TYPE(IOT_SPECIAL_REPLY_PORT);
++		HOSTED_MT_TYPE(IOT_WEAK_REPLY_PORT);
++		HOSTED_MT_TYPE(IKOT_THREAD_CONTROL);
++		HOSTED_MT_TYPE(IKOT_THREAD_READ);
++		HOSTED_MT_TYPE(IKOT_THREAD_INSPECT);
++		HOSTED_MT_TYPE(IKOT_THREAD_RESUME);
++		HOSTED_MT_TYPE(IKOT_TASK_CONTROL);
++		HOSTED_MT_TYPE(IKOT_TASK_READ);
++		HOSTED_MT_TYPE(IKOT_TASK_INSPECT);
++		HOSTED_MT_TYPE(IKOT_TASK_NAME);
++		HOSTED_MT_TYPE(IKOT_TASK_RESUME);
++		HOSTED_MT_TYPE(IKOT_TASK_ID_TOKEN);
++		HOSTED_MT_TYPE(IKOT_TASK_FATAL);
++		HOSTED_MT_TYPE(IKOT_HOST);
++		HOSTED_MT_TYPE(IKOT_HOST_PRIV);
++		HOSTED_MT_TYPE(IKOT_CLOCK);
++		HOSTED_MT_TYPE(IKOT_PROCESSOR);
++		HOSTED_MT_TYPE(IKOT_PROCESSOR_SET);
++		HOSTED_MT_TYPE(IKOT_PROCESSOR_SET_NAME);
++		HOSTED_MT_TYPE(IKOT_EVENTLINK);
++		HOSTED_MT_TYPE(IKOT_FILEPORT);
++		HOSTED_MT_TYPE(IKOT_SEMAPHORE);
++		HOSTED_MT_TYPE(IKOT_VOUCHER);
++		HOSTED_MT_TYPE(IKOT_WORK_INTERVAL);
++		HOSTED_MT_TYPE(IKOT_MEMORY_OBJECT);
++		HOSTED_MT_TYPE(IKOT_NAMED_ENTRY);
++		HOSTED_MT_TYPE(IKOT_MAIN_DEVICE);
++		HOSTED_MT_TYPE(IKOT_IOKIT_IDENT);
++		HOSTED_MT_TYPE(IKOT_IOKIT_CONNECT);
++		HOSTED_MT_TYPE(IKOT_IOKIT_OBJECT);
++		HOSTED_MT_TYPE(IKOT_UEXT_OBJECT);
++		HOSTED_MT_TYPE(IKOT_EXCLAVES_RESOURCE);
++		HOSTED_MT_TYPE(IKOT_ARCADE_REG);
++		HOSTED_MT_TYPE(IKOT_AU_SESSIONPORT);
++		HOSTED_MT_TYPE(IKOT_HYPERVISOR);
++		HOSTED_MT_TYPE(IKOT_KCDATA);
++		HOSTED_MT_TYPE(IKOT_UND_REPLY);
++		HOSTED_MT_TYPE(IKOT_UX_HANDLER);
++		HOSTED_MT_TYPE(IOT_UNKNOWN);
++	default:
++		return NULL;
++	}
++#undef HOSTED_MT_TYPE
++}
++
++/*
++ * Who receives on the port the caller's NAME denotes, as text: "port TYPE of NAME[PID]", "port TYPE of kernel",
++ * "kobject IKOT_...", "port set", or "?". Read only (see the comment above).
++ */
++static void
++hosted_mt_dest(mach_port_name_t name, char *out, size_t capacity)
++{
++	ipc_entry_bits_t bits = 0;
++	ipc_object_t object = IPC_OBJECT_NULL;
++	task_t task = current_task();
++	ipc_space_t space = task ? task->itk_space : IS_NULL;
++
++	if (!MACH_PORT_VALID(name)) {
++		snprintf(out, capacity, "%s", name == MACH_PORT_NULL ? "null" : "dead");
++		return;
++	}
++	if (space == IS_NULL || ipc_right_lookup_read(space, name, &bits, &object) != KERN_SUCCESS) {
++		snprintf(out, capacity, "?");
++		return;
++	}
++	/* object is locked (active, or dead with the entry not yet turned into a dead name); no reference */
++	if (io_is_pset(object)) {
++		io_unlock(object);
++		snprintf(out, capacity, "port set");
++		return;
++	}
++	ipc_port_t port = ip_object_to_port(object);
++	const ipc_object_type_t type = ip_type(port);
++	const bool kobject = io_is_kobject_type(type);
++	const char *where = "?";
++	char process[64] = "";
++	int pid = -1;
++	if (!kobject && !ip_active(port)) {
++		where = "dead";
++	} else if (!kobject) {
++		ipc_space_t receiver = ip_get_receiver(port);
++		if (receiver == IS_NULL) {
++			where = "in transit";
++		} else if (receiver == ipc_space_kernel) {
++			where = "kernel";
++		} else if (receiver == ipc_space_reply) {
++			where = "kernel reply";
++		} else {
++			task_t owner = receiver->is_task;
++			struct proc *p = owner ? (struct proc *)get_bsdtask_info(owner) : NULL;
++			if (p != NULL) {
++				strlcpy(process, proc_best_name(p), sizeof(process));
++				pid = proc_pid(p);
++			}
++		}
++	}
++	io_unlock(object);
++
++	const char *type_name = hosted_mt_type_name(type);
++	char type_text[24];
++	if (type_name == NULL) {
++		snprintf(type_text, sizeof(type_text), "type %u", (unsigned)type);
++		type_name = type_text;
++	}
++	if (kobject) {
++		snprintf(out, capacity, "kobject %s", type_name);
++	} else if (pid >= 0) {
++		snprintf(out, capacity, "port %s of %s[%d]", type_name, process, pid);
++	} else {
++		snprintf(out, capacity, "port %s of %s", type_name, where);
++	}
++}
++
++/* A slot for this thread: its own old one, a free one, or the oldest; NULL when another thread won the race for it. */
++static struct hosted_mt_slot *
++hosted_mt_claim(uint64_t tid)
++{
++	struct hosted_mt_slot *slot = NULL, *oldest = NULL;
++	for (int i = 0; i < HOSTED_MT_SLOTS && slot == NULL; i++) {
++		if (__atomic_load_n(&hosted_mt_slots[i].tid, __ATOMIC_ACQUIRE) == tid) {
++			slot = &hosted_mt_slots[i];
++		}
++	}
++	for (int i = 0; i < HOSTED_MT_SLOTS && slot == NULL; i++) {
++		uint64_t expected = 0;
++		if (__atomic_compare_exchange_n(&hosted_mt_slots[i].tid, &expected, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			slot = &hosted_mt_slots[i];
++		} else if (oldest == NULL || (int32_t)(hosted_mt_slots[i].stamp - oldest->stamp) < 0) {
++			oldest = &hosted_mt_slots[i];
++		}
++	}
++	if (slot == NULL && oldest != NULL) {
++		uint64_t expected = __atomic_load_n(&oldest->tid, __ATOMIC_ACQUIRE);
++		if (expected == tid || expected == 0 ||
++		    !__atomic_compare_exchange_n(&oldest->tid, &expected, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			return NULL;
++		}
++		slot = oldest;
++	}
++	if (slot != NULL) {
++		slot->stamp = __atomic_add_fetch(&hosted_mt_stamp, 1, __ATOMIC_RELAXED);
++		__atomic_store_n(&hosted_mt_used, 1, __ATOMIC_RELEASE);
++	}
++	return slot;
++}
++
++/*
++ * Before a mach_msg trap of a traced process that sends: the header, the destination and (asoft-calltrace-msgbody)
++ * the body's first bytes, kept for the return. Its own frame (noinline), gone before the trap runs.
++ */
++static void __attribute__((noinline))
++hosted_mach_trace_send(struct arm_saved_state *state, int call)
++{
++	if (!is_saved_state64(state) || !hosted_calltrace_named()) {
++		return;
++	}
++	const int body_bytes = hosted_mt_body_bytes();
++	const uint64_t *x = saved_state64(state)->x;
++	struct hosted_mt_header header = {};
++	user_addr_t msg = 0;
++	uint32_t send_size = 0;
++	if (call == HOSTED_MT_MACH_MSG2) {
++		if (!(x[1] & MACH64_SEND_MSG)) {
++			return;
++		}
++		header.bits = (uint32_t)x[2];
++		header.remote = (uint32_t)x[3];
++		header.local = (uint32_t)(x[3] >> 32);
++		header.voucher = (uint32_t)x[4];
++		header.id = (int32_t)(x[4] >> 32);
++		if (x[1] & MACH64_MSG_VECTOR) {
++			mach_msg_vector_t vector;
++			if (copyin((user_addr_t)x[0], &vector, sizeof(vector)) == 0) {
++				msg = (user_addr_t)vector.msgv_data;
++				send_size = vector.msgv_send_size;
++			}
++		} else {
++			msg = (user_addr_t)x[0];
++			send_size = (uint32_t)(x[2] >> 32);
++		}
++		header.size = send_size;
++	} else {
++		if (!((uint32_t)x[1] & MACH_SEND_MSG)) {
++			return;
++		}
++		msg = (user_addr_t)x[0];
++		if (msg == 0 || copyin(msg, &header, sizeof(header)) != 0) {
++			return;
++		}
++		send_size = (uint32_t)x[2];
++	}
++	struct hosted_mt_slot *slot = hosted_mt_claim(thread_tid(current_thread()));
++	if (slot == NULL) {
++		return;
++	}
++	slot->header = header;
++	hosted_mt_dest(header.remote, slot->dest, sizeof(slot->dest));
++	slot->body_length = 0;
++	slot->body_total = send_size > sizeof(struct hosted_mt_header) ? send_size - (uint32_t)sizeof(struct hosted_mt_header) : 0;
++	if (body_bytes > 0 && msg != 0 && slot->body_total > 0) {
++		uint32_t n = slot->body_total;
++		if (n > (uint32_t)body_bytes) {
++			n = (uint32_t)body_bytes;
++		}
++		if (copyin(msg + sizeof(struct hosted_mt_header), slot->body, n) == 0) {
++			slot->body_length = n;
++		}
++	}
++}
++
++/*
++ * A message body as lines of the call's #N: SHOWN bytes of the TOTAL after the header, HOSTED_MT_BODY_PER_LINE bytes
++ * (128 hex digits) a line, the first "WHAT body SHOWN of TOTAL:", the others with "+0xOFFSET" before the colon. Its own
++ * frame (noinline), so that the hex text is not on hosted_mach_trace_return's.
++ */
++static void __attribute__((noinline))
++hosted_mt_body_lines(uint32_t seq, const char *name, int pid, const char *what, const uint8_t *body, uint32_t shown,
++    uint32_t total)
++{
++	char hex[2 * HOSTED_MT_BODY_PER_LINE + 1];
++	for (uint32_t offset = 0; offset < shown; offset += HOSTED_MT_BODY_PER_LINE) {
++		const uint32_t n = shown - offset < HOSTED_MT_BODY_PER_LINE ? shown - offset : HOSTED_MT_BODY_PER_LINE;
++		hosted_calltrace_hex(hex, sizeof(hex), body + offset, n);
++		if (offset == 0) {
++			printf("asoft-calltrace: #%u %s[%d] %s body %u of %u: %s\n", seq, name, pid, what, shown, total, hex);
++		} else {
++			printf("asoft-calltrace: #%u %s[%d] %s body %u of %u +0x%x: %s\n", seq, name, pid, what, shown, total,
++			    offset, hex);
++		}
++	}
++}
++
++/*
++ * After a successful receive: the first asoft-calltrace-msgbody bytes of the body that landed at ADDRESS (TOTAL bytes
++ * after the header), copied in to this frame (noinline, not hosted_mach_trace_return's) and printed as body lines.
++ */
++static void __attribute__((noinline))
++hosted_mt_rcvd_body(uint32_t seq, const char *name, int pid, user_addr_t address, uint32_t total)
++{
++	uint8_t body[HOSTED_MT_BODY_MAX];
++	const int body_bytes = hosted_mt_body_bytes();
++	const uint32_t n = total < (uint32_t)body_bytes ? total : (uint32_t)body_bytes;
++	if (n == 0 || copyin(address + sizeof(struct hosted_mt_header), body, n) != 0) {
++		return;
++	}
++	hosted_mt_body_lines(seq, name, pid, "rcvd", body, n, total);
++}
++
++/*
++ * At a Mach trap's return (mach_syscall, or thread_syscall_return in sleh.c after a continuation), before x0 is
++ * replaced by the result: the trap's line, when the process is traced, and for a mach_msg trap the lines after it
++ * (destination, sent body, reply header, received body, user stack). The copyins come after the slot is released and
++ * before or between the printfs, with nothing locked.
++ */
++void
++hosted_mach_trace_return(struct arm_saved_state *state, int call, kern_return_t kr)
++{
++	if (call <= 0 || call >= MACH_TRAP_TABLE_COUNT || hosted_mt_skipped(call) || !is_saved_state64(state)) {
++		return;
++	}
++	const bool is_msg = call == HOSTED_MT_MACH_MSG || call == HOSTED_MT_MACH_MSG_OVERWRITE || call == HOSTED_MT_MACH_MSG2;
++	struct hosted_mt_slot noted;
++	bool have_noted = false;
++	if (is_msg && __atomic_load_n(&hosted_mt_used, __ATOMIC_ACQUIRE)) {
++		const uint64_t tid = thread_tid(current_thread());
++		for (int i = 0; i < HOSTED_MT_SLOTS && !have_noted; i++) {
++			struct hosted_mt_slot *slot = &hosted_mt_slots[i];
++			if (__atomic_load_n(&slot->tid, __ATOMIC_ACQUIRE) != tid) {
++				continue;
++			}
++			memcpy(&noted, slot, sizeof(noted));
++			/* still this thread's (not reused by another meanwhile): the copy is good; then free it */
++			__atomic_thread_fence(__ATOMIC_ACQUIRE);
++			uint64_t expected = tid;
++			have_noted = __atomic_compare_exchange_n(&slot->tid, &expected, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
++		}
++	}
++	const uint32_t seq = hosted_calltrace_begin(NULL);
++	if (seq == 0) {
++		return;
++	}
++	struct proc *p = current_proc();
++	const char *name = p ? proc_best_name(p) : "?";
++	const int pid = p ? proc_pid(p) : -1;
++	const uint64_t *x = saved_state64(state)->x;
++	const char *trap = mach_syscall_name_table[call];
++
++	if (!is_msg) {
++		char args[128] = "";
++		const int argc = mach_trap_table[call].mach_trap_arg_count;
++		size_t used = 0;
++		for (int i = 0; i < argc && i < 4 && used < sizeof(args); i++) {
++			used += (size_t)snprintf(args + used, sizeof(args) - used, "%s0x%llx", i ? ", " : "", (unsigned long long)x[i]);
++		}
++		printf("asoft-calltrace: #%u %s[%d] mach %d %s(%s%s) -> kr 0x%x\n", seq, name, pid, call, trap, args,
++		    argc > 4 ? ", ..." : "", kr);
++		return;
++	}
++
++	/* mach_msg: options, receive name and the buffer a reply lands in */
++	uint64_t options;
++	mach_port_name_t rcv_name;
++	user_addr_t rcv_addr = 0;
++	if (call == HOSTED_MT_MACH_MSG2) {
++		options = x[1];
++		rcv_name = (mach_port_name_t)(x[5] >> 32);
++		rcv_addr = (user_addr_t)x[0];
++		if ((options & MACH64_MSG_VECTOR) && (options & MACH64_RCV_MSG)) {
++			mach_msg_vector_t vector;
++			rcv_addr = 0;
++			if (copyin((user_addr_t)x[0], &vector, sizeof(vector)) == 0) {
++				rcv_addr = (user_addr_t)(vector.msgv_rcv_addr ? vector.msgv_rcv_addr : vector.msgv_data);
++			}
++		}
++	} else {
++		options = (uint32_t)x[1];
++		rcv_name = (mach_port_name_t)x[4];
++		rcv_addr = (user_addr_t)x[0];
++		if (call == HOSTED_MT_MACH_MSG_OVERWRITE && (user_addr_t)x[7] != 0) {
++			rcv_addr = (user_addr_t)x[7];
++		}
++	}
++	const bool sends = (options & MACH_SEND_MSG) != 0, receives = (options & MACH_RCV_MSG) != 0;
++
++	char send_text[112] = "";
++	if (sends && have_noted) {
++		snprintf(send_text, sizeof(send_text), ": id %d size %u bits 0x%x dest 0x%x, local 0x%x", noted.header.id,
++		    noted.header.size, noted.header.bits, noted.header.remote, noted.header.local);
++	} else if (sends && call == HOSTED_MT_MACH_MSG2) {
++		snprintf(send_text, sizeof(send_text), ": id %d bits 0x%x dest 0x%x, local 0x%x", (int32_t)(x[4] >> 32),
++		    (uint32_t)x[2], (uint32_t)x[3], (uint32_t)(x[3] >> 32));
++	} else if (sends) {
++		snprintf(send_text, sizeof(send_text), ": dest ?");
++	}
++
++	/* the received header (1: read, -1: copyin failed, 0: no successful receive) */
++	struct hosted_mt_header reply = {};
++	int reply_state = 0;
++	int32_t retcode = 0;
++	bool have_retcode = false;
++	if (receives && kr == MACH_MSG_SUCCESS && rcv_addr != 0) {
++		reply_state = copyin(rcv_addr, &reply, sizeof(reply)) == 0 ? 1 : -1;
++		/* mig_reply_error_t: the header, an NDR record (8 bytes), RetCode */
++		have_retcode = reply_state > 0 && reply.size == 36 && !(reply.bits & MACH_MSGH_BITS_COMPLEX) &&
++		    copyin(rcv_addr + 32, &retcode, sizeof(retcode)) == 0;
++	}
++
++	printf("asoft-calltrace: #%u %s[%d] mach %d %s(%s%s opt 0x%llx%s%s rcv_name 0x%x) -> kr 0x%x\n", seq, name,
++	    pid, call, trap, sends ? "send" : "", sends && receives ? "+rcv" : (receives ? "rcv" : ""),
++	    (unsigned long long)options, send_text, sends ? "," : ":", rcv_name, kr);
++	/* the lines that follow it: same #N, no number taken */
++	if (sends && have_noted) {
++		printf("asoft-calltrace: #%u %s[%d] dest 0x%x = %s\n", seq, name, pid, noted.header.remote, noted.dest);
++		if (noted.body_length > 0) {
++			hosted_mt_body_lines(seq, name, pid, "sent", noted.body, noted.body_length, noted.body_total);
++		}
++	}
++	if (reply_state > 0) {
++		if (have_retcode) {
++			printf("asoft-calltrace: #%u %s[%d] reply id %d size %u bits 0x%x retcode 0x%x\n", seq, name, pid, reply.id,
++			    reply.size, reply.bits, (uint32_t)retcode);
++		} else {
++			printf("asoft-calltrace: #%u %s[%d] reply id %d size %u bits 0x%x\n", seq, name, pid, reply.id, reply.size,
++			    reply.bits);
++		}
++		if (reply.size > sizeof(struct hosted_mt_header) && hosted_mt_body_bytes() > 0) {
++			hosted_mt_rcvd_body(seq, name, pid, rcv_addr, reply.size - (uint32_t)sizeof(struct hosted_mt_header));
++		}
++	} else if (reply_state < 0) {
++		printf("asoft-calltrace: #%u %s[%d] reply ?\n", seq, name, pid);
++	}
++	if (sends) {
++		hosted_calltrace_bt(seq, state);
++	}
++}
++
+ void
+ mach_syscall(struct arm_saved_state *state)
+ {
+@@ -294,11 +800,19 @@
+ 	}
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
++	/* ASoftware hosted (0075): a traced process's send, noted before the trap (see hosted_mach_trace_return) */
++	if (__improbable(call_number == HOSTED_MT_MACH_MSG2 || call_number == HOSTED_MT_MACH_MSG ||
++	    call_number == HOSTED_MT_MACH_MSG_OVERWRITE)) {
++		hosted_mach_trace_send(state, call_number);
++	}
+ 
+ 	retval = mach_call(&args);
+ 
+ skip_machcall:
+ 
++	/* ASoftware hosted (0075): the trace line, before x0 (the first argument) is replaced by the result */
++	hosted_mach_trace_return(state, call_number, retval);
++
+ 	DEBUG_KPRINT_SYSCALL_MACH("mach_syscall: retval=0x%x (pid %d, tid %lld)\n", retval,
+ 	    proc_pid(current_proc()), thread_tid(current_thread()));
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3185,6 +3185,9 @@
+ 	    DBG_FUNC_END, retval, 0, 0, 0, 0);
+ }
+ 
++/* ASoftware hosted (0075): the Mach trap trace's return line (osfmk/arm64/bsd_arm64.c). */
++extern void hosted_mach_trace_return(struct arm_saved_state *state, int call_number, kern_return_t kr);
++
+ __attribute__((noreturn))
+ void
+ thread_syscall_return(kern_return_t error)
+@@ -3196,6 +3199,13 @@
+ 	state = get_user_regs(thread);
+ 
+ 	assert(is_saved_state64(state));
++	/*
++	 * ASoftware hosted (0075): a Mach trap that blocked with a continuation (mach_msg's receive) returns here, not through
++	 * mach_syscall; its line is printed here, before x0 (the first argument) is overwritten with the result.
++	 */
++	if (get_saved_state_svc_number(state) < 0) {
++		hosted_mach_trace_return(state, -get_saved_state_svc_number(state), error);
++	}
+ 	saved_state64(state)->x[0] = error;
+ 
+ #if MACH_ASSERT

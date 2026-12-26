@@ -1,0 +1,50 @@
+asoft hosted 0186: the sapd hook's lines (0082, 0086, 0088) print a copy of the program's name.
+
+oneios_exec_leaf gives a pointer into imgp->ip_strings, which is pageable kernel memory: a printf of it can stop the kernel, as 0109's line
+did on macOS (0185 has the story). The name is copied to the stack first, cut at 127 bytes. For the kernels with the sapd hook.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6860,6 +6860,25 @@ oneios_exec_leaf(struct image_params *im
+ }
+ 
+ /*
++ * asoft hosted (0186): the leaf name for a printf, copied to the caller's buffer first. oneios_exec_leaf points into imgp->ip_strings,
++ * which lies in bsd_pageable_map, and printf reads its arguments under the log's lock, where a fault on a page that is not mapped at
++ * that moment cannot be resolved: the kernel stops. Here it is an ordinary fault. At most size - 1 bytes; buf always ends.
++ */
++static const char *
++asoft_exec_leaf_text(char *buf, size_t size, struct image_params *imgp)
++{
++	const char *leaf = oneios_exec_leaf(imgp);
++	size_t n = 0;
++
++	while (leaf != NULL && n + 1 < size && leaf[n] != '\0') {
++		buf[n] = leaf[n];
++		n++;
++	}
++	buf[n] = '\0';
++	return buf;
++}
++
++/*
+  * Is this exec one of the sapd storefront/weather daemons, with sapd present and enabled? The boot-arg
+  * kill-switch is checked first, before any image field is read. Only an exec whose leaf matches the list
+  * then costs a one-time marker lookup, and the lookup result is cached only when the marker is present,
+@@ -7151,12 +7170,14 @@ exec_extract_strings(struct image_params
+ 		}
+ 		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
+-		printf("OneiOS sapd-inject: %s gets the Mescal hook via DYLD_INSERT_LIBRARIES\n", oneios_exec_leaf(imgp));
++		char leaf[128];
++		asoft_exec_leaf_text(leaf, sizeof(leaf), imgp);
++		printf("OneiOS sapd-inject: %s gets the Mescal hook via DYLD_INSERT_LIBRARIES\n", leaf);
+ 		/* OneiOS hosted (0086, ours): the pid of the exec, so a re-exec of a gated daemon shows. */
+ 		/* OneiOS hosted (0088, ours): only with asoft-sapd-trace=1. */
+ 		if (asoft_sapd_trace) {
+ 			proc_t ep = (imgp->ip_new_thread != NULL) ? (proc_t)get_bsdthreadtask_info(imgp->ip_new_thread) : current_proc();
+-			printf("asoft-sapd-exec: %s[%d] exec with the hook\n", oneios_exec_leaf(imgp), ep != NULL ? proc_getpid(ep) : -1);
++			printf("asoft-sapd-exec: %s[%d] exec with the hook\n", leaf, ep != NULL ? proc_getpid(ep) : -1);
+ 		}
+ 	}
+ #endif /* XNU_HOSTED */

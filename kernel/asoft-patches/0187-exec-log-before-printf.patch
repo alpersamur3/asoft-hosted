@@ -1,0 +1,18 @@
+asoft hosted 0187: asoft-exec-log's line (0153) prints a copy of the program's name.
+
+The same as 0186, whose asoft_exec_leaf_text it uses: the name lies in pageable kernel memory, and a printf of it can stop the kernel. The iOS 16
+and iOS 7 sets have asoft-exec-log=1. For the kernels with 0153.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7194,7 +7194,9 @@ exec_extract_strings(struct image_params
+ 			asoft_exec_log = PE_parse_boot_argn("asoft-exec-log", &on, sizeof(on)) && on;
+ 		}
+ 		if (asoft_exec_log) {
+-			printf("asoft-exec: %s pid %d argc %d\n", oneios_exec_leaf(imgp), proc_selfpid(), imgp->ip_argc);
++			char leaf[128];
++			asoft_exec_leaf_text(leaf, sizeof(leaf), imgp);
++			printf("asoft-exec: %s pid %d argc %d\n", leaf, proc_selfpid(), imgp->ip_argc);
+ 		}
+ 	}
+ #endif /* XNU_HOSTED */

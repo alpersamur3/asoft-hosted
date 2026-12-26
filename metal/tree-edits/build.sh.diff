@@ -1,0 +1,13 @@
+--- /root/work/oneios/userland/metal/build.sh	2026-11-13 11:49:17.483954704 +0300
++++ userland/metal/build.sh	2026-12-06 23:31:03.215677182 +0300
+@@ -155,7 +155,9 @@
+   # drivers/brightness/BacklightMode.inc (owner: brightness): backboardd's CoreBrightness gets BLControl, not the
+   # VMBLControl that vmm-present selects, so the slider reaches the backlight service. The plug-in is the OneiOS code
+   # that runs in backboardd; the file is appended whole, so its constructor is in the plug-in's image.
+-  cat "$ROOT/drivers/brightness/BacklightMode.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
++  # METAL_BACKLIGHT_INC (optional): another revision of the file, for a build that takes only this from a newer tree
++  cat "${METAL_BACKLIGHT_INC:-$ROOT/drivers/brightness/BacklightMode.inc}" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
++  say "BacklightMode.inc: $(sha256sum "${METAL_BACKLIGHT_INC:-$ROOT/drivers/brightness/BacklightMode.inc}")"
+   say "staged NativeAdrenoMetalPlugin.mm: drivers/brightness/BacklightMode.inc appended (backboardd: initBLControl: mode 3 -> 1)"
+ }
+ 

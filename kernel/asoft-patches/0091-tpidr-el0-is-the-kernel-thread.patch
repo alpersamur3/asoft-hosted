@@ -1,0 +1,89 @@
+asoft hosted 0091 (iOS 27 24A446): TPIDR_EL0 is the kernel's current thread; XNU writes the user's value there no more.
+
+Port of the macOS hosted kernel's 0091 (phone run M4, 2026-12-09, macOS 26B131: about 90 s after the desktop one vCPU
+looped for good in hosted_irq_upcall with TPIDR_EL0 = thread | 1 << 48). ml_task_post_signature_processing_hook,
+called from task_wait_to_return for a thread whose task keeps x18, sets MACHDEP_TPIDR_FLAG_PRESERVE_X18 in TPIDR_EL0:
+on hardware the user's register, here the current thread pointer. On iOS a task keeps x18 only with the entitlement
+com.apple.private.custom-x18-abi or com.apple.private.uexc (machine_task.c; com.apple.security.custom-x18-abi-toggle
+alone sets preserve_x18_entitled, which machine_switch_cpu_data reads). Under XNU_HOSTED the hook,
+machine_switch_cpu_data and ml_parse_cpu_topology leave TPIDR_EL0 alone; the hook and the switch turn INITIAL into
+SAVE, the flag thread_run reads to keep x18 (hosted_user.c keep_x18). The switch also no longer turns SAVE off from
+bit 48 of a thread pointer. The hook logs its first 16 threads: "asoft-x18: NAME[PID] keeps x18 (flags 0x..)".
+
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1385,7 +1385,12 @@
+ 	    ((boot_cpu->cluster_id << MACHDEP_TPIDR_CLUSTERID_SHIFT) & MACHDEP_TPIDR_CLUSTERID_MASK);
+ 	assert(((tpidr_el0 & MACHDEP_TPIDR_CPUNUM_MASK) >> MACHDEP_TPIDR_CPUNUM_SHIFT) == boot_cpu->cpu_id);
+ 	assert(((tpidr_el0 & MACHDEP_TPIDR_CLUSTERID_MASK) >> MACHDEP_TPIDR_CLUSTERID_SHIFT) == boot_cpu->cluster_id);
++#if XNU_HOSTED
++	/* asoft hosted 0091: TPIDR_EL0 is the current thread here; the user's CPU number is the twin's business. */
++	(void)tpidr_el0;
++#else /* !XNU_HOSTED */
+ 	__builtin_arm_wsr64("TPIDR_EL0", tpidr_el0);
++#endif /* XNU_HOSTED */
+ 
+ 	__builtin_arm_wsr64("TPIDRRO_EL0", 0);
+ }
+@@ -3411,11 +3416,30 @@
+ 	uint32_t flags = thread->machine.arm_machine_flags;
+ 
+ 	if (flags & (ARM_MACHINE_THREAD_PRESERVE_X18_SAVE | ARM_MACHINE_THREAD_PRESERVE_X18_INITIAL)) {
++#if XNU_HOSTED
++		/*
++		 * asoft hosted 0091: TPIDR_EL0 is this kernel's current thread; setting bit 48 in it made every later
++		 * current_thread() fault (phone run M4, 2026-12-09: one vCPU stuck for good at the first exec of a task that
++		 * keeps x18). The flag the bit stood for is SAVE, which thread_run reads (hosted_user.c). The first 16 such
++		 * threads get a line, so a run shows that the case came up.
++		 */
++		static uint32_t hosted_x18_lines;
++		if (hosted_x18_lines < 16) {
++			extern char *proc_name_address(void *p);
++			void *bsd = get_bsdtask_info(task);
++
++			hosted_x18_lines++;
++			printf("asoft-x18: %s[%d] keeps x18 (flags 0x%x): TPIDR_EL0 left alone (0091)\n",
++			    bsd ? proc_name_address(bsd) : "?", task_pid(task), flags);
++		}
++		thread->machine.arm_machine_flags |= ARM_MACHINE_THREAD_PRESERVE_X18_SAVE;
++#else /* !XNU_HOSTED */
+ 		uint64_t tpidr = __builtin_arm_rsr64("TPIDR_EL0");
+ 		if (!(tpidr & MACHDEP_TPIDR_FLAG_PRESERVE_X18)) {
+ 			tpidr |= MACHDEP_TPIDR_FLAG_PRESERVE_X18;
+ 			__builtin_arm_wsr64("TPIDR_EL0", tpidr);
+ 		}
++#endif /* XNU_HOSTED */
+ 	}
+ 
+ 	/* Clear INITIAL now that we've processed it */
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -368,6 +368,20 @@
+ static inline void
+ machine_switch_cpu_data(thread_t old, thread_t new)
+ {
++#if XNU_HOSTED
++	/*
++	 * asoft hosted 0091: TPIDR_EL0 is this kernel's current thread (arm/cpu_data.h). The user-visible TPIDR_EL0 (CPU
++	 * number, cluster, the x18 flag) belongs to the thread's Linux twin, and thread_run keeps x18 or not from
++	 * arm_machine_flags (hosted_user.c). Reading bit 48 of a thread pointer turned an x18 thread's SAVE flag off at its
++	 * first switch, and the write left CPU number | cluster as the current thread until Switch_context. INITIAL becomes
++	 * SAVE here, as the TPIDR bit it set would have at the thread's next switch on hardware.
++	 */
++	if (new->machine.arm_machine_flags & ARM_MACHINE_THREAD_PRESERVE_X18_INITIAL) {
++		new->machine.arm_machine_flags |= ARM_MACHINE_THREAD_PRESERVE_X18_SAVE;
++		new->machine.arm_machine_flags &= ~ARM_MACHINE_THREAD_PRESERVE_X18_INITIAL;
++	}
++	machine_thread_switch_cpu_data(old, new);
++#else /* !XNU_HOSTED */
+ #if !__ARM_KERNEL_PROTECT__
+ 	/*
+ 	 * If the old thread was entitled for x18 preservation, save away
+@@ -427,6 +441,7 @@
+ 	 */
+ 	new_tpidr |= new->machine.CpuDatap->cpu_tpidr_el0 & MACHDEP_TPIDR_CPU_DATA_MASK;
+ 	__builtin_arm_wsr64("TPIDR_EL0", new_tpidr);
++#endif /* XNU_HOSTED */
+ }
+ 
+ /**

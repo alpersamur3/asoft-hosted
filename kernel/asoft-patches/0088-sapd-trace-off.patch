@@ -1,0 +1,96 @@
+# 0088 (ours): the diagnostic lines of 0085/0086 only with asoft-sapd-trace=1 (default 0): asoft-sapd-exec, asoft-sapd-mmap,
+# asoft-sapd-exit, and asoft-sapd-mac lines for accesses every policy allowed. Refusals let through by asoft-sapd-lib-allow
+# are always logged (bounded). Nothing that is allowed or refused changes.
+diff -urN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-07 15:37:20.937210900 +0300
++++ b/bsd/kern/kern_exec.c	2026-12-07 15:37:52.130615600 +0300
+@@ -6792,6 +6792,22 @@
+ static TUNABLE(int, oneios_sapd_inject, "oneios-sapd-inject", 1);
+ 
+ /*
++ * OneiOS hosted (0088, ours): asoft-sapd-trace=1 turns on the diagnostic lines (asoft-sapd-exec, asoft-sapd-mmap,
++ * asoft-sapd-exit, and the asoft-sapd-mac lines for accesses every policy allowed). Default off so a user's log is not
++ * flooded; refusals let through by asoft-sapd-lib-allow are always logged.
++ */
++static TUNABLE(int, asoft_sapd_trace, "asoft-sapd-trace", 0);
++
++/* OneiOS hosted (0088, ours): for kern_mman.c and kern_exit.c. */
++int asoft_sapd_trace_on(void);
++
++int
++asoft_sapd_trace_on(void)
++{
++	return asoft_sapd_trace != 0;
++}
++
++/*
+  * The two boot-argument settings, read once. Racing first execs are safe without a lock: each builds the result into its
+  * own stack buffers, and only a builder that still sees `ready` clear copies it into the statics. Every builder computes
+  * the same bytes (the boot arguments do not change), so even two copies overlapping store identical values, and `ready` is
+@@ -7137,8 +7153,11 @@
+ 		imgp->ip_envc++;
+ 		printf("OneiOS sapd-inject: %s gets the Mescal hook via DYLD_INSERT_LIBRARIES\n", oneios_exec_leaf(imgp));
+ 		/* OneiOS hosted (0086, ours): the pid of the exec, so a re-exec of a gated daemon shows. */
+-		proc_t ep = (imgp->ip_new_thread != NULL) ? (proc_t)get_bsdthreadtask_info(imgp->ip_new_thread) : current_proc();
+-		printf("asoft-sapd-exec: %s[%d] exec with the hook\n", oneios_exec_leaf(imgp), ep != NULL ? proc_getpid(ep) : -1);
++		/* OneiOS hosted (0088, ours): only with asoft-sapd-trace=1. */
++		if (asoft_sapd_trace) {
++			proc_t ep = (imgp->ip_new_thread != NULL) ? (proc_t)get_bsdthreadtask_info(imgp->ip_new_thread) : current_proc();
++			printf("asoft-sapd-exec: %s[%d] exec with the hook\n", oneios_exec_leaf(imgp), ep != NULL ? proc_getpid(ep) : -1);
++		}
+ 	}
+ #endif /* XNU_HOSTED */
+ 
+@@ -8834,7 +8853,8 @@
+ 	} else {
+ 		verdict = "refused (asoft-sapd-lib-allow=0)";
+ 	}
+-	if (asoft_sapd_budget(&lines, 256)) {
++	/* OneiOS hosted (0088, ours): accesses every policy allowed only print with asoft-sapd-trace=1; the budget is checked last. */
++	if ((refused || asoft_sapd_trace) && asoft_sapd_budget(&lines, 256)) {
+ 		char process[33] = {};
+ 		const char *name = vnode_getname(vp);
+ 		proc_selfname(process, sizeof(process));
+diff -urN a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c	2026-12-07 15:37:20.936212800 +0300
++++ b/bsd/kern/kern_exit.c	2026-12-07 15:37:56.344589800 +0300
+@@ -169,6 +169,8 @@
+ #if XNU_HOSTED
+ /* OneiOS hosted (0086, ours): defined in bsd/kern/kern_exec.c. */
+ extern int asoft_sapd_proc_gated(proc_t p);
++/* OneiOS hosted (0088, ours): defined in bsd/kern/kern_exec.c; asoft-sapd-trace=1 switches the exit line on. */
++extern int asoft_sapd_trace_on(void);
+ #endif
+ 
+ #ifdef CONFIG_EXCLAVES
+@@ -2343,7 +2345,7 @@
+ 
+ #if XNU_HOSTED
+ 	/* OneiOS hosted (0086, ours): log how a gated sapd daemon exits. */
+-	if (asoft_sapd_proc_gated(p)) {
++	if (asoft_sapd_trace_on() && asoft_sapd_proc_gated(p)) {
+ 		static int exit_lines;
+ 		if (os_atomic_inc_orig(&exit_lines, relaxed) < 128) {
+ 			const unsigned exit_ns = (p->p_exit_reason != OS_REASON_NULL) ? (unsigned)p->p_exit_reason->osr_namespace : 0;
+diff -urN a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+--- a/bsd/kern/kern_mman.c	2026-12-07 15:37:20.936212800 +0300
++++ b/bsd/kern/kern_mman.c	2026-12-07 15:37:54.347908200 +0300
+@@ -982,6 +982,8 @@
+ /* OneiOS hosted (0086, ours): defined in bsd/kern/kern_exec.c. */
+ extern int asoft_sapd_lib_target(vnode_t vp);
+ extern int asoft_sapd_proc_gated(proc_t p);
++/* OneiOS hosted (0088, ours): asoft-sapd-trace=1 switches the asoft-sapd-mmap lines on. */
++extern int asoft_sapd_trace_on(void);
+ 
+ /*
+  * OneiOS hosted (0086, ours): log every file mmap() a gated sapd daemon makes of one of our hook libraries, with its result.
+@@ -994,7 +996,8 @@
+ 	int target = 0;
+ 	int error;
+ 
+-	if ((uap->flags & MAP_ANON) == 0 && asoft_sapd_proc_gated(p)) {
++	/* OneiOS hosted (0088, ours): with tracing off, no lookup at all. */
++	if (asoft_sapd_trace_on() && (uap->flags & MAP_ANON) == 0 && asoft_sapd_proc_gated(p)) {
+ 		struct fileproc *fp;
+ 		if (fp_lookup(p, uap->fd, &fp, 0) == 0) {
+ 			if (FILEGLOB_DTYPE(fp->fp_glob) == DTYPE_VNODE) {

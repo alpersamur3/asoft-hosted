@@ -1,0 +1,13 @@
+c1b105d9c7c6bcd6f883f4c2392084d9de0b6f96145a96ca019a530ea1bb4947  0001-turnip-init-trace-lines-of-the-Darwin-backend-OneiOS.patch
+7e4527934bca36df4ab7bae46dd7691d017715453395058a7e4cf6f6fb5c4cba  0002-turnip-idle-trim-frees-cached-BOs-OneiOS-cb321768-83.patch
+be8f3e280965a8e34886806cba47e4d407defe6662e94fa7f9eebd67252599d9  0003-turnip-kernel-submissions-end-only-where-a-command-b.patch
+ed8b3003f83d1f3831c291104d17fc32c96661fc0c661b8dc7e2f0f5bb87348c  0004-turnip-clear-unused-SP_xS-bases-OneiOS-19713f13.patch
+602335a116c3f318589569006362a9d1f0e7f3992e0dce9d29f9ffa49314c152  0005-turnip-a8xx-no-fragment-shader-texture-prefetch-Onei.patch
+321fafcfe277c9a4b939af7359743d3bf4cbd46ab2ee5ea64e4bfe0e248c8fea  0006-turnip-a8xx-bindless-invalidation-OneiOS-dd438690.patch
+3a019f5bd34e6ff4095eb126277861db08167af362f70af3b87ab8da7f888e2b  0007-turnip-a830-double-private-memory-OneiOS-3613a808.patch
+9a26500036c5e69e2634e3a8234d807bc5b27c5e4ae8dca08bff146715bdabe0  0008-turnip-GMEM-mutable-format-swap-OneiOS-8340f1e3-0cc9.patch
+8c10e57e7320cfe7a102177b9790bd43c9f2124417908ce60948743036d9f9e1  0009-turnip-Darwin-backend-lazy-mappable-and-read-only-BO.patch
+3e9fbede3989d2a243217ee5220e6070ce147fb66af0f397ddd93eba35db17c5  0010-turnip-64-byte-descriptor-set-alignment-OneiOS-805cf.patch
+49f31930dd1d13f62346dca8421330b5d557faa5b457af2d50a5db2db409dffb  0011-turnip-dynamic-feedback-loops-in-GMEM-OneiOS-ff46312.patch
+25b3c60fe1768e3f4f20a08f53e85bc4f4c89523d19e9e9252e314dcd61d3d5f  0012-turnip-a750-SYSMEM-clear-coherency-OneiOS-fc833875.patch
+810958a212c3a4380c87c4c3f701e4f98e99234dfad9088a235ce2ada787d78f  0013-turnip-a750-SYSMEM-primitive-mode-OneiOS-fc833875.patch

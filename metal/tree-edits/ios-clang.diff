@@ -1,0 +1,11 @@
+--- /root/work/oneios/scripts/ios/ios-clang	2026-11-13 11:49:17.455954707 +0300
++++ scripts/ios/ios-clang	2026-12-06 23:20:41.559922342 +0300
+@@ -12,5 +12,8 @@
+ IOS_DIR=$(dirname "$(readlink -f "$0")")
+ . "$IOS_DIR/env.sh" || exit 1
+ case "$(basename "$0")" in *++) cc=$IOS_CLANG++ ;; *) cc=$IOS_CLANG ;; esac
++# Headers from a macOS SDK for an iOS target (userland/metal/build-linux.sh, no Xcode): clang says
++# -Wincompatible-sysroot, which the plug-in's -Werror would make an error. Only then is the warning turned off.
++case "$(basename "$IOS_SDK")" in MacOSX*) set -- -Wno-incompatible-sysroot "$@" ;; esac
+ exec "$cc" -target "$IOS_TARGET" -isysroot "$IOS_SDK" --ld-path="$IOS_DIR/ios-ld" ${IOS_LD_VERSION:+-mlinker-version="$IOS_LD_VERSION"} \
+   -Qunused-arguments "$@"

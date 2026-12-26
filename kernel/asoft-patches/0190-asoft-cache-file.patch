@@ -1,0 +1,274 @@
+asoft hosted 0190 (iOS 27 24A446): asoft-cache-file, the kernel's half (boot argument asoft-cache-file=1|2, default 0: no change).
+
+66.8 % of 4.46 million faults in the shared region of a phone run were on pages that are the same bytes in the system image (text,
+stubs, .dyldreadonly). The engine can map those from the image file inside the task, so that Linux fills them with no hand-off. It needs
+to know the slide of each shared region, which blocks of it a task still shares, and when a task makes a block its own:
+  - vm_shared_region_map_file: the region is mapped and sealed: its first address, slide and UUID go into its nested pmap;
+  - the first fault of a task there: task_cache names the region and the 2 MiB blocks whose page tables are still the region's;
+  - a flush of the nested pmap goes to the tasks as task_unmap_nested, so that the engine can tell it from a flush of the task's own
+    range (an unnest: the block is the kernel's from then on).
+Two host calls appended to the vector (hostcall.h). An engine without them: one line, off. With the boot argument 0 or absent the calls
+made are the ones made before.
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index e437458..e5393eb 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -3145,6 +3145,9 @@ pmap_create_options_internal(
+ 	p->hosted_tlb_word = 0;
+ 	bzero(p->hosted_nested_seen, sizeof(p->hosted_nested_seen));
+ 	bzero(p->hosted_around, sizeof(p->hosted_around));            /* 0050 */
++	p->hosted_cache_first = 0;                                    /* asoft hosted 0190 */
++	p->hosted_cache_slide = 0;
++	p->hosted_cache_told = 0;
+ #endif
+ 	p->type = PMAP_TYPE_USER;
+ 
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index b415505..097530b 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -507,6 +507,11 @@ struct pmap {
+ 	uint64_t hosted_nested_seen[8];
+ 	/* 0050: the fault-around windows done since the task's last flush of them (base | 1; 16 slots by the base's bits) */
+ 	uint64_t hosted_around[16];
++	/* asoft hosted 0190. In a nested pmap: the cache in this shared region (first != 0 once it is mapped and sealed). In a
++	 * user pmap: hosted_cache_told, the host knows which blocks of its region it shares (hosted_cache_tell). */
++	uint64_t hosted_cache_first, hosted_cache_slide;
++	uint8_t  hosted_cache_uuid[16];
++	uint32_t hosted_cache_told;
+ #endif /* XNU_HOSTED */
+ };
+ 
+diff --git a/osfmk/arm64/hosted/hostcall.h b/osfmk/arm64/hosted/hostcall.h
+index 4a93a28..1ab7477 100644
+--- a/osfmk/arm64/hosted/hostcall.h
++++ b/osfmk/arm64/hosted/hostcall.h
+@@ -147,6 +147,16 @@ struct xh_upcalls {
+   void (*cpu_entry)(struct xh_cpu *cpu, uint64_t arg);
+ };
+ 
++// A mapped and sealed dyld shared region as one task has it (task_cache, below).
++struct xh_cache_region {
++  uint32_t size;              // of this struct
++  uint32_t level;             // the kernel's asoft-cache-file: 1 = read-only data, 2 = text too
++  uint64_t first;             // user address of the cache's first mapping (its header), slid
++  uint64_t slide;             // as the kernel recorded it when the cache was mapped
++  uint8_t  uuid[16];          // of the cache, from its header
++  uint64_t nested[64];        // by 2 MiB block from 0x180000000: 1 = the task's page tables there are the region's
++};
++
+ // ---- the vector ---------------------------------------------------------------------------------
+ // Return values: 0 or a positive count on success, a negative errno otherwise.
+ struct xh_vector {
+@@ -225,6 +235,16 @@ struct xh_vector {
+   // memorystatus calls available; the host answers with the bytes it wants the balloon to hold (0: none).
+   // The kernel asks about once a second and moves toward the answer in steps, never under its own floor.
+   int64_t  (*ram_target)(struct xh_cpu *, uint64_t balloon_bytes, uint64_t available_bytes);
++
++  // Appended (check vector->size). asoft-cache-file: clean pages of the dyld shared cache straight from the image file (asoft hosted 0190).
++  // task_cache: this task's shared region is the one described; the blocks named in `nested` are still the region's own page tables
++  // in it, so what the task sees there is what the file holds, and the host may map it without asking. Given once per task, with the
++  // pmap's locks held, before any later change of the task's range. Not 0: the host does not use it (another cache, off).
++  // From then on a task_unmap of the task's own range takes the blocks it touches back for good: XNU unnests a block before it
++  // gives the task a page of its own there. task_unmap_nested is a flush of the shared region itself (page-out, reference bits)
++  // sent to every task that uses it: what the tasks see does not change, so it takes nothing back.
++  int64_t  (*task_cache)(struct xh_cpu *, uint64_t task, const struct xh_cache_region *region);
++  int64_t  (*task_unmap_nested)(struct xh_cpu *, uint64_t task, uint64_t va, uint64_t size);
+ };
+ #define XH_PAC_ALL 0xfu          // APIA, APIB, APDA, APDB
+ 
+diff --git a/osfmk/arm64/hosted/hosted.h b/osfmk/arm64/hosted/hosted.h
+index c48ef2b..5af9cdd 100644
+--- a/osfmk/arm64/hosted/hosted.h
++++ b/osfmk/arm64/hosted/hosted.h
+@@ -158,6 +158,8 @@ struct pmap;
+ extern uint64_t hosted_kva_base, hosted_kva_end;
+ extern void hosted_tlb_flush_region(struct pmap *pmap, uint64_t va, uint64_t size);
+ extern void hosted_tlb_flush_pmap(struct pmap *pmap);
++/* asoft hosted 0190 (vm_shared_region.c): the cache is mapped in the shared region of this nested pmap, and the region is sealed */
++extern void hosted_cache_region_ready(struct pmap *nested, uint64_t first, uint64_t slide, const uint8_t uuid[16]);
+ extern bool hosted_kernel_fill(uint64_t va, uint32_t access);
+ extern void hosted_kernel_enter(uint64_t va, uint64_t size);
+ extern bool hosted_user_fill(struct pmap *pmap, uint64_t va, uint32_t access);
+diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+index 7c766d0..67b7bae 100644
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -865,6 +865,106 @@ hosted_vm16k_say(void)
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, hosted_vm16k_say);
+ 
++/*
++ * asoft hosted 0190, asoft-cache-file=0|1|2 (default 0; the host's setting of the same name adds it): the host may fill a task's faults on
++ * clean pages of the dyld shared cache from the cache's own file, without a trap to this kernel. 1: its read-only data, 2: text too.
++ * This kernel has two things to say, and says no more than that:
++ *
++ *   hosted_cache_tell   once per task, at its first fault in a shared region that is mapped and sealed: the cache (UUID), where it is
++ *                       (its slide is the region's own: a re-slid region and DriverKit's each have theirs), and which blocks of the
++ *                       task's range still are the region's page tables. pmap_nest copies the region's twig entries into the task's
++ *                       table and pmap_unnest clears them, so the entry says it: the same leaf table = the task sees what every
++ *                       task of the region sees, and a sealed region's map does not change. A child of a task that had unnested a
++ *                       block has no such entry there (vm_map_fork_share nests only entries with use_pmap), so it is not named.
++ *   whose flush it is   everything that can give a task another page in its shared region goes through the exclusive range lock,
++ *                       which unnests first (vm_range_lock_pmap_unnest_and_clip), or through vm_map_delete, which unnests too;
++ *                       and pmap_unnest flushes the block from the task's own pmap, after clearing the entries and before it lets
++ *                       go of the pmap's lock. That flush is a plain task_unmap: the host stops serving the block and drops it. A
++ *                       flush of the nested pmap (page-out, reference bits, the non-global marks of another task's unnest) changes
++ *                       nothing a task sees: task_unmap_nested.
++ *
++ * The order: the tell reads the entries with the pmap's lock held shared and its TLB word held; pmap_unnest has the lock exclusive from
++ * clearing the entries to the flush, and the flush takes the word. So a tell that saw a block nested is followed by its unnest's flush.
++ */
++static TUNABLE(uint32_t, hosted_cache_file, "asoft-cache-file", 0);
++static struct {
++	uint64_t told, refused, blocks, regions;
++} hosted_cache_stats;
++
++void
++hosted_cache_region_ready(pmap_t nested, uint64_t first, uint64_t slide, const uint8_t uuid[16])
++{
++	char patches[8];
++	uint32_t level = hosted_cache_file;
++
++	if (level == 0 || nested == NULL || nested->type != PMAP_TYPE_NESTED) {
++		return;
++	}
++	if (level > 2 || !HOSTED_HAS(task_unmap_nested)) {
++		printf("asoft-cache-file=%u: %s\n", level, level > 2 ? "not a level: off" : "this host does not take it: off");
++		return;
++	}
++	if (PE_parse_boot_argn("asoft-text-patch", patches, sizeof(patches))) {
++		level = 1;              /* hosted_text.c changes code by its words, on any page: the host cannot know which */
++	}
++	nested->hosted_cache_slide = slide;
++	memcpy(nested->hosted_cache_uuid, uuid, sizeof(nested->hosted_cache_uuid));
++	nested->hosted_cache_told = level;      /* the level, in a nested pmap */
++	os_atomic_store(&nested->hosted_cache_first, first, release);
++	hosted_cache_stats.regions++;
++	printf("asoft-cache-file=%u: shared region at 0x%llx, slide 0x%llx, cache %02x%02x%02x%02x-%02x%02x-...: named to the host for each task\n",
++	    level, first, slide, uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5]);
++}
++
++/* The first faults of a task in its shared region. Thread context, no locks held. */
++static void __attribute__((noinline))
++hosted_cache_tell(pmap_t pmap, uint64_t va)
++{
++	pmap_t nested = os_atomic_load(&pmap->nested_pmap, relaxed);
++	const uint64_t base = SHARED_REGION_BASE_ARM64;
++	struct xh_cache_region region;
++	uint64_t blocks = 0, first;
++
++	if (nested == NULL || (first = os_atomic_load(&nested->hosted_cache_first, acquire)) == 0 ||
++	    va < base || va - base >= sizeof(region.nested) * 8 * (2ULL << 20)) {
++		return;
++	}
++	bzero(&region, sizeof(region));
++	region.size = sizeof(region);
++	region.level = nested->hosted_cache_told;
++	region.first = first;
++	region.slide = nested->hosted_cache_slide;
++	memcpy(region.uuid, nested->hosted_cache_uuid, sizeof(region.uuid));
++	pmap_lock(pmap, PMAP_LOCK_SHARED);
++	uint32_t old = hosted_utlb_lock(pmap);
++	if (!pmap->hosted_cache_told && pmap->hosted_task != 0) {
++		for (uint64_t block = 0; block < sizeof(region.nested) * 8; block++) {
++			const uint64_t at = base + block * (2ULL << 20);
++			if (at < nested->nested_region_addr || at - nested->nested_region_addr >= nested->nested_region_size) {
++				continue;
++			}
++			const tt_entry_t *mine = pmap_tte(pmap, at), *its = pmap_tte(nested, at);
++			if (mine != NULL && its != NULL && (*mine & ARM_TTE_VALID) && (*its & ARM_TTE_VALID) &&
++			    (*mine & ARM_TTE_TYPE_MASK) == ARM_TTE_TYPE_TABLE &&
++			    (*mine & ARM_TTE_TABLE_MASK) == (*its & ARM_TTE_TABLE_MASK)) {
++				region.nested[block / 64] |= 1ULL << (block % 64);
++				blocks++;
++			}
++		}
++		if (blocks != 0) {              /* none: the task has the region's place, not the region yet (vm_shared_region_insert_placeholder) */
++			pmap->hosted_cache_told = 1;
++			if (HPC(task_cache, pmap->hosted_task, &region, 0, 0, 0) == 0) {
++				os_atomic_inc(&hosted_cache_stats.told, relaxed);
++				os_atomic_add(&hosted_cache_stats.blocks, blocks, relaxed);
++			} else {
++				os_atomic_inc(&hosted_cache_stats.refused, relaxed);
++			}
++		}
++	}
++	hosted_utlb_unlock(pmap, old);
++	pmap_unlock(pmap, PMAP_LOCK_SHARED);
++}
++
+ /*
+  * A user fault at va in pmap: fill it from the tables if they allow `access`. Thread context, no locks held.
+  * The pmap's lock keeps its table pages while they are walked.
+@@ -878,6 +978,9 @@ hosted_user_fill(pmap_t pmap, uint64_t va, uint32_t access)
+ 		return false;
+ 	}
+ 	va &= ~(uint64_t)ARM_PGMASK;
++	if (__improbable(hosted_cache_file != 0) && !pmap->hosted_cache_told) {
++		hosted_cache_tell(pmap, va);            /* asoft hosted 0190; this fault itself is filled as always */
++	}
+ 	hosted_check_prepare(pmap, va);
+ 	pmap_lock(pmap, PMAP_LOCK_SHARED);
+ 	uint32_t old = hosted_utlb_lock(pmap);
+@@ -921,12 +1024,16 @@ hosted_user_fill(pmap_t pmap, uint64_t va, uint32_t access)
+ 
+ /* ---- flushes -------------------------------------------------------------------------------- */
+ 
+-/* The pmap's TLB word held. */
++/* The pmap's TLB word held. shared: a flush of the region or the commpage the task shares, not of its own range (asoft hosted 0190). */
+ static void
+-hosted_task_unmap_locked(pmap_t pmap, uint64_t va, uint64_t size)
++hosted_task_unmap_locked(pmap_t pmap, uint64_t va, uint64_t size, bool shared)
+ {
+ 	if (pmap->hosted_task != 0) {
+-		(void)HPC(task_unmap, pmap->hosted_task, va, size, 0, 0);
++		if (__improbable(hosted_cache_file != 0) && shared && HOSTED_HAS(task_unmap_nested)) {
++			(void)HPC(task_unmap_nested, pmap->hosted_task, va, size, 0, 0);
++		} else {
++			(void)HPC(task_unmap, pmap->hosted_task, va, size, 0, 0);
++		}
+ 		os_atomic_inc(&hosted_pmap_stats.user_unmaps, relaxed);
+ 		hosted_check_unmapped(pmap, va, size);
+ 		/* 0050: the fault-around windows the flush touches are to be done again */
+@@ -976,7 +1083,7 @@ hosted_tlb_flush_region(pmap_t pmap, uint64_t va, uint64_t size)
+ 	}
+ 	if (pmap->type == PMAP_TYPE_USER) {
+ 		uint32_t old = hosted_utlb_lock(pmap);
+-		hosted_task_unmap_locked(pmap, va, end - va);
++		hosted_task_unmap_locked(pmap, va, end - va, false);
+ 		os_atomic_inc(&hosted_unmap_stats.own, relaxed);
+ 		hosted_utlb_unlock(pmap, old);
+ 		return;
+@@ -995,7 +1102,7 @@ hosted_tlb_flush_region(pmap_t pmap, uint64_t va, uint64_t size)
+ 		    (pmap->type != PMAP_TYPE_NESTED || user->nested_pmap == pmap)) {
+ 			uint32_t old = hosted_utlb_lock(user);
+ 			if (pmap->type != PMAP_TYPE_NESTED || hosted_nested_seen(user, pmap, va, end)) {
+-				hosted_task_unmap_locked(user, va, end - va);
++				hosted_task_unmap_locked(user, va, end - va, true);
+ 				os_atomic_inc(&hosted_unmap_stats.fanned, relaxed);
+ 			} else {
+ 				os_atomic_inc(&hosted_unmap_stats.skipped, relaxed);
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index dbe4a79..ac070be 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -2136,6 +2136,17 @@ done:
+ 
+ 	if (kr == KERN_SUCCESS) {
+ 		vm_shared_region_seal(shared_region);
++#if XNU_HOSTED
++		/*
++		 * asoft hosted 0190: the cache is mapped and its map can no longer change (sealed), so what a task sees through the
++		 * nested tables is what the cache's files hold for as long as it shares them. asoft-cache-file=0: does nothing.
++		 */
++		if (shared_region->sr_uuid_copied) {
++			extern void hosted_cache_region_ready(struct pmap *nested, uint64_t first, uint64_t slide, const uint8_t uuid[16]);
++			hosted_cache_region_ready(sr_map->pmap, shared_region->sr_base_address + shared_region->sr_first_mapping,
++			    shared_region->sr_slide, (const uint8_t *)shared_region->sr_uuid);
++		}
++#endif /* XNU_HOSTED */
+ 	}
+ 	vm_shared_region_release(shared_region);
+ 

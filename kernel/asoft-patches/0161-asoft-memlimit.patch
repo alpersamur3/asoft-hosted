@@ -1,0 +1,296 @@
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -185,6 +185,266 @@
+ static int memorystatus_highwater_enabled = 1;  /* Update the cached memlimit data. */
+ 
+ /*
++ * ASoftware hosted (0161): boot argument asoft-memlimit=NAME:MB[,NAME:MB...] (at most 8 entries, 191 characters). A process whose
++ * name is exactly NAME gets, whenever its memory limits are set (posix_spawn attributes, set_memlimit_properties, the jetsam
++ * properties of a managed process) or applied (the active/inactive switch, priority changes), an active or inactive limit that is
++ * positive and below MB raised to MB: never lowered, never touched for another name, the fatal flags as they were, -1 (no limit)
++ * as it was. Without the argument nothing here does anything. One line when a limit changes:
++ *   asoft-memlimit: NAME [PID] active|inactive limit OLD MB -> NEW MB
++ * A malformed entry is skipped with one line: asoft-memlimit: ignored "ENTRY" (why).
++ * The named processes' footprint is printed once a second after the process is first seen, then at every 100 MB step reached (a timer
++ * once a second, while one is alive):
++ *   asoft-memlimit: NAME [PID] footprint MB MB at SEC s
++ */
++#define ASOFT_MEMLIMIT_ENTRIES 8
++#define ASOFT_MEMLIMIT_ARG 192
++#define ASOFT_MEMLIMIT_MAX_MB 65536
++
++typedef struct {
++	char name[MAXCOMLEN + 1];
++	int32_t mb;
++} asoft_memlimit_entry_t;
++
++static asoft_memlimit_entry_t asoft_memlimit_list[ASOFT_MEMLIMIT_ENTRIES];
++static unsigned asoft_memlimit_count;
++static bool asoft_memlimit_read;
++/* asoft-memlimit-track=N: 0 limits only, 1 also the timer (it only re-arms), 2 (default) the timer prints the footprint steps. */
++static uint32_t asoft_memlimit_track = 2;
++
++/* The entries of @arg (NUL terminated, at most ASOFT_MEMLIMIT_ARG bytes counting the NUL) into @out; returns how many. */
++static unsigned
++asoft_memlimit_parse(const char *arg, asoft_memlimit_entry_t *out, unsigned max)
++{
++	unsigned count = 0;
++	size_t i = 0;
++	while (i < ASOFT_MEMLIMIT_ARG && arg[i] != '\0') {
++		char entry[40];
++		size_t n = 0;
++		while (i < ASOFT_MEMLIMIT_ARG && arg[i] != '\0' && arg[i] != ',') {
++			if (n < sizeof(entry) - 1) {
++				entry[n] = arg[i];
++			}
++			n++;
++			i++;
++		}
++		if (i < ASOFT_MEMLIMIT_ARG && arg[i] == ',') {
++			i++;
++		}
++		if (n == 0) {
++			continue;
++		}
++		entry[n < sizeof(entry) - 1 ? n : sizeof(entry) - 1] = '\0';
++		const char *why = NULL;
++		size_t colon = 0;
++		while (entry[colon] != '\0' && entry[colon] != ':') {
++			colon++;
++		}
++		int32_t mb = 0;
++		if (n >= sizeof(entry)) {
++			why = "too long";
++		} else if (entry[colon] != ':' || colon == 0) {
++			why = "not NAME:MB";
++		} else if (colon > MAXCOMLEN) {
++			why = "name longer than 16 characters";
++		} else if (entry[colon + 1] == '\0') {
++			why = "no MB";
++		} else {
++			for (size_t d = colon + 1; entry[d] != '\0'; d++) {
++				if (entry[d] < '0' || entry[d] > '9' || mb > ASOFT_MEMLIMIT_MAX_MB) {
++					why = "MB is not a number up to 65536";
++					break;
++				}
++				mb = mb * 10 + (entry[d] - '0');
++			}
++			if (why == NULL && (mb < 1 || mb > ASOFT_MEMLIMIT_MAX_MB)) {
++				why = "MB is not a number up to 65536";
++			}
++		}
++		if (why == NULL && count >= max) {
++			why = "more than 8 entries";
++		}
++		if (why != NULL) {
++			printf("asoft-memlimit: ignored \"%s\" (%s)\n", entry, why);
++			continue;
++		}
++		entry[colon] = '\0';
++		strlcpy(out[count].name, entry, sizeof(out[count].name));
++		out[count].mb = mb;
++		count++;
++	}
++	return count;
++}
++
++/* Under proc_list_mlock (both callers hold it): the argument is read once. */
++static void
++asoft_memlimit_load(void)
++{
++	if (!asoft_memlimit_read) {
++		char arg[ASOFT_MEMLIMIT_ARG] = "";
++		asoft_memlimit_read = true;
++		(void)PE_parse_boot_argn("asoft-memlimit-track", &asoft_memlimit_track, sizeof(asoft_memlimit_track));
++		if (PE_parse_boot_argn("asoft-memlimit", arg, sizeof(arg))) {
++			arg[sizeof(arg) - 1] = '\0';
++			asoft_memlimit_count = asoft_memlimit_parse(arg, asoft_memlimit_list, ASOFT_MEMLIMIT_ENTRIES);
++		}
++	}
++}
++
++#define ASOFT_MEMTRACK_ENTRIES 8
++static struct {
++	pid_t pid;
++	uint32_t step_mb;
++	uint64_t start;
++	char name[MAXCOMLEN + 1];
++} asoft_memtrack[ASOFT_MEMTRACK_ENTRIES];
++static thread_call_t asoft_memtrack_call;      /* allocated by asoft_memlimit_init when the argument names a process */
++static bool asoft_memtrack_armed;
++
++static void
++asoft_memtrack_arm_locked(void)
++{
++	uint64_t interval, deadline;
++	if (asoft_memtrack_call == NULL) {
++		return;
++	}
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &interval);
++	deadline = mach_absolute_time() + interval;
++	asoft_memtrack_armed = true;
++	thread_call_enter_delayed(asoft_memtrack_call, deadline);
++}
++
++static void
++asoft_memtrack_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	pid_t pids[ASOFT_MEMTRACK_ENTRIES];
++	uint32_t steps[ASOFT_MEMTRACK_ENTRIES];
++	uint64_t starts[ASOFT_MEMTRACK_ENTRIES];
++	char names[ASOFT_MEMTRACK_ENTRIES][MAXCOMLEN + 1];
++	unsigned n = 0;
++
++	proc_list_lock();
++	for (unsigned i = 0; i < ASOFT_MEMTRACK_ENTRIES && asoft_memlimit_track >= 2; i++) {
++		if (asoft_memtrack[i].pid != 0) {
++			pids[n] = asoft_memtrack[i].pid;
++			steps[n] = asoft_memtrack[i].step_mb;
++			starts[n] = asoft_memtrack[i].start;
++			strlcpy(names[n], asoft_memtrack[i].name, sizeof(names[n]));
++			n++;
++		}
++	}
++	proc_list_unlock();
++
++	for (unsigned k = 0; k < n; k++) {
++		proc_t p = proc_find(pids[k]);
++		uint32_t step = steps[k];
++		bool gone = (p == PROC_NULL);
++		if (!gone && strncmp(proc_best_name(p), names[k], MAXCOMLEN + 1) != 0) {
++			proc_rele(p);                      /* the pid went to another process */
++			gone = true;
++		}
++		if (!gone) {
++			uint64_t mb = get_task_phys_footprint(proc_task(p)) >> 20;
++			proc_rele(p);
++			uint32_t now_step = (uint32_t)(mb / 100) * 100;
++			if (steps[k] == UINT32_MAX || now_step > steps[k]) {
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(mach_absolute_time() - starts[k], &ns);
++				printf("asoft-memlimit: %s [%d] footprint %u MB at %llu s\n", names[k], pids[k], (unsigned)mb,
++				    ns / NSEC_PER_SEC);
++				step = now_step;
++			}
++		}
++		proc_list_lock();
++		for (unsigned i = 0; i < ASOFT_MEMTRACK_ENTRIES; i++) {
++			if (asoft_memtrack[i].pid == pids[k]) {
++				if (gone) {
++					asoft_memtrack[i].pid = 0;
++				} else {
++					asoft_memtrack[i].step_mb = step;
++				}
++			}
++		}
++		proc_list_unlock();
++	}
++
++	proc_list_lock();
++	bool any = asoft_memlimit_track < 2;      /* track=1: the timer only re-arms itself */
++	for (unsigned i = 0; i < ASOFT_MEMTRACK_ENTRIES; i++) {
++		any = any || asoft_memtrack[i].pid != 0;
++	}
++	if (any) {
++		asoft_memtrack_arm_locked();
++	} else {
++		asoft_memtrack_armed = false;
++	}
++	proc_list_unlock();
++}
++
++/* Under proc_list_mlock: @p is a named process: remember it for the footprint steps. */
++static void
++asoft_memtrack_add_locked(proc_t p, const char *name)
++{
++	if (asoft_memlimit_track == 0) {
++		return;
++	}
++	for (unsigned i = 0; i < ASOFT_MEMTRACK_ENTRIES; i++) {
++		if (asoft_memtrack[i].pid == proc_getpid(p)) {
++			return;
++		}
++	}
++	for (unsigned i = 0; i < ASOFT_MEMTRACK_ENTRIES; i++) {
++		if (asoft_memtrack[i].pid == 0) {
++			asoft_memtrack[i].pid = proc_getpid(p);
++			asoft_memtrack[i].step_mb = UINT32_MAX;     /* nothing printed yet: the first reading is */
++			asoft_memtrack[i].start = mach_absolute_time();
++			strlcpy(asoft_memtrack[i].name, name, sizeof(asoft_memtrack[i].name));
++			if (!asoft_memtrack_armed) {
++				asoft_memtrack_arm_locked();
++			}
++			return;
++		}
++	}
++}
++
++/* From memorystatus_init, before any process: reads the argument and makes the footprint timer if it names a process. */
++static void
++asoft_memlimit_init(void)
++{
++	asoft_memlimit_load();
++	if (asoft_memlimit_count > 0) {
++		asoft_memtrack_call = thread_call_allocate((thread_call_func_t)asoft_memtrack_tick, NULL);
++	}
++}
++
++static void
++asoft_memlimit_raise(proc_t p, const char *name, const char *which, int32_t *limit, int32_t mb)
++{
++	if (*limit > 0 && *limit < mb) {
++		printf("asoft-memlimit: %s [%d] %s limit %d MB -> %d MB\n", name, proc_getpid(p), which, *limit, mb);
++		*limit = mb;
++	}
++}
++
++/* Under proc_list_mlock: the stored active and inactive limits of a named process are raised to its entry's MB. */
++static void
++asoft_memlimit_floor_locked(proc_t p)
++{
++	asoft_memlimit_load();
++	if (asoft_memlimit_count == 0) {
++		return;
++	}
++	const char *name = proc_best_name(p);
++	for (unsigned i = 0; i < asoft_memlimit_count; i++) {
++		if (strncmp(name, asoft_memlimit_list[i].name, MAXCOMLEN + 1) == 0) {
++			asoft_memlimit_raise(p, name, "active", &p->p_memstat_memlimit_active, asoft_memlimit_list[i].mb);
++			asoft_memlimit_raise(p, name, "inactive", &p->p_memstat_memlimit_inactive, asoft_memlimit_list[i].mb);
++			asoft_memtrack_add_locked(p, name);
++			return;
++		}
++	}
++}
++
++/*
+  * Cache this proc's active limit as its current limit before writing it to
+  * the ledger. Returns whether the new limit should be written to the ledger.
+  */
+@@ -194,6 +454,8 @@
+ 	bool ledger_needed = false;
+ 	LCK_MTX_ASSERT(&proc_list_mlock, LCK_MTX_ASSERT_OWNED);
+ 
++	asoft_memlimit_floor_locked(p);               /* 0161 */
++
+ 	/* Cache limit value */
+ 	if (use_active && p->p_memstat_memlimit != p->p_memstat_memlimit_active) {
+ 		p->p_memstat_memlimit = p->p_memstat_memlimit_active;
+@@ -2015,6 +2277,7 @@
+ 		memstat_bucket[i].relaunch_high_count = 0;
+ 	}
+ 	memorystatus_idle_demotion_call = thread_call_allocate((thread_call_func_t)memorystatus_perform_idle_demotion, NULL);
++	asoft_memlimit_init();                        /* 0161 */
+ 
+ 	nanoseconds_to_absolutetime(memstat_idle_deferral_time_s * NSEC_PER_SEC, &memorystatus_sysprocs_idle_delay_time);
+ 	nanoseconds_to_absolutetime(memstat_idle_deferral_time_s * NSEC_PER_SEC, &memorystatus_apps_idle_delay_time);
+@@ -3290,6 +3553,8 @@
+ 		p->p_memstat_state &= ~P_MEMSTAT_MEMLIMIT_ACTIVE_FATAL;
+ 	}
+ 
++	asoft_memlimit_floor_locked(p);               /* 0161 */
++
+ 	/*
+ 	 * Initialize the cached limits for target process.
+ 	 * When the target process is dirty tracked, it's typically

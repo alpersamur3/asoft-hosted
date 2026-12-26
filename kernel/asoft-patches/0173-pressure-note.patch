@@ -1,0 +1,169 @@
+asoft hosted 0173 (iOS 27 24A446): the guest's pressure level is held at warning while the host is short.
+
+Under the balloon alone the guest's available memory stayed above its own warning threshold (S25 Ultra: 790 MiB of
+4 GiB rootless, 2.3 GiB of 9.25 GiB rooted), so its pressure level never left normal and nothing in the guest gave back
+what it keeps: the render server's empty GPU blocks and Turnip's cache of freed BOs (wired pages the balloon cannot
+take) and the apps' caches all answer only to that level. While the engine's answer to ram_target carries bit 62
+(XH_RAM_TARGET_SHORT: the host is still short with the target at its most) the level checks hold warning; critical
+still follows the guest's own pages. asoft-pressure-note=0 turns it off. Each change is printed:
+  asoft-balloon: the host is short with the balloon full: memory pressure held at warning (...)
+
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -2461,19 +2461,28 @@
+  *   - a page put back goes to the free queue and is zero when it is used again (its hole in the memfd).
+  *
+  * asoft-balloon=0 turns it off; asoft-balloon-test=MiB is a target of its own (a check without the host's half).
++ *
++ * asoft hosted 0095, the pressure note: the host's answer has HOSTED_BL_SHORT set while it is still short with the
++ * balloon at its most. The guest's memorystatus level is then held at warning (vm_pageout.c's level checks read
++ * hosted_bl_host_short): every process that watches memory pressure gives back what it keeps -- the render server's
++ * empty GPU blocks and its Turnip BO cache, the apps' image and web caches -- which the balloon alone never reached,
++ * since the guest's available memory stayed above its own warning threshold. asoft-pressure-note=0 turns it off.
+  *   asoft-balloon: holds H MiB (target T, most M), available A MiB (floor F); N pages taken, R put back, W waits,
+- *     S looks at the floor, X ms
++ *     S looks at the floor, X ms, P pressure notes
+  */
+ static TUNABLE(uint32_t, hosted_bl_on, "asoft-balloon", 1);
+ static TUNABLE(uint32_t, hosted_bl_floor_mb, "asoft-balloon-floor", 600);
+ static TUNABLE(uint32_t, hosted_bl_step_mb, "asoft-balloon-step", 32);
+ static TUNABLE(uint32_t, hosted_bl_test_mb, "asoft-balloon-test", 0);
++static TUNABLE(uint32_t, hosted_bl_note, "asoft-pressure-note", 1);
+ #define HOSTED_BL_WAITS 25
++#define HOSTED_BL_SHORT (1ll << 62)             /* answer: the host is short with the balloon full; report: read */
++uint32_t hosted_bl_host_short;                  /* read by vm_pageout.c's pressure level checks (0095) */
+ #define HOSTED_BL_PAGES(mb) ((uint32_t)(((uint64_t)(mb) << 20) / PAGE_SIZE))
+ 
+ static vm_page_list_t hosted_bl_list;           /* the pages held; only the free-page thread touches it */
+ static struct {
+-	uint64_t taken, put, waits, at_floor, ticks;
++	uint64_t taken, put, waits, at_floor, ticks, notes;
+ 	uint32_t target, most;
+ 	bool     stopped;                       /* a ram_discard failed: no more growing this boot */
+ } hosted_bl_stats;
+@@ -2488,21 +2497,44 @@
+ #endif
+ }
+ 
++/* The pressure note (0095): the level checks see the host's state from the next update of the available count. */
++static void
++hosted_bl_set_short(bool now)
++{
++	now = now && hosted_bl_note;
++	if (now == (os_atomic_load(&hosted_bl_host_short, relaxed) != 0)) {
++		return;
++	}
++	os_atomic_store(&hosted_bl_host_short, now ? 1u : 0u, relaxed);
++	hosted_bl_stats.notes++;
++	printf("asoft-balloon: the host %s: memory pressure %s (balloon %llu MiB, available %llu MiB)\n",
++	    now ? "is short with the balloon full" : "has room again", now ? "held at warning" : "follows the guest again",
++	    HOSTED_FR_MIB(hosted_bl_list.vmpl_count), HOSTED_FR_MIB(hosted_bl_available()));
++	VM_CHECK_MEMORYSTATUS;
++}
++
+ /* The target in pages: the host's, or the check's own. */
+ static uint32_t
+ hosted_bl_ask(uint32_t available)
+ {
+ 	int64_t bytes = (int64_t)((uint64_t)hosted_bl_test_mb << 20);
++	bool short_now = false;
+ 
+ 	if (HOSTED_HAS(ram_target)) {
+ 		uint32_t old = hosted_irq_mask();
+-		int64_t rc = hosted_hc(HOSTED_FN(ram_target), hosted_cpu(), ptoa_64(hosted_bl_list.vmpl_count),
+-		    ptoa_64(available), 0, 0, 0);
++		/* HOSTED_BL_SHORT in the report: this kernel reads the note (an engine answers with it only then) */
++		int64_t rc = hosted_hc(HOSTED_FN(ram_target), hosted_cpu(),
++		    ptoa_64(hosted_bl_list.vmpl_count) | (hosted_bl_note ? (uint64_t)HOSTED_BL_SHORT : 0), ptoa_64(available), 0, 0, 0);
+ 		hosted_irq_restore(old);
++		if (rc > 0 && (rc & HOSTED_BL_SHORT)) {
++			short_now = true;
++			rc &= ~HOSTED_BL_SHORT;
++		}
+ 		if (rc > bytes) {
+ 			bytes = rc;
+ 		}
+ 	}
++	hosted_bl_set_short(short_now);
+ 	/* never more than half of the RAM, whatever was asked */
+ 	return (uint32_t)MIN((uint64_t)bytes / PAGE_SIZE, vm_page_pages / 2);
+ }
+@@ -2575,7 +2607,12 @@
+ 	}
+ 	const uint32_t floor = HOSTED_BL_PAGES(hosted_bl_floor_mb), step = MAX(HOSTED_BL_PAGES(hosted_bl_step_mb), 1u);
+ 	uint32_t available = hosted_bl_available(), held = hosted_bl_list.vmpl_count;
+-	uint32_t target = hosted_bl_stats.stopped ? 0 : hosted_bl_ask(available);
++	uint32_t target = 0;
++	if (hosted_bl_stats.stopped) {
++		hosted_bl_set_short(false);
++	} else {
++		target = hosted_bl_ask(available);
++	}
+ 
+ 	hosted_bl_stats.target = target;
+ 	if (held == 0 && target == 0) {
+@@ -2604,10 +2641,10 @@
+ 	}
+ 	absolutetime_to_nanoseconds(hosted_bl_stats.ticks, &ns);
+ 	printf("asoft-balloon: holds %llu MiB (target %llu, most %llu), available %llu MiB (floor %u); %llu pages taken, "
+-	    "%llu put back, %llu waits, %llu looks at the floor, %llu ms\n", HOSTED_FR_MIB(hosted_bl_list.vmpl_count),
++	    "%llu put back, %llu waits, %llu looks at the floor, %llu ms, %llu pressure notes\n", HOSTED_FR_MIB(hosted_bl_list.vmpl_count),
+ 	    HOSTED_FR_MIB(hosted_bl_stats.target), HOSTED_FR_MIB(hosted_bl_stats.most), HOSTED_FR_MIB(hosted_bl_available()),
+ 	    hosted_bl_floor_mb, hosted_bl_stats.taken, hosted_bl_stats.put, hosted_bl_stats.waits, hosted_bl_stats.at_floor,
+-	    ns / NSEC_PER_MSEC);
++	    ns / NSEC_PER_MSEC, hosted_bl_stats.notes);
+ }
+ 
+ static void
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -10772,6 +10772,17 @@
+ }
+ 
+ /*
++ * asoft hosted 0095: while the host is short with the guest's balloon full (vm_resident.c, 0093), the level is held
++ * at warning, so that the processes that watch it give back what they keep; critical still follows the guest's pages.
++ */
++extern uint32_t hosted_bl_host_short;
++static inline boolean_t
++asoft_host_short(void)
++{
++	return os_atomic_load(&hosted_bl_host_short, relaxed) != 0;
++}
++
++/*
+  * Upward trajectory.
+  */
+ 
+@@ -10781,6 +10792,9 @@
+ 	if (!VM_CONFIG_COMPRESSOR_IS_ACTIVE) {
+ 		/* Available pages below our threshold */
+ 		uint32_t available_pages = memorystatus_get_available_page_count();
++		if (asoft_host_short()) {
++			return TRUE;
++		}
+ 		if (available_pages < memorystatus_get_soft_memlimit_page_shortage_threshold()) {
+ #if CONFIG_FREEZE
+ 			/* No frozen processes to kill */
+@@ -10797,7 +10811,7 @@
+ 		return FALSE;
+ 	} else {
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY < VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD ||
+-		       droidvm_pages_below(memorystatus_get_soft_memlimit_page_shortage_threshold())) ? 1 : 0;
++		       droidvm_pages_below(memorystatus_get_soft_memlimit_page_shortage_threshold()) || asoft_host_short()) ? 1 : 0;
+ 	}
+ }
+ 
+@@ -10824,10 +10838,10 @@
+ 		/* Available pages above our threshold */
+ 		uint32_t available_pages = memorystatus_get_available_page_count();
+ 		uint32_t target_threshold = (((115 * memorystatus_get_soft_memlimit_page_shortage_threshold()) / 100));
+-		return available_pages > target_threshold;
++		return available_pages > target_threshold && !asoft_host_short();
+ 	} else {
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY > ((12 * VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD) / 10) &&
+-		       !droidvm_pages_below((115 * memorystatus_get_soft_memlimit_page_shortage_threshold()) / 100)) ? 1 : 0;
++		       !droidvm_pages_below((115 * memorystatus_get_soft_memlimit_page_shortage_threshold()) / 100) && !asoft_host_short()) ? 1 : 0;
+ 	}
+ }
+ 

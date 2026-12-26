@@ -1,0 +1,4 @@
+// A made-up source for the edit list "audio_transport": every anchor once, between lines of its own.
+// (before anchor 0)
+static const char *snd_bring_up(void) {
+// (the end)
