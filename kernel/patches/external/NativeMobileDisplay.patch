@@ -1,0 +1,564 @@
+diff --git a/ASoftwarePlacement.h b/ASoftwarePlacement.h
+new file mode 100644
+index 0000000..7a9003e
+--- /dev/null
++++ b/ASoftwarePlacement.h
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// ASoftware, hosted macOS: a swap that does not cover the display (Displays' "Use as: Mirror" puts the other display's
++// picture between black borders): where the picture goes, and its copy into a frame of the display's size. No kernel
++// headers, so that the same code builds and runs on a PC (test-placement.cpp).
++#pragma once
++#include <stdint.h>
++
++struct AsoftPlacement {
++    uint32_t sx, sy;            // the first pixel of the surface that is shown
++    uint32_t dx, dy;            // where it goes on the display
++    uint32_t width, height;     // the same on both sides: this display has no scaler
++};
++
++static inline bool asoft_rect_inside(const uint32_t rect[4], uint64_t width, uint64_t height)
++{
++    return rect[2] && rect[3] && uint64_t(rect[0]) + rect[2] <= width && uint64_t(rect[1]) + rect[3] <= height;
++}
++
++// rect0, rect1: the request's two rectangles (x, y, width, height). The first is read as the part of the surface, the
++// second as the place on the display; the other way round when only that fits. Returns 0 (no placement: different sizes,
++// or a rectangle outside), else 1 or 2 for the order that fitted.
++static inline unsigned asoft_placement(const uint32_t rect0[4], const uint32_t rect1[4], uint64_t surfaceWidth,
++                                       uint64_t surfaceHeight, uint32_t displayWidth, uint32_t displayHeight, AsoftPlacement *out)
++{
++    for (unsigned order = 0; order < 2; ++order) {
++        const uint32_t *from = order ? rect1 : rect0, *to = order ? rect0 : rect1;
++        if (from[2] == to[2] && from[3] == to[3] && asoft_rect_inside(from, surfaceWidth, surfaceHeight) &&
++            asoft_rect_inside(to, displayWidth, displayHeight)) {
++            *out = {from[0], from[1], to[0], to[1], from[2], from[3]};
++            return order + 1;
++        }
++    }
++    return 0;
++}
++
++// The whole display, taken from the surface's origin: an ordinary full frame, nothing to compose.
++static inline bool asoft_placement_is_full(const AsoftPlacement &p, uint32_t displayWidth, uint32_t displayHeight)
++{
++    return !p.sx && !p.sy && !p.dx && !p.dy && p.width == displayWidth && p.height == displayHeight;
++}
++
++// The placed rows lie inside the surface's memory.
++static inline bool asoft_placement_bounds(const AsoftPlacement &p, uint64_t stride, uint64_t bytes, unsigned bpp)
++{
++    if (!p.width || !p.height || !stride || stride > (1ull << 24) || p.sy > 65536 || p.height > 65536) return false;
++    const uint64_t rowEnd = (uint64_t(p.sx) + p.width) * bpp;
++    return rowEnd <= stride && (uint64_t(p.sy) + p.height - 1) * stride + rowEnd <= bytes;
++}
++
++// Opaque black: RGBA half floats (bpp 8) or BGRA (bpp 4). bytes: a multiple of bpp.
++static inline void asoft_fill_black(uint8_t *frame, uint64_t bytes, unsigned bpp)
++{
++    if (bpp == 8) {
++        uint64_t *out = reinterpret_cast<uint64_t *>(frame);
++        for (uint64_t i = 0; i < bytes / 8; ++i) out[i] = 0x3c00000000000000ull;
++    } else {
++        uint32_t *out = reinterpret_cast<uint32_t *>(frame);
++        for (uint64_t i = 0; i < bytes / 4; ++i) out[i] = 0xff000000u;
++    }
++}
++
++static inline void asoft_place_rows(uint8_t *frame, uint64_t frameStride, const uint8_t *surface, uint64_t surfaceStride,
++                                    unsigned bpp, const AsoftPlacement &p)
++{
++    for (uint32_t row = 0; row < p.height; ++row)
++        __builtin_memcpy(frame + uint64_t(p.dy + row) * frameStride + uint64_t(p.dx) * bpp,
++                         surface + uint64_t(p.sy + row) * surfaceStride + uint64_t(p.sx) * bpp, uint64_t(p.width) * bpp);
++}
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index cbdcc43..ffee89e 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -5,8 +5,10 @@
+ #include "OriginalLegacyFramebufferABI.h"
+ #include "NativeGOPWire.h"
+ #include "NativeHalfCodes.h"
++#include "ASoftwarePlacement.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/IODeviceMemory.h>
+@@ -35,6 +37,12 @@ extern "C" void native_legacy_swap_validation_observed(bool,unsigned,const void
+ // The surface of a rejected swap, as the validator read it: width, height, format, planes, stride, allocation, descriptor length.
+ extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);
+ extern "C" bool native_legacy_prepare_scanout(void);
++// The monitor (OneiOS, a second display of this class: OneiOSDisplay.cpp makes it): its frames go to virtio-gpu scanout 1 through
++// DroidVMVirtioGpuDisplay.cpp's worker; its properties (the modes of a digital display) are OneiOSDisplay.cpp's.
++extern "C" bool droidvm_virtio_gpu_offer_external(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
++extern "C" void droidvm_virtio_gpu_external_dirty(void);
++extern "C" void asoft_external_display_publish(IOService *display,uint32_t width,uint32_t height,uint32_t hz);
++extern "C" bool droidvm_virtio_display_external_connected(void);
+ extern "C" void native_legacy_transfer_observed(IOReturn,const void *,uint64_t);
+ extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);
+ extern "C" void native_legacy_retirement_observed(IOService *);
+@@ -158,8 +166,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     OSDeclareDefaultStructors(NativeLegacyDisplay)
+     IOMemoryMap *bootMapping=nullptr;
+     uint32_t scanBudget=32;
++    // The video the display scans out: the boot console's (PE_current_console), or the monitor's own buffer.
++    int consoleVideo(PE_Video *video) {
++        if(!external)return PE_current_console(video);
++        if(!extBase || !extWidth || !extHeight)return -1;
++        bzero(video,sizeof(*video));
++        video->v_baseAddr=extBase;video->v_rowBytes=(unsigned long)extWidth*4;video->v_width=extWidth;video->v_height=extHeight;video->v_depth=32;
++        return 0;
++    }
+     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
+     bool primary=false;
++    // The monitor: this object shows the picture of extBase's buffer (physical, extWidth x extHeight, rows of extWidth*4) instead of the
++    // boot console's video; it swaps like the panel's display (primary is the one that swaps) but is not the main display.
++    bool external;
++    uint64_t extBase;
++    uint32_t extWidth,extHeight,extHz;
+     bool logicalPM=false;
+     bool transferred=false;
+     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
+@@ -173,6 +194,110 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     }
+     void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;}}
+     uint64_t validatedAt[8];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor's call to the original C2 out of the binding check's window
++    // A swap that leaves part of the display black (Displays' "Use as: Mirror": the other display's picture between black
++    // borders) is composed into a frame of the display's size; two frames used in turn, so that the one the host shows is
++    // not written. No initializers (IOKit objects are allocated zeroed; see validatedAt).
++    struct PlacedFrame {IOBufferMemoryDescriptor *buffer;uint32_t bpp;AsoftPlacement at;};
++    PlacedFrame placedFrames[2];
++    uint32_t placedNext,placedLogged,placedSeen[10];
++    // The sources' mappings, kept while the mirroring goes on: mapping one anew for every frame (13.6 MB, each page a
++    // host mapping) costs several times the copy itself. Released at the first swap that is not placed, and with the object.
++    struct PlacedSource {IOMemoryDescriptor *memory;IOMemoryMap *map;uint64_t used;};
++    PlacedSource placedSources[4];
++    uint64_t placedUse,placedFramesDone,placedMapped,placedUs,placedMaxUs,placedMapUs,placedSince;
++    static void dropPlacedSource(PlacedSource &source) {
++        OSSafeReleaseNULL(source.map);OSSafeReleaseNULL(source.memory);source.used=0;
++    }
++    void releasePlacedSources() {
++        if(!placedUse)return;
++        for(auto &source: placedSources)dropPlacedSource(source);
++        placedUse=0;
++    }
++    IOMemoryMap *placedMap(IOMemoryDescriptor *memory,uint64_t length) {
++        PlacedSource *slot=&placedSources[0];
++        for(auto &source: placedSources) {
++            if(source.memory==memory){slot=&source;break;}
++            if(source.used<slot->used)slot=&source;          // an unused one has 0
++        }
++        if(slot->memory!=memory || slot->map->getLength()<length) {
++            dropPlacedSource(*slot);
++            const uint64_t from=nowUs();
++            IOMemoryMap *map=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
++            if(!map || !map->getVirtualAddress() || map->getLength()<length) {OSSafeReleaseNULL(map);return nullptr;}
++            placedMapUs+=nowUs()-from;++placedMapped;
++            memory->retain();slot->memory=memory;slot->map=map;
++        }
++        slot->used=++placedUse;
++        return slot->map;
++    }
++    // The request's two rectangles as a placement that is not the plain full frame.
++    static bool placementOf(const OriginalLegacySwapRequest *request,OSObject *surface,uint32_t width,uint32_t height,AsoftPlacement *out) {
++        auto bytes=reinterpret_cast<const unsigned char *>(request);
++        uint32_t rect0[4],rect1[4];
++        memcpy(rect0,bytes+kRequestRect0,sizeof(rect0));memcpy(rect1,bytes+kRequestRect1,sizeof(rect1));
++        return asoft_placement(rect0,rect1,native_legacy_surface_width(surface),native_legacy_surface_height(surface),width,height,out) &&
++               !asoft_placement_is_full(*out,width,height);
++    }
++    // The composed frame: black where the surface is not, the surface's rows where the request puts them. nullptr: no memory.
++    IOBufferMemoryDescriptor *composePlaced(OSObject *surface,IOMemoryDescriptor *memory,const AsoftPlacement &at,uint32_t width,uint32_t height) {
++        const uint32_t bpp=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface))?8:4;
++        const uint64_t stride=uint64_t(width)*bpp,bytes=stride*height,from=native_legacy_surface_stride(surface),length=memory->getLength();
++        if(!asoft_placement_bounds(at,from,length,bpp))return nullptr;
++        const uint64_t started=nowUs();
++        placedNext^=1;
++        PlacedFrame &frame=placedFrames[placedNext&1];
++        bool cleared=false;
++        if(!frame.buffer || frame.bpp!=bpp || frame.buffer->getLength()!=bytes) {
++            OSSafeReleaseNULL(frame.buffer);
++            frame.buffer=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,vm_size_t(bytes),page_size);
++            if(!frame.buffer)return nullptr;
++            frame.bpp=bpp;cleared=true;
++            IOLog("asoft-placed: %s frame %ux%u, %llu bytes\n",external?"monitor":"panel",width,height,bytes);
++        } else cleared=memcmp(&frame.at,&at,sizeof(at))!=0;
++        uint8_t *out=static_cast<uint8_t *>(frame.buffer->getBytesNoCopy());
++        IOMemoryMap *map=placedMap(memory,length);
++        if(!map)return nullptr;
++        if(cleared){asoft_fill_black(out,bytes,bpp);frame.at=at;}
++        const uint8_t *in=reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
++        // The rows that are read are cleaned and invalidated first (the producer wrote them behind this view), as the copy
++        // path does with the whole surface.
++        const uint64_t begin=at.sy*from,end=begin+at.height*from;
++        flush_dcache64(addr64_t(in+begin),unsigned((end<length?end:length)-begin),false);
++        asoft_place_rows(out,stride,in,from,bpp,at);
++        // Cleaned to memory for the GPU or the host to read.
++        flush_dcache64(addr64_t(out+(cleared?0:at.dy*stride)),unsigned(cleared?bytes:at.height*stride),false);
++        __asm__ volatile("dsb sy" ::: "memory");
++        notePlacedTime(started);
++        return frame.buffer;
++    }
++    void notePlacedTime(uint64_t started) {
++        const uint64_t now=nowUs(),us=now-started;
++        ++placedFramesDone;placedUs+=us;if(us>placedMaxUs)placedMaxUs=us;
++        if(now-placedSince<10000000ULL)return;
++        if(placedSince)IOLog("asoft-placed: %s %llu frames composed since %llu ms ago: mean %llu us, max %llu us; %llu new mappings (%llu us in all)\n",
++                             external?"monitor":"panel",placedFramesDone,(now-placedSince)/1000,placedUs/placedFramesDone,placedMaxUs,
++                             placedMapped,placedMapUs);
++        placedSince=now;placedFramesDone=placedMapped=placedUs=placedMaxUs=placedMapUs=0;
++    }
++    // What a swap that is not a plain full frame asked for, once per change (the first 40): the mirroring's rectangles,
++    // options and sizes are read from here.
++    void notePlaced(const OriginalLegacySwapRequest *request,OSObject *surface,unsigned reason,uint32_t width,uint32_t height) {
++        if(placedLogged>=40)return;
++        auto bytes=reinterpret_cast<const unsigned char *>(request);
++        auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
++        const bool is=surface && surface->metaCast("IOSurface");
++        const uint32_t sw=is?uint32_t(native_legacy_surface_width(surface)):0,sh=is?uint32_t(native_legacy_surface_height(surface)):0;
++        const uint32_t now[10]={reason+1,word(kRequestRect0),word(kRequestRect0+4),word(kRequestRect0+8),word(kRequestRect0+12),
++                                word(kRequestRect1),word(kRequestRect1+4),word(kRequestRect1+8),word(kRequestRect1+12),sw<<16|sh};
++        if(!memcmp(now,placedSeen,sizeof(now)))return;
++        memcpy(placedSeen,now,sizeof(now));++placedLogged;
++        IOLog("asoft-placed: %s swap reason %u, display %ux%u, surface %ux%u fmt %#x stride %llu | masks %#x %#x %#x | "
++              "rect0 %u,%u %ux%u rect1 %u,%u %ux%u | options %#x %#x %#x dims %ux%u\n",
++              external?"monitor":"panel",reason,width,height,sw,sh,is?native_legacy_surface_format(surface):0u,
++              is?uint64_t(native_legacy_surface_stride(surface)):0ull,word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8),
++              now[1],now[2],now[3],now[4],now[5],now[6],now[7],now[8],
++              word(kRequestOptions),word(kRequestOptions+4),word(kRequestOptions+8),word(kRequestDims),word(kRequestDims+4));
++    }
+     static uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
+     unsigned validatedCount() const {unsigned n=0;for(auto entry: validated)if(entry)++n;return n;}
+     void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}
+@@ -251,7 +376,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
+     void startDirect() {
+         unsigned mode=0;PE_parse_boot_argn("sheng-dpu-scanout",&mode,sizeof(mode));
+-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
++        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary || external)return;
+         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+         if(memory)memory->release();
+@@ -274,7 +399,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(!directOn || directBoot || shownSlot<0 || !bootMapping || !shownStride)return;
+         IOMemoryDescriptor *source=directSlots[shownSlot].memory;
+         PE_Video video={};uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-        if(!source || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width || video.v_height!=height)return;
++        if(!source || consoleVideo(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width || video.v_height!=height)return;
+         uint8_t *out=reinterpret_cast<uint8_t *>(bootMapping->getVirtualAddress());
+         for(uint32_t y=0;y<height && uint64_t(y+1)*video.v_rowBytes<=bootMapping->getLength();++y)
+             if(source->readBytes(uint64_t(y)*shownStride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4)return;
+@@ -389,7 +514,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+     }
+     void startVsync() {
+-        unsigned hz=native_legacy_refresh_hz();
++        unsigned hz=external?60:native_legacy_refresh_hz();     // the monitor's rate (the panel's can be 120)
+         if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
+         IOWorkLoop *loop=getWorkLoop();
+         if(!loop)return;
+@@ -410,6 +535,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
+     }
+ public:
++    // The monitor: before init(), which buffer is its picture and what rate it runs at.
++    void makeExternal(uint64_t base,uint32_t width,uint32_t height,uint32_t hz) {external=true;extBase=base;extWidth=width;extHeight=height;extHz=hz;}
+     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
+     void gpuComplete(int status) {
+         struct Args {NativeLegacyDisplay *display;int status;} args={this,status};
+@@ -419,7 +546,7 @@ public:
+         };
+         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
+     }
+-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
++    void free() override {stopVsync();releasePlacedSources();for(auto &frame: placedFrames)OSSafeReleaseNULL(frame.buffer);if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+     void stop(IOService *provider) override {
+         stopVsync();
+         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
+@@ -440,7 +567,7 @@ public:
+     }
+     bool start(IOService *provider) override {
+         if(!startDisplay(provider))return false;
+-        publishOneLayer();
++        publishOneLayer();publishNoScaler();
+         startVsync();startDirect();return true;
+     }
+     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
+@@ -452,6 +579,18 @@ public:
+         if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
+         OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
+     }
++    // CoreAnimation reads the display's scaling range from IOMFBScalingLimits (AppleDisplay::update_display_limits). Without it the RGB
++    // range defaults to 1.0-2.0, and a mode smaller than the panel (a resolution chosen in Displays) is handed to the display to scale up:
++    // swaps whose source rectangle is not the panel, which validateSwap refuses, so the panel froze. This display has no scaler: a range of
++    // exactly 1 makes supports_scale_p fail for any other ratio, and the compositor scales into a full-panel frame itself.
++    void publishNoScaler() {
++        OSDictionary *limits=OSDictionary::withCapacity(4);
++        OSNumber *one=OSNumber::withNumber(1ULL,32);
++        if(limits && one && limits->setObject("RGBLayer_MinScaleFraction",one) && limits->setObject("RGBLayer_MaxScale",one) &&
++           limits->setObject("YUVLayer_MinScaleFraction",one) && limits->setObject("YUVLayer_MaxScale",one))
++            setProperty("IOMFBScalingLimits",limits);
++        OSSafeReleaseNULL(one);OSSafeReleaseNULL(limits);
++    }
+     bool startDisplay(IOService *provider) {
+         if(!IOMobileFramebufferLegacy::start(provider))return false;
+         if(!native_legacy_ring) {
+@@ -492,13 +631,30 @@ public:
+     void registerService(IOOptionBits options=0) override {
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
+         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
++        if(external){publishExternal();IOService::registerService(options);IOLog("oneios-display: the monitor's framebuffer %ux%u registered (external, %s)\n",extWidth,extHeight,
++                                 extConnected?"connected":"no monitor yet: macOS is told when one is plugged in");return;}
+         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only for a refresh rate above 60 Hz.
+         unsigned hz=native_legacy_refresh_hz();
+         if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+         IOService::registerService(options);native_legacy_registration_observed(this);
+     }
+-    bool isMainDisplay() override {return primary;}
++    // The family's hot plug state (its field at 7616, which set_hotPlug_state_gated writes and the digital out state returns): the monitor
++    // is plugged in. The offset is of the macOS 26B131 collection's family: the monitor exists on that guest only (OneiOSDisplay.cpp).
++    static constexpr unsigned kHotPlugState=7616;
++    // Whether a monitor is on the second display (xnuhost enables scanout 1 while one is; an older xnuhost has the display only with one).
++    // The second display is there from the start with a monitor or without, as an Apple silicon Mac's external display port is.
++    bool extConnected=true;
++    void publishExternal() {
++        asoft_external_display_publish(this,extWidth,extHeight,extHz);
++        extConnected=droidvm_virtio_display_external_connected();
++        const uint32_t connected=extConnected?1:0;
++        memcpy(reinterpret_cast<unsigned char *>(this)+kHotPlugState,&connected,sizeof(connected));
++#ifdef NATIVE_LEGACY_HOTPLUG_NOTIFY
++        nativeLegacyExternal()=this;
++#endif
++    }
++    bool isMainDisplay() override {return primary && !external;}
+     // The render server paces its display timer by the minimum refresh interval in IOMFBDisplayRefresh (int-209: no vsync client ever
+     // registered, frames came every 16.7 ms), and the generic slot 301 fixes it at 1/60 s. With a refresh rate above 60 Hz it reports the panel's
+     // own rate instead; the maximum interval and the step keep the original values. Words in 32.32 seconds, then their mach times.
+@@ -552,7 +708,7 @@ public:
+             PE_Video blank={};
+             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+             uint64_t blankLength=(uint64_t)bw*bh*4;
+-            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
++            if(consoleVideo(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+                blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
+                !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+@@ -570,6 +726,7 @@ public:
+             stat(8);note(8,-1,request);
+             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
+             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
++            if(external)droidvm_virtio_gpu_external_dirty();
+             finishTransfer(request);
+             return;
+         }
+@@ -580,10 +737,19 @@ public:
+         uint64_t length=(uint64_t)width*height*4;
+         uint64_t sourceStride=native_legacy_surface_stride(surface);
+         uint64_t allocation=native_legacy_surface_allocation(surface);
++        // A picture that leaves part of the display black is composed first: what goes on from here is the composed frame.
++        AsoftPlacement at;
++        const bool placed=memory && memory->metaCast("IOMemoryDescriptor") && placementOf(request,surface,width,height,&at);
++        if(placed) {
++            const uint32_t bpp=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface))?8:4;
++            IOBufferMemoryDescriptor *frame=composePlaced(surface,memory,at,width,height);
++            if(!frame){native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;}
++            memory=frame;sourceStride=uint64_t(width)*bpp;allocation=frame->getLength();
++        } else releasePlacedSources();          // the mirroring is over: its surfaces are let go
+         if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
+-           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
++           (!placed && (native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height)) ||
+            !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
+-           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
++           consoleVideo(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+            video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+            !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+@@ -595,8 +761,8 @@ public:
+         }
+         noteSurface(surface,memory);
+         const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));
+-        if(directOn && !half && !gpuBypass && latchRequest)stat(5);
+-        if(directOn && !half && !gpuBypass && !latchRequest) {
++        if(directOn && !half && !placed && !gpuBypass && latchRequest)stat(5);
++        if(directOn && !half && !placed && !gpuBypass && !latchRequest) {
+             if(!gpuWrote(request)) {transferred=true;return;}
+             const int slot=directSlot(surface,memory);
+             if(slot>=0) {
+@@ -612,7 +778,8 @@ public:
+         }
+         directToBoot();
+         stat(7);note(7,-1,request);
+-        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!gpuBypass && (external?droidvm_virtio_gpu_offer_external(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)
++                                  :native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888))) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);
+             shadowValid=false;gpuRequest=request;gpuLength=length;transferred=true;
+@@ -644,6 +811,7 @@ public:
+             __asm__ volatile("dsb sy" ::: "memory");
+             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;
++            if(external)droidvm_virtio_gpu_external_dirty();
+             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+             finishTransfer(request);
+             return;
+@@ -695,6 +863,7 @@ public:
+         __asm__ volatile("dsb sy" ::: "memory");
+         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
+         OSSafeReleaseNULL(source);transferred=true;
++        if(external)droidvm_virtio_gpu_external_dirty();
+         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+         finishTransfer(request);
+     }
+@@ -796,6 +965,19 @@ public:
+                             native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_stride(surface),
+                             native_legacy_surface_allocation(surface),memory?memory->getLength():0);
+                     }
++                } else {
++                    // Not the whole display: the picture placed on part of it (mirroring), composed in kickOnce. No scaling
++                    // (publishNoScaler).
++                    AsoftPlacement at;
++                    if(width && height && placementOf(request,surface,width,height,&at)) {
++                        reason=4;
++                        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
++                        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
++                        if(memory && memory->metaCast("IOMemoryDescriptor") && nativeScanoutFormat(format,planes) &&
++                           asoft_placement_bounds(at,native_legacy_surface_stride(surface),memory->getLength(),nativeHalf(format,planes)?8:4)) {
++                            reason=6;accepted=true;
++                        }
++                    }
+                 }
+             }
+         }
+@@ -809,6 +991,9 @@ public:
+                 reason=5;accepted=true;
+             }
+         }
++        if(request && enabled==1 && surface && (reason==6 || !accepted)) {
++            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);notePlaced(request,surface,reason,width,height);
++        }
+         if(accepted){addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+         else removeValidated(request);
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
+@@ -825,6 +1010,72 @@ public:
+         if(!data || data->getLength()!=sizeof(*pitch))return kIOReturnBadArgument;
+         memcpy(pitch,data->getBytesNoCopy(),sizeof(*pitch));return kIOReturnSuccess;
+     }
++#ifdef NATIVE_LEGACY_SWAP_COLOR_MATRIX
++    // Selector 69 (IOMobileFramebufferSwapSetColorMatrix, the render server's accessibility matrix) reaches this slot; the
++    // family's own body only answers unsupported. QuartzCore's needs_update asks for another update while that matrix is
++    // not applied, so with that answer a still macOS desktop was redrawn at the panel rate (the heat, 2026-12-10). This
++    // scanout has no colour stage: the identity matrix is what it shows anyway and is applied; any other one (a colour
++    // filter) stays unsupported. The matrix: 15 signed 32.32 values, an offset before (3), the 3x3 matrix by rows, an
++    // offset after (3); no matrix is the identity.
++    IOReturn swapSetColorMatrix(const void *matrix,uint32_t function,uint32_t flags) override {
++        if(!matrix)return kIOReturnSuccess;
++        int64_t value[15];memcpy(value,matrix,sizeof(value));
++        constexpr int64_t one=int64_t(1)<<32,near=one>>10;
++        for(unsigned i=0;i<15;i++) {
++            const int64_t want=(i==3 || i==7 || i==11)?one:0,diff=value[i]-want;
++            if(diff>near || diff<-near) {
++                static unsigned told;
++                if(told++<4)IOLog("oneios-display: colour matrix (function %u, flags 0x%x) not applied: value %u is not the identity's\n",function,flags,i);
++                return kIOReturnUnsupported;
++            }
++        }
++        return kIOReturnSuccess;
++    }
++#endif
++#ifdef NATIVE_LEGACY_HOTPLUG_NOTIFY
++    // Slot 315 add_notification (user client selector 72, set_notify). QuartzCore learns that a display is connected only
++    // from a hot plug notification: IOMFBServer::hotplug_callback stores the state, and update_digital_modes offers no mode
++    // while it is 0, so SkyLight leaves the display out, and CoreAnimation blanks it and powers it off. Apple's display drivers
++    // call hotPlug_notify when the link comes up. The monitor here is up before WindowServer registers, so no notification
++    // ever reached it (2026-12-10: colour bars, then black, Displays listed the built-in display only). A client that
++    // registers for hot plug (type 0) on the monitor is told now that it is connected.
++    IOReturn addNotification(uint32_t type,void *request,void *args) override {
++        const IOReturn status=IOMobileFramebufferLegacy::addNotification(type,request,args);
++        if(status==kIOReturnSuccess && type==0 && external && extConnected) {
++            static unsigned told;
++            if(told++<8)IOLog("asoft-display: the monitor's hot plug: a client registered, told it is connected\n");
++            hotPlugNotify(1);
++        }
++        return status;
++    }
++    // The monitor's framebuffer, for the display event (native_legacy_external_hotplug below).
++    static NativeLegacyDisplay *&nativeLegacyExternal() {static NativeLegacyDisplay *display;return display;}
++    // A monitor plugged into the second display or pulled while macOS runs (xnuhost's display event, DroidVMVirtioGpuDisplay.cpp):
++    // hotPlug_notify tells every registered client, as Apple's display drivers do when the link comes up or goes down. QuartzCore
++    // then adds the display (its modes) or takes it away.
++    void setExternalConnected(bool connected) {
++        if(!external || connected==extConnected)return;
++        extConnected=connected;
++        IOLog("asoft-display: the monitor's hot plug: %s\n",connected?"plugged in, macOS told":"pulled, macOS told");
++        hotPlugNotify(connected?1:0);
++    }
++#endif
++#ifdef NATIVE_LEGACY_DIGITAL_OUT_MODE
++    // Slot 291 set_digital_out_mode (user client selector 23, IOMobileFramebufferSetDigitalOutMode). After a hot plug WindowServer sets
++    // the monitor's mode with it (IOMFBDisplay::update_framebuffer_locked), naming one of the timing elements and one of the colour
++    // elements the framebuffer publishes (OneiOSDisplay.cpp: timing 1000, colour 100). The family's own method answers
++    // kIOReturnUnsupported, and on a failure QuartzCore empties the display's mode set: SkyLight left the monitor out (Displays listed
++    // Built-in only) and CoreAnimation blanked it and powered it off (2026-12-10, plugged in while macOS ran). The monitor's frame is
++    // that one mode already, so the request is taken; the IDs are logged.
++    IOReturn setDigitalOutMode(uint32_t first,uint32_t second) override {
++        if(!external)return kIOReturnUnsupported;      // the family's own answer, for the panel
++        static unsigned logged;
++        const bool published=((first==1000 || first==1001) && second==100) || (first==100 && (second==1000 || second==1001));
++        if(logged++<16)IOLog("asoft-display: the monitor's mode set: %u, %u (%s): taken\n",first,second,
++                              published?"the mode it publishes":"not the IDs it publishes");
++        return kIOReturnSuccess;
++    }
++#endif
+     // Selector 74 enumerates optional frame-info trace keys, not display
+     // modes. This backend implements no trace-key subscription contract.
+     IOReturn supportedFrameInfo(uint32_t,uint32_t *count,char *key,uint32_t *mask) override {
+@@ -832,6 +1083,7 @@ public:
+         *count=0;*mask=0;bzero(key,64);return kIOReturnUnsupported;
+     }
+     IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
++        if(external){static unsigned seen;if(seen++<16)IOLog("oneios-display: the monitor's framebuffer: a user client (type %u) is asked for\n",(unsigned)type);}
+         native_legacy_client_enter(task,type);
+         IOReturn status=IOMobileFramebufferLegacy::newUserClient(task,security,type,client);
+         native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);return status;
+@@ -841,7 +1093,7 @@ public:
+         PE_parse_boot_argn("offline-legacy-gop",&enabled,sizeof(enabled));
+         if(enabled!=1)return false;
+         PE_Video video={};IOService *provider=getProvider();
+-        if(!provider || PE_current_console(&video) || !video.v_baseAddr ||
++        if(!provider || consoleVideo(&video) || !video.v_baseAddr ||
+            !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||
+            video.v_width>16384 || video.v_height>16384 || video.v_rowBytes<video.v_width*4 ||
+            video.v_rowBytes>UINT64_MAX/video.v_height)return false;
+@@ -854,8 +1106,8 @@ public:
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+             valid=width==video.v_width && height==video.v_height;
+             if(valid) {
+-                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
+-                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
++                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=external||video.v_display==1;
++                valid=external||native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+ #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
+                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
+                 if(valid)valid=installDefaultSurface(width,height);
+@@ -871,4 +1123,16 @@ public:
+ OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
+ extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->snapshot();}
+ IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
++#ifdef NATIVE_LEGACY_HOTPLUG_NOTIFY
++extern "C" void native_legacy_external_hotplug(bool connected);
++void native_legacy_external_hotplug(bool connected) {
++    if(NativeLegacyDisplay *display=NativeLegacyDisplay::nativeLegacyExternal())display->setExternalConnected(connected);
++}
++#endif
++extern "C" IOService *native_legacy_external_allocate(uint64_t base,uint32_t width,uint32_t height,uint32_t hz);
++IOService *native_legacy_external_allocate(uint64_t base,uint32_t width,uint32_t height,uint32_t hz) {
++    NativeLegacyDisplay *display=new NativeLegacyDisplay;
++    if(display)display->makeExternal(base,width,height,hz);
++    return display;
++}
+ extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}

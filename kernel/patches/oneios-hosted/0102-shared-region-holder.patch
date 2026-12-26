@@ -1,0 +1,330 @@
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+--- a/osfmk/vm/vm_shared_region.c	2026-12-02 16:15:39.247558903 +0300
++++ b/osfmk/vm/vm_shared_region.c	2026-12-02 16:15:39.251558900 +0300
+@@ -228,12 +228,196 @@
+ 	return shared_region;
+ }
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted 0078: who holds a shared region's sr_mapping_in_progress (taken by vm_shared_region_acquire for an
++ * auth remap or a map file), and who waits for it. A process whose dyld asks shared_region_check_np while a holder
++ * never gives it back sleeps uninterruptibly in vm_shared_region_start_address forever (macOS 26B131 on the S25: every
++ * service and app launched after about +85 s). Boot arguments:
++ *   asoft-srlog=1         a line at each take ("asoft-sr: take"), give back (with the time held) and at a thread's
++ *                          first wait for a held region ("wait", naming the holder); the first time a waiter finds a
++ *                          holder holding for asoft-srlog-dump seconds or more, the holder's kernel stack (once per
++ *                          holder, hosted_machine.c's hosted_sr_dump_threads)
++ *   asoft-srlog=2         the same, and with that holder stack every thread in an uninterruptible wait; also at
++ *                          each oneios-ubt report
++ *   asoft-srlog-dump=S    (default 10)
++ *   asoft-srlog-max=N     at most N take/give/wait lines (default 3000); the table is kept beyond that
++ * Off without asoft-srlog. Kernel addresses are link addresses (the running ones minus vm_kernel_slide).
++ */
++#include <pexpert/pexpert.h>
++extern int proc_selfpid(void);
++extern const char *proc_best_name(struct proc *p);
++extern void hosted_sr_dump_threads(thread_t holder, bool all_uninterruptible);
++
++#define HOSTED_SR_HOLDERS 16
++struct hosted_sr_holder {
++	vm_shared_region_t sr;
++	thread_t           thread;
++	uint64_t           caller;      /* link address of the return address in vm_shared_region_acquire */
++	uint64_t           since;       /* mach_absolute_time() at the take */
++	int                pid;
++	bool               dumped;
++	char               name[24];
++};
++static struct hosted_sr_holder hosted_sr_holders[HOSTED_SR_HOLDERS];   /* under vm_shared_region_lock */
++static uint32_t hosted_srlog = UINT32_MAX, hosted_srlog_dump = 10, hosted_srlog_max = 3000, hosted_srlog_lines;
++
++static uint32_t
++hosted_srlog_mode(void)
++{
++	if (hosted_srlog == UINT32_MAX) {
++		uint32_t mode = 0;
++		(void)PE_parse_boot_argn("asoft-srlog-dump", &hosted_srlog_dump, sizeof(hosted_srlog_dump));
++		(void)PE_parse_boot_argn("asoft-srlog-max", &hosted_srlog_max, sizeof(hosted_srlog_max));
++		(void)PE_parse_boot_argn("asoft-srlog", &mode, sizeof(mode));
++		hosted_srlog = mode;
++	}
++	return hosted_srlog;
++}
++
++static bool
++hosted_srlog_line(void)
++{
++	return hosted_srlog_lines++ < hosted_srlog_max;
++}
++
++static uint64_t
++hosted_sr_ms(uint64_t since)
++{
++	uint64_t nano = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - since, &nano);
++	return nano / NSEC_PER_MSEC;
++}
++
++static const char *
++hosted_sr_self(int *pid)
++{
++	struct proc *p = (struct proc *)get_bsdtask_info(current_task());
++	*pid = p != NULL ? proc_selfpid() : 0;
++	return p != NULL ? proc_best_name(p) : "kernel";
++}
++
++static struct hosted_sr_holder *
++hosted_sr_slot(vm_shared_region_t sr)
++{
++	for (int i = 0; i < HOSTED_SR_HOLDERS; i++) {
++		if (hosted_sr_holders[i].sr == sr) {
++			return &hosted_sr_holders[i];
++		}
++	}
++	return NULL;
++}
++
++/* Under vm_shared_region_lock, right after this thread made itself the holder. */
++static void
++hosted_sr_take(vm_shared_region_t sr, void *caller)
++{
++	extern vm_offset_t vm_kernel_slide;
++	struct hosted_sr_holder *h;
++	int pid;
++	const char *name;
++
++	if (hosted_srlog_mode() == 0) {
++		return;
++	}
++	name = hosted_sr_self(&pid);
++	h = hosted_sr_slot(sr);
++	if (h == NULL) {
++		h = hosted_sr_slot(NULL);
++	}
++	if (h == NULL) {
++		if (hosted_srlog_line()) {
++			printf("asoft-sr: take %p by pid %d (%s): holder table full\n", sr, pid, name);
++		}
++		return;
++	}
++	*h = (struct hosted_sr_holder){ .sr = sr, .thread = current_thread(), .since = mach_absolute_time(), .pid = pid,
++		                        .caller = (uint64_t)((uintptr_t)ptrauth_strip(caller, ptrauth_key_return_address) - vm_kernel_slide) };
++	strlcpy(h->name, name, sizeof(h->name));
++	if (hosted_srlog_line()) {
++		printf("asoft-sr: take %p (ev %p) by pid %d (%s) thread %p from %llx\n", sr, &sr->sr_mapping_in_progress, pid,
++		    name, current_thread(), (unsigned long long)h->caller);
++	}
++}
++
++/* Under vm_shared_region_lock, as the holder gives it back. */
++static void
++hosted_sr_give(vm_shared_region_t sr)
++{
++	struct hosted_sr_holder *h;
++
++	if (hosted_srlog_mode() == 0 || (h = hosted_sr_slot(sr)) == NULL) {
++		return;
++	}
++	if (hosted_srlog_line()) {
++		printf("asoft-sr: give %p by pid %d (%s) after %llu ms\n", sr, h->pid, h->name, (unsigned long long)hosted_sr_ms(h->since));
++	}
++	h->sr = NULL;
++}
++
++/*
++ * Under vm_shared_region_lock, before a wait for sr_mapping_in_progress (WHERE: the function). One line per wait,
++ * naming the holder; the first time the holder has held for asoft-srlog-dump seconds, the lock is dropped for its
++ * kernel stack and true comes back: the caller looks at sr_mapping_in_progress again.
++ */
++static bool
++hosted_sr_waiting(vm_shared_region_t sr, const char *where, bool *noted)
++{
++	struct hosted_sr_holder *h;
++	thread_t holder;
++	uint64_t held;
++	uint32_t mode = hosted_srlog_mode();
++	int pid;
++	const char *name;
++
++	if (mode == 0 || *noted) {
++		return false;
++	}
++	*noted = true;
++	name = hosted_sr_self(&pid);
++	h = hosted_sr_slot(sr);
++	if (h == NULL) {
++		if (hosted_srlog_line()) {
++			printf("asoft-sr: wait %p (%s) by pid %d (%s) thread %p, holder %p not in the table\n", sr, where, pid, name,
++			    current_thread(), sr->sr_mapping_in_progress);
++		}
++		return false;
++	}
++	held = hosted_sr_ms(h->since);
++	if (hosted_srlog_line()) {
++		printf("asoft-sr: wait %p (%s) by pid %d (%s) thread %p for pid %d (%s) thread %p from %llx, held %llu ms\n", sr,
++		    where, pid, name, current_thread(), h->pid, h->name, h->thread, (unsigned long long)h->caller,
++		    (unsigned long long)held);
++	}
++	if (h->dumped || held < (uint64_t)hosted_srlog_dump * 1000) {
++		return false;
++	}
++	h->dumped = true;
++	holder = h->thread;
++	vm_shared_region_unlock();
++	hosted_sr_dump_threads(holder, mode >= 2);
++	vm_shared_region_lock();
++	return true;
++}
++#endif /* XNU_HOSTED */
++
++#if XNU_HOSTED
++__attribute__((noinline))       /* 0078: its return address names the caller (auth remap or map file) */
++#endif
+ static void
+ vm_shared_region_acquire(vm_shared_region_t shared_region)
+ {
+ 	vm_shared_region_lock();
+ 	assert(shared_region->sr_ref_count > 0);
++#if XNU_HOSTED
++	bool hosted_noted = false;
++#endif
+ 	while (shared_region->sr_mapping_in_progress != NULL) {
++#if XNU_HOSTED
++		if (hosted_sr_waiting(shared_region, "acquire", &hosted_noted)) {
++			continue;
++		}
++#endif
+ 		/* wait for our turn... */
+ 		vm_shared_region_sleep(&shared_region->sr_mapping_in_progress,
+ 		    THREAD_UNINT);
+@@ -243,6 +427,9 @@
+ 
+ 	/* let others know to wait while we're working in this shared region */
+ 	shared_region->sr_mapping_in_progress = current_thread();
++#if XNU_HOSTED
++	hosted_sr_take(shared_region, __builtin_return_address(0));
++#endif
+ 	vm_shared_region_unlock();
+ }
+ 
+@@ -252,6 +439,9 @@
+ 	vm_shared_region_lock();
+ 	assert(shared_region->sr_mapping_in_progress == current_thread());
+ 	shared_region->sr_mapping_in_progress = THREAD_NULL;
++#if XNU_HOSTED
++	hosted_sr_give(shared_region);
++#endif
+ 	vm_shared_region_wakeup((event_t) &shared_region->sr_mapping_in_progress);
+ 	vm_shared_region_unlock();
+ }
+@@ -1069,7 +1259,15 @@
+ 	 * in this shared region right when we're looking at it.
+ 	 * We want a consistent view of the map...
+ 	 */
++#if XNU_HOSTED
++	bool hosted_noted = false;
++#endif
+ 	while (shared_region->sr_mapping_in_progress != NULL) {
++#if XNU_HOSTED
++		if (hosted_sr_waiting(shared_region, "start_address", &hosted_noted)) {
++			continue;
++		}
++#endif
+ 		/* wait for our turn... */
+ 		vm_shared_region_sleep(&shared_region->sr_mapping_in_progress,
+ 		    THREAD_UNINT);
+diff --git a/osfmk/arm64/hosted/hosted_machine.c b/osfmk/arm64/hosted/hosted_machine.c
+--- a/osfmk/arm64/hosted/hosted_machine.c	2026-12-02 16:15:39.255558899 +0300
++++ b/osfmk/arm64/hosted/hosted_machine.c	2026-12-02 16:15:39.255558899 +0300
+@@ -658,6 +658,13 @@
+ 		hosted_ubt_reports++;
+ 		printf("oneios-ubt: report %u at +%llu s\n", hosted_ubt_reports, (unsigned long long)(nano / NSEC_PER_SEC));
+ 	}
++	{       /* 0078: with asoft-srlog=2, every thread in an uninterruptible wait and its kernel stack, at each report */
++		extern void hosted_sr_dump_threads(thread_t holder, bool all_uninterruptible);
++		uint32_t srlog = 0;
++		if (PE_parse_boot_argn("asoft-srlog", &srlog, sizeof(srlog)) && srlog >= 2) {
++			hosted_sr_dump_threads(THREAD_NULL, true);
++		}
++	}
+ 	printf("oneios-ubt: %u thread(s) of %s\n", count, hosted_ubt_names);
+ 	for (unsigned i = 0; i < count; i++) {
+ 		struct hosted_ubt *u = &hosted_ubt_found[i];
+@@ -895,3 +902,76 @@
+ 	return off != 0;
+ }
+ #endif /* XNU_HOSTED */
++
++#if XNU_HOSTED
++/*
++ * 0078 (vm_shared_region.c's asoft-srlog): a thread's process, scheduler state (1 wait, 4 runnable, 8
++ * uninterruptible), wait event, continuation and kernel stack as link addresses (as hosted_dump_blocked_threads),
++ * ten frames a line ("asoft-sr:  ... kstack"). hosted_sr_dump_threads: the holder of a shared region (THREAD_NULL:
++ * none) and, with ALL_UNINTERRUPTIBLE, every thread in an uninterruptible wait. Under tasks_threads_lock, so a holder
++ * that has gone is reported as gone instead of read.
++ */
++#define HOSTED_SR_FRAMES 30
++static void
++hosted_sr_print_thread(thread_t t, const char *what)
++{
++	extern vm_offset_t vm_kernel_slide;
++	void *bsd = t->t_tro != NULL ? get_bsdtask_info(get_threadtask(t)) : NULL;
++	uint64_t frames[HOSTED_SR_FRAMES];
++	int n = 0;
++
++	printf("asoft-sr: %s thread %p pid %d (%s) state 0x%x ev %p cont %llx\n", what, t,
++	    bsd != NULL ? proc_pid((struct proc *)bsd) : 0, bsd != NULL ? proc_best_name((struct proc *)bsd) : "kernel",
++	    t->state, (void *)(uintptr_t)t->wait_event,
++	    t->continuation ? (unsigned long long)((uintptr_t)ptrauth_strip((void *)t->continuation, ptrauth_key_function_pointer) - vm_kernel_slide) : 0ULL);
++	if (t == current_thread() || t->kernel_stack == 0 || t->continuation != NULL) {
++		return;
++	}
++	thread_kernel_state_t ks = thread_get_kernel_state(t);
++	uint64_t fp = ks->machine.ss.fp, lr = ks->machine.ss.lr;
++	while (n < HOSTED_SR_FRAMES) {
++		frames[n++] = (uint64_t)((uintptr_t)ptrauth_strip((void *)lr, ptrauth_key_return_address) - vm_kernel_slide);
++		if (fp < t->kernel_stack || fp >= t->kernel_stack + KERNEL_STACK_SIZE - 16) {
++			break;
++		}
++		lr = ((uint64_t *)fp)[1];
++		fp = ((uint64_t *)fp)[0];
++	}
++	for (int at = 0; at < n; at += 10) {
++		char line[200];
++		size_t used = 0;
++		line[0] = 0;
++		for (int i = at; i < n && i < at + 10; i++) {
++			used += (size_t)snprintf(line + used, sizeof(line) - used, " %llx", (unsigned long long)frames[i]);
++		}
++		printf("asoft-sr:  %s %p kstack%s\n", what, t, line);
++	}
++}
++
++void hosted_sr_dump_threads(thread_t holder, bool all_uninterruptible);
++void
++hosted_sr_dump_threads(thread_t holder, bool all_uninterruptible)
++{
++	thread_t t;
++	bool found = false;
++	unsigned others = 0;
++
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&threads, t, thread_t, threads) {
++		if (holder != THREAD_NULL && t == holder) {
++			hosted_sr_print_thread(t, "holder");
++			found = true;
++		} else if (all_uninterruptible && t != current_thread() && (t->state & (TH_WAIT | TH_UNINT)) == (TH_WAIT | TH_UNINT)) {
++			hosted_sr_print_thread(t, "uninterruptible");
++			others++;
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	if (holder != THREAD_NULL && !found) {
++		printf("asoft-sr: holder thread %p is gone\n", holder);
++	}
++	if (all_uninterruptible) {
++		printf("asoft-sr: %u thread(s) in an uninterruptible wait\n", others);
++	}
++}
++#endif /* XNU_HOSTED */

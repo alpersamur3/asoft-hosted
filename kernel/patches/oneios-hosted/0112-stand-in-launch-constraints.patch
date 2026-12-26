@@ -1,0 +1,45 @@
+OneiOS hosted 0088: the deny-exec stand-in skips AMFI's launch constraints hook.
+
+The stand-in (unixnu-absentd, owner trust) runs in a denied daemon's place as its launchd job, launch type 1, and AMFI
+killed it with "Launch Constraint Violation ... c[8]p[1]m[1]e[6]": an owner trust cache category is not the platform
+one. Only the exec that exec_activate_image redirected to the stand-in (IMGPF_ASOFT_STAND_IN) skips the hook; its
+signature and trust cache entry are checked as before, and every other exec is unchanged.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3056,6 +3056,7 @@
+ 	/* A daemon on the deny-exec list runs as its stand-in when the board has one (native_exec_stand_in below). */
+ 	if (!stood_in && native_exec_denied(imgp->ip_vp) && native_exec_stand_in_present(imgp->ip_vfs_context)) {
+ 		stood_in = 1;
++		imgp->ip_flags |= IMGPF_ASOFT_STAND_IN;        /* OneiOS hosted 0088: see process_signature */
+ 		nameidone(ndp);
+ 		vnode_put(imgp->ip_vp);
+ 		imgp->ip_vp = NULL;     /* already put */
+@@ -11806,6 +11807,17 @@
+ 
+ 	/* call the launch constraints hook */
+ 	os_reason_t launch_constraint_reason;
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted 0088: the deny-exec stand-in (exec_activate_image swapped it in for a daemon that cannot run here)
++	 * runs as that daemon's launchd job, launch type 1, and its owner trust cache category is not the platform one, so
++	 * AMFI refused it: "Launch Constraint Violation ... c[8]p[1]m[1]e[6] ... unixnu-absentd, launch type 1" (PC
++	 * 2026-12-04). That one exec skips the hook; its signature and trust cache entry were checked above as for any.
++	 */
++	if (imgp->ip_flags & IMGPF_ASOFT_STAND_IN) {
++		printf("asoft-standin: pid %d: launch constraints not evaluated (deny-exec stand-in)\n", proc_getpid(p));
++	} else
++#endif /* XNU_HOSTED */
+ 	if ((error = mac_proc_check_launch_constraints(p, imgp, &launch_constraint_reason)) != 0) {
+ 		signature_failure_reason = launch_constraint_reason;
+ 		goto done;
+--- a/bsd/sys/imgact.h
++++ b/bsd/sys/imgact.h
+@@ -157,6 +157,7 @@
+ #define IMGPF_PLUGIN_HOST_DISABLE_A_KEYS  0x00002000     /* process hosts plugins, disable ptr auth A keys */
+ #define IMGPF_HW_TPRO           0x00004000      /* HW support for read-only/read-write trusted paths  */
+ #define IMGPF_HARDENED_HEAP     0x00008000      /* enable hardened-heap for the process */
++#define IMGPF_ASOFT_STAND_IN   0x04000000      /* OneiOS hosted 0088: the deny-exec stand-in runs in a daemon's place */
+ #define IMGPF_ROSETTA           0x10000000      /* load rosetta runtime */
+ #define IMGPF_ALT_ROSETTA       0x20000000      /* load alternative rosetta runtime */
+ #define IMGPF_NOJOP             0x80000000

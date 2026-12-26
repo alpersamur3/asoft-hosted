@@ -1,0 +1,212 @@
+diff --git a/osfmk/arm64/hosted/hosted.h b/osfmk/arm64/hosted/hosted.h
+index 6448da5..c48ef2b 100644
+--- a/osfmk/arm64/hosted/hosted.h
++++ b/osfmk/arm64/hosted/hosted.h
+@@ -176,6 +176,7 @@ extern unsigned hosted_check_audit(struct pmap *pmap, const char *why);
+ extern uint32_t hosted_text_fix_page(unsigned int page, const void *object, uint64_t offset);
+ extern const void *hosted_text_original(unsigned int page, const void *object, uint64_t offset, const void *kaddr);
+ extern void hosted_text_original_done(void);
++extern void hosted_text_page_moved(unsigned int from, unsigned int to);       /* vm_page_relocate: the record follows the copy */
+ 
+ /* hosted_user.c: user mode (hosted_thread_exception_return is in hosted_asm.s) */
+ struct thread;
+diff --git a/osfmk/arm64/hosted/hosted_text.c b/osfmk/arm64/hosted/hosted_text.c
+index 2e5ccc6..8a3f792 100644
+--- a/osfmk/arm64/hosted/hosted_text.c
++++ b/osfmk/arm64/hosted/hosted_text.c
+@@ -22,6 +22,14 @@
+  *
+  * A record is found by physical page number. Records of pages that were freed stay until the page number
+  * is fixed again; a stale one cannot match, because a page read in again has its original words.
++ *
++ * A page can also change its frame while it stays in its object: vm_page_relocate copies a page in use to
++ * another frame when the VM wants its frame (physically contiguous memory, kmem_alloc_contig). The copy
++ * carries the fixups, so the record must go with it (hosted_text_page_moved): left behind, the copy had no
++ * record, its next execute fault fixed it a second time and a TSD read became `mov xN, #0` (backboardd's
++ * null + 0x20 in _dispatch_runloop_root_queue_create_4CF once the reims kext asked for contiguous chunks),
++ * and its next validation failed. vm_page_relocate holds the page queues' spin lock, so the table's links
++ * have a spin lock of their own; the mutex still orders the fixups and the scratch page.
+  */
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+@@ -59,13 +67,47 @@ struct hosted_text_record {
+ 
+ static LCK_GRP_DECLARE(hosted_text_grp, "hosted_text");
+ static LCK_MTX_DECLARE(hosted_text_lock, &hosted_text_grp);
++/* The table's links and hosted_text_dead. A leaf: nothing else is taken, nothing is allocated or freed under it. */
++static LCK_SPIN_DECLARE(hosted_text_table_lock, &hosted_text_grp);
+ static struct hosted_text_record *hosted_text_table[HOSTED_TEXT_BUCKETS];
++/* Records a move made stale (hosted_text_page_moved), freed by the next fix out of the spin lock. */
++static struct hosted_text_record *hosted_text_dead;
++static uint64_t hosted_text_moved_said;
++static unsigned int hosted_text_moved_last_from, hosted_text_moved_last_to;
+ static uint32_t hosted_text_scratch[HOSTED_TEXT_WORDS_MAX] __attribute__((aligned(16)));
+ 
+ struct hosted_text_stats {
+-	uint64_t pages_fixed, pages_clean, words_fixed, already_fixed, originals, no_record_memory;
++	uint64_t pages_fixed, pages_clean, words_fixed, already_fixed, originals, no_record_memory, moved, moved_stale;
+ } hosted_text_stats;
+ 
++static void
++hosted_text_free(struct hosted_text_record *record)
++{
++	kfree_data(record, sizeof(*record) + record->count * sizeof(record->sites[0]));
++}
++
++/* Frees what moves made stale and says how many records moved. The mutex held, not the spin lock. */
++static void
++hosted_text_reap(void)
++{
++	lck_spin_lock(&hosted_text_table_lock);
++	struct hosted_text_record *dead = hosted_text_dead;
++	hosted_text_dead = NULL;
++	const uint64_t moved = hosted_text_stats.moved;
++	const unsigned int from = hosted_text_moved_last_from, to = hosted_text_moved_last_to;
++	lck_spin_unlock(&hosted_text_table_lock);
++	while (dead != NULL) {
++		struct hosted_text_record *next = dead->next;
++		hosted_text_free(dead);
++		dead = next;
++	}
++	if (moved != 0 && (moved & (moved - 1)) == 0 && moved != hosted_text_moved_said) {
++		hosted_text_moved_said = moved;
++		printf("hosted text: %llu fixed page(s) moved to another frame with their record (the last 0x%x -> 0x%x)\n",
++		    moved, from, to);
++	}
++}
++
+ static struct hosted_text_record **
+ hosted_text_slot(ppnum_t page)
+ {
+@@ -77,7 +119,7 @@ hosted_text_slot(ppnum_t page)
+ 	return slot;
+ }
+ 
+-/* The page's record if it is this page's and the page holds what the fixup left. Lock held. */
++/* The page's record if it is this page's and the page holds what the fixup left. The spin lock held. */
+ static struct hosted_text_record *
+ hosted_text_fixed_record(ppnum_t page, const void *object, uint64_t offset, const uint32_t *words)
+ {
+@@ -105,7 +147,11 @@ hosted_text_fix_page(ppnum_t page, const void *object, uint64_t offset)
+ 	uint32_t  changed = 0;
+ 
+ 	lck_mtx_lock(&hosted_text_lock);
+-	if (hosted_text_fixed_record(page, object, offset, words) != NULL) {
++	hosted_text_reap();
++	lck_spin_lock(&hosted_text_table_lock);
++	const bool fixed = hosted_text_fixed_record(page, object, offset, words) != NULL;
++	lck_spin_unlock(&hosted_text_table_lock);
++	if (fixed) {
+ 		hosted_text_stats.already_fixed++;
+ 		lck_mtx_unlock(&hosted_text_lock);
+ 		return 0;
+@@ -117,10 +163,7 @@ hosted_text_fix_page(ppnum_t page, const void *object, uint64_t offset)
+ 		}
+ 	}
+ 	struct hosted_text_record *record = kalloc_data(sizeof(*record) + changed * sizeof(record->sites[0]), Z_WAITOK);
+-	struct hosted_text_record **slot = hosted_text_slot(page);
+-	struct hosted_text_record *old = *slot;
+ 	if (record != NULL) {
+-		record->next = old != NULL ? old->next : NULL;
+ 		record->page = page;
+ 		record->count = changed;
+ 		record->object = object;
+@@ -131,6 +174,12 @@ hosted_text_fix_page(ppnum_t page, const void *object, uint64_t offset)
+ 					                                        .original = hosted_text_scratch[i], .fixed = words[i] };
+ 			}
+ 		}
++	}
++	lck_spin_lock(&hosted_text_table_lock);
++	struct hosted_text_record **slot = hosted_text_slot(page);
++	struct hosted_text_record *old = *slot;
++	if (record != NULL) {
++		record->next = old != NULL ? old->next : NULL;
+ 		*slot = record;
+ 	} else {
+ 		/* No record: the page is right to run, but its next validation will not know its original. */
+@@ -139,8 +188,9 @@ hosted_text_fix_page(ppnum_t page, const void *object, uint64_t offset)
+ 			*slot = old->next;
+ 		}
+ 	}
++	lck_spin_unlock(&hosted_text_table_lock);
+ 	if (old != NULL) {
+-		kfree_data(old, sizeof(*old) + old->count * sizeof(old->sites[0]));
++		hosted_text_free(old);
+ 	}
+ 	if (changed != 0) {
+ 		hosted_text_stats.pages_fixed++;
+@@ -161,8 +211,10 @@ const void *
+ hosted_text_original(ppnum_t page, const void *object, uint64_t offset, const void *kaddr)
+ {
+ 	lck_mtx_lock(&hosted_text_lock);
++	lck_spin_lock(&hosted_text_table_lock);
+ 	struct hosted_text_record *record = hosted_text_fixed_record(page, object, offset, kaddr);
+ 	if (record == NULL || record->count == 0) {
++		lck_spin_unlock(&hosted_text_table_lock);
+ 		lck_mtx_unlock(&hosted_text_lock);
+ 		return NULL;
+ 	}
+@@ -170,10 +222,43 @@ hosted_text_original(ppnum_t page, const void *object, uint64_t offset, const vo
+ 	for (uint32_t i = 0; i < record->count; i++) {
+ 		hosted_text_scratch[record->sites[i].index] = record->sites[i].original;
+ 	}
++	lck_spin_unlock(&hosted_text_table_lock);
+ 	hosted_text_stats.originals++;
+ 	return hosted_text_scratch;
+ }
+ 
++/*
++ * vm_page_relocate copied the page in frame `from` to frame `to` (its object and offset stay): the record of
++ * `from`, if any, is now the record of `to`. A record `to` still had belongs to a page that was freed and can
++ * match nothing now; it is freed later. Any context, also the page queues' spin lock held: no allocation, no
++ * block. The page's object is locked by the caller, as by every caller of the fix and the original.
++ */
++void
++hosted_text_page_moved(unsigned int from, unsigned int to)
++{
++	lck_spin_lock(&hosted_text_table_lock);
++	struct hosted_text_record **slot = hosted_text_slot(from);
++	struct hosted_text_record *record = *slot;
++	if (record != NULL) {
++		*slot = record->next;
++		struct hosted_text_record **to_slot = hosted_text_slot(to);
++		struct hosted_text_record *stale = *to_slot;
++		if (stale != NULL) {
++			*to_slot = stale->next;
++			stale->next = hosted_text_dead;
++			hosted_text_dead = stale;
++			hosted_text_stats.moved_stale++;
++		}
++		record->page = to;
++		record->next = hosted_text_table[to % HOSTED_TEXT_BUCKETS];
++		hosted_text_table[to % HOSTED_TEXT_BUCKETS] = record;
++		hosted_text_stats.moved++;
++		hosted_text_moved_last_from = from;
++		hosted_text_moved_last_to = to;
++	}
++	lck_spin_unlock(&hosted_text_table_lock);
++}
++
+ void
+ hosted_text_original_done(void)
+ {
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 211b1a9..5f3e523 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -8582,6 +8582,15 @@ vm_page_relocate(
+ #endif /* HAS_MTE */
+ 		/* copy the page's contents */
+ 		pmap_copy_page(VM_PAGE_GET_PHYS_PAGE(m1), VM_PAGE_GET_PHYS_PAGE(m2), copy_page_options);
++#if XNU_HOSTED
++		/*
++		 * OneiOS hosted: a page of code carries the host's text fixups, whose record is found by frame
++		 * (arm64/hosted/hosted_text.c). The copy has them: the record goes with it, or the copy's next execute
++		 * fault fixes it a second time (a TSD read becomes a zero).
++		 */
++		extern void hosted_text_page_moved(unsigned int from, unsigned int to);
++		hosted_text_page_moved(VM_PAGE_GET_PHYS_PAGE(m1), VM_PAGE_GET_PHYS_PAGE(m2));
++#endif /* XNU_HOSTED */
+ 
+ 		/* copy the page's state */
+ 		assert(!VM_PAGE_WIRED(m1));

@@ -1,0 +1,28 @@
+OneiOS hosted 0102: macOS's shutdown leaves the read-only root mounts alone.
+
+reboot(2) -> vfs_unmountall(1) unmounted the SystemOS cryptex mount, which is the root union's upper layer and
+rootvnode, and vfs_unmountall(0) then panicked unmounting the OS volume under it: "vnode_rele_ext: vp ... usecount
+-ve : -1. v_tag = 0, v_type = 8, v_flag = 84801 @vfs_subr.c:2688" (phone runs hp3 2026-12-10 restart, cmb14
+2026-12-14 shutdown), after "IOServicePH::systemHalt took 0 ms": xnuhost exit 4 for a normal shutdown. With both
+read-only root mounts skipped the guest halts with XH_HALT_OFF (exit 0) or XH_HALT_RESTART (exit 3).
+
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4292,2 +4292,17 @@
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
++#if XNU_HOSTED && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	} else if ((mp->mnt_flag & MNT_ROOTFS) || (rootvnode != NULLVP && mp == rootvnode->v_mount)) {
++		/*
++		 * OneiOS hosted 0102: the root is two read-only mounts, the OS volume and the SystemOS cryptex volume
++		 * unioned over it (native_owner_cache_mount, MNT_UNION on "/"), and rootvnode is the cryptex volume's
++		 * root. Shutdown's first pass unmounted the cryptex mount (it is neither MNT_ROOTFS nor MNTK_SYSTEM): the
++		 * root vnode became VBAD while vnodes of the OS volume still counted it as their parent, and the second
++		 * pass's unmount of the OS volume panicked in vnode_rele_ext ("usecount -ve : -1", v_type 8 = VBAD,
++		 * v_flag VROOT; apfs_vfsop_unmount -> vflush -> vclean -> vnode_update_identity's parent release;
++		 * phone runs hp3 2026-12-10 and cmb14 2026-12-14, a restart and a shutdown). Both mounts are read-only:
++		 * leaving them mounted loses nothing, the Data volume is unmounted and synced by the first pass.
++		 */
++		printf("unmount(%d) %s skipped (the read-only root)\n", uip->u_only_non_system, mntname);
++		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
++#endif
+ 	} else {

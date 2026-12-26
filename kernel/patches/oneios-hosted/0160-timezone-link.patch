@@ -1,0 +1,62 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9190,6 +9190,50 @@
+ 	}
+ }
+ 
++/*
++ * ASoftware hosted (0160): with boot-arg asoft-timezone=ZONE (an IANA id such as Europe/Istanbul, what the phone's app sends at
++ * every start), the Data volume's /private/var/db/timezone/localtime becomes a link to /var/db/timezone/zoneinfo/ZONE, which
++ * is how iOS and watchOS name the system time zone (a seed's own link is US/Pacific). The old link is removed first, so every
++ * boot ends with the zone asked for; without the boot-arg nothing is touched. The zone is not looked up: an id the zoneinfo
++ * folder lacks leaves a dangling link, so the id is checked for its shape only (letters, digits, _ + - and / between parts).
++ * One line per boot:
++ *   asoft-timezone: ZONE linked | not changed (a bad id) | not changed (ERRNO at STEP)
++ */
++static void
++asoft_timezone(void)
++{
++	static const char link[] = "/private/var/db/timezone/localtime";
++	static const char base[] = "/var/db/timezone/zoneinfo/";
++	extern int oneios_kern_symlink(const char *target, const char *path, vfs_context_t ctx);
++	extern int oneios_kern_unlink(const char *path, vfs_context_t ctx);
++	char zone[64] = "";
++	char target[128];
++	if (!PE_parse_boot_argn("asoft-timezone", zone, sizeof(zone)) || zone[0] == 0) {
++		return;
++	}
++	bool ok = zone[0] != '/' && zone[strlen(zone) - 1] != '/' && strnstr(zone, "..", sizeof(zone)) == NULL && strnstr(zone, "//", sizeof(zone)) == NULL;
++	for (const char *c = zone; ok && *c; c++) {
++		ok = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '+' ||
++		    *c == '-' || *c == '/';
++	}
++	if (!ok || strlcpy(target, base, sizeof(target)) >= sizeof(target) || strlcat(target, zone, sizeof(target)) >= sizeof(target)) {
++		printf("asoft-timezone: not changed (a bad id)\n");
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	int error = oneios_kern_unlink(link, ctx);
++	if (error && error != ENOENT) {
++		printf("asoft-timezone: not changed (%d at unlink)\n", error);
++		return;
++	}
++	error = oneios_kern_symlink(target, link, ctx);
++	if (error) {
++		printf("asoft-timezone: not changed (%d at symlink)\n", error);
++	} else {
++		printf("asoft-timezone: %s linked\n", zone);
++	}
++}
++
+ static void
+ oneios_feature_flags_off(proc_t p, user_addr_t scratch)
+ {
+@@ -10844,6 +10924,7 @@
+ 	oneios_store_report(p, scratch);              /* 0060 */
+ 	oneios_jobs_enable();                         /* 0044 */
+ 	asoft_log_private(p, scratch);               /* 0074 */
++	asoft_timezone();                             /* 0160 */
+ 	oneios_feature_flags_off(p, scratch);         /* 0048 */
+ 	oneios_jobs_disable();                        /* 0053 */
+ 	asoft_messages_migrated();                   /* 0084 */

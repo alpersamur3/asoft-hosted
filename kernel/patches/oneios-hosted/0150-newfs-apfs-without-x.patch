@@ -1,0 +1,51 @@
+asoft hosted 0150 (iOS 16 userland): the Data volume's first start runs newfs_apfs again without -x when it ends with usage (64).
+Port of OneiOS (Akshay CM, github.com/akshaynexus/OneiOS) kernel/patches/oneios-hosted/0004-root-mount-launchd.patch (its delta of 2026-11-24) (commit a59eb64); issue 73 of the A56 port. Names of the switches are upstream's.
+
+iOS 16's newfs_apfs has no -x. The first run ended with EX_USAGE (64) and formatted nothing, and the boot stopped with "offline scratch
+Data mount failed: 5". The loop only repeats on exit status 64, which a newfs_apfs that takes -x never gives: no other OS changes.
+
+--- a/bsd/kern/oneios_hosted_root.c
++++ b/bsd/kern/oneios_hosted_root.c
+@@ -271,21 +271,33 @@
+ 			return ENOENT;
+ 		}
+ 		/* Case-sensitive, with expanded records, as the image build's own APFS seed (scripts/image/seed-apfs-macos.sh).
+-		 * No -U: the volume is found by its disk, whatever UUID it gets. */
++		 * No -U: the volume is found by its disk, whatever UUID it gets.
++		 * iOS 16's newfs_apfs has no -x: it ends with EX_USAGE (64) and formats nothing (OneiOS issue 73, 2026-11-24:
++		 * "newfs_apfs failed: wait status 0x4000", then "offline scratch Data mount failed: 5"). Then it runs again without
++		 * -x, case-sensitive still. A newfs_apfs that has -x never ends with 64, so every other OS runs it once, as before. */
+ 		const char *const argv[] = {tool, "-e", "-x", "-v", volume_name, whole_path, NULL};
++		const char *const argv_plain[] = {tool, "-e", "-v", volume_name, whole_path, NULL};
+ 		printf("OneiOS Data: first start: %s -e -x -v %s %s\n", tool, volume_name, whole_path);
+ 		/* oneios-data-wait=SECONDS: how long newfs_apfs may take (bring-up: a short wait shows a stuck tool sooner). */
+ 		uint32_t wait_seconds = 300;
+ 		(void)PE_parse_boot_argn("oneios-data-wait", &wait_seconds, sizeof(wait_seconds));
+-		if ((error = oneios_spawn(p, scratch, argv, &pid)) || (error = oneios_wait(p, scratch, pid, (int)wait_seconds, &status))) {
+-			printf("OneiOS Data: newfs_apfs did not run: %d\n", error);
+-			if (error == ETIMEDOUT) {
+-				/* Where it is stuck: every blocked thread's kernel stack (0009), the tool's among them. */
+-				extern void hosted_dump_blocked_threads(void);
+-				hosted_dump_blocked_threads();
++		for (int plain = 0;; plain = 1) {
++			if ((error = oneios_spawn(p, scratch, plain ? argv_plain : argv, &pid)) ||
++			    (error = oneios_wait(p, scratch, pid, (int)wait_seconds, &status))) {
++				printf("OneiOS Data: newfs_apfs did not run: %d\n", error);
++				if (error == ETIMEDOUT) {
++					/* Where it is stuck: every blocked thread's kernel stack (0009), the tool's among them. */
++					extern void hosted_dump_blocked_threads(void);
++					hosted_dump_blocked_threads();
++				}
++				oneios_data_format_status = error;
++				return error;
+ 			}
+-			oneios_data_format_status = error;
+-			return error;
++			if (plain || !WIFEXITED(status) || WEXITSTATUS(status) != 64) {
++				break;
++			}
++			printf("OneiOS Data: %s has no -x (exit 64, usage): again as %s -e -v %s %s\n", tool, tool, volume_name,
++			    whole_path);
+ 		}
+ 		if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+ 			printf("OneiOS Data: newfs_apfs failed: wait status %#x\n", status);

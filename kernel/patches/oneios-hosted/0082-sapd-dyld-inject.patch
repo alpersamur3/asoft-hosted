@@ -1,0 +1,308 @@
+# 0082: DYLD insert for the store daemons (sapd Mescal hook), with boot-arg lists.
+# Port of upstream OneiOS 0124 (origin commit 6d82440), plus our asoft-sapd-inject-procs / asoft-sapd-inject-libs (were
+# oneios-sapd-inject-procs/-libs in the earlier 0081). Applies on top of 0081.
+diff -urN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-07 13:34:21.066661400 +0300
++++ b/bsd/kern/kern_exec.c	2026-12-07 13:29:38.228934100 +0300
+@@ -396,6 +396,9 @@
+ static int execargs_free(struct image_params *imgp);
+ static int exec_check_permissions(struct image_params *imgp);
+ static int exec_extract_strings(struct image_params *imgp);
++#if XNU_HOSTED
++static int oneios_sapd_inject_target(struct image_params *imgp);
++#endif
+ static int exec_add_apple_strings(struct image_params *imgp, const load_result_t *load_result, task_t task);
+ static int exec_handle_sugid(struct image_params *imgp);
+ static int sugid_scripts = 0;
+@@ -2198,6 +2201,22 @@
+ 		}
+ 	}
+ 
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0082, upstream OneiOS 0124): the sapd Mescal hook is loaded through DYLD_INSERT_LIBRARIES (added to the
++	 * env of the store/AMS/Weather daemons in exec_extract_strings below). dyld honours an inserted library only for a
++	 * debuggable (get-task-allow) main executable; Apple's daemons are platform binaries and dyld would prune
++	 * the variable for them. For exactly the gated sapd daemon list, mark the image get-task-allow and clear
++	 * CS_RESTRICT so dyld loads the hook. Signature checks are untouched; this is a deliberate, named relaxation
++	 * for a personal guest (same footing as 0032/0047), scoped to those daemons and inert when sapd is absent.
++	 * The gate (boot-arg + enabled marker) is evaluated inside oneios_sapd_inject_target before any field read.
++	 */
++	if (oneios_sapd_inject_target(imgp)) {
++		imgp->ip_csflags |= CS_GET_TASK_ALLOW;
++		imgp->ip_csflags &= ~CS_RESTRICT;
++	}
++#endif /* XNU_HOSTED */
++
+ #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
+ 	if ((imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E &&
+ 	    imgp->ip_origcputype == CPU_TYPE_ARM64 &&
+@@ -6740,6 +6759,137 @@
+ 	return error;
+ }
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0082, upstream OneiOS 0124): load the storefront-signing (sapd) Mescal hook into the store/AMS/Weather
++ * daemons on the existing-Data addon path, without rewriting Apple's OS image or launchd cache (docs/sapd.md). The addon
++ * (0081, upstream 0121) mounts sapd and its enabled marker over /private/var/oneios; this hook adds the DYLD insert
++ * variable at the daemons' exec and, with the csflags relaxation above, makes dyld honour it. The daemon leaf
++ * names mirror oneios-sapd's DEFAULT_PROCS (labels reduced to their executable leaf, com.apple.weatherd ->
++ * weatherd); the oneios-sapd crate test keeps the two lists from drifting.
++ *
++ * Ours (0082): asoft-sapd-inject-procs=LEAF[,LEAF...] replaces that default list, and asoft-sapd-inject-libs=NAME[,NAME...]
++ * names the libraries below /private/var/oneios/sapd/lib (default libhakios-mescal.dylib). The list helpers and the env
++ * builder are pure functions in oneios_service_addon.inc (host-tested); they are defined there, further down, hence the
++ * declarations here.
++ */
++static int oneios_list_has(const char *list, const char *leaf);
++static int oneios_sapd_env_build(const char *libs, char *out, size_t out_size);
++static const char * const oneios_sapd_inject_daemons[] = {
++	"appstored", "amsaccountsd", "accountsd", "itunesstored",
++	"itunescloudd", "jetpackassetd", "weatherd", "weatherservicesd",
++};
++#define ONEIOS_SAPD_DEFAULT_LIBS "libhakios-mescal.dylib"
++#define ONEIOS_SAPD_ENABLED_MARKER "/private/var/oneios/enabled/sapd"
++
++/* Kill-switch: oneios-sapd-inject=0 turns the whole hook off; default on, still gated by the marker below. */
++static TUNABLE(int, oneios_sapd_inject, "oneios-sapd-inject", 1);
++
++/*
++ * The two boot-argument settings, read once. Racing first execs are safe without a lock: each builds the result into its
++ * own stack buffers, and only a builder that still sees `ready` clear copies it into the statics. Every builder computes
++ * the same bytes (the boot arguments do not change), so even two copies overlapping store identical values, and `ready` is
++ * set with release semantics after a copy, so a reader that sees it with acquire semantics sees complete strings.
++ */
++static char oneios_sapd_procs[256];     /* "" = the default list above */
++static char oneios_sapd_env[1024];      /* DYLD_INSERT_LIBRARIES=..., "" if even the default could not be built */
++static int oneios_sapd_ready = 0;
++static int oneios_sapd_announced = 0;
++
++static void
++oneios_sapd_inject_init(void)
++{
++	char procs[sizeof(oneios_sapd_procs)] = "", libs[256] = "", env[sizeof(oneios_sapd_env)] = "";
++	(void)PE_parse_boot_argn("asoft-sapd-inject-procs", procs, sizeof(procs));
++	procs[sizeof(procs) - 1] = '\0';
++	(void)PE_parse_boot_argn("asoft-sapd-inject-libs", libs, sizeof(libs));
++	libs[sizeof(libs) - 1] = '\0';
++	const int custom_libs = libs[0] != '\0';
++	if (!custom_libs || oneios_sapd_env_build(libs, env, sizeof(env)) != 0) {
++		if (custom_libs) {
++			printf("OneiOS sapd-inject: asoft-sapd-inject-libs ignored (empty or bad name, empty list, or too long): default library\n");
++		}
++		if (oneios_sapd_env_build(ONEIOS_SAPD_DEFAULT_LIBS, env, sizeof(env)) != 0) {
++			env[0] = '\0';
++		}
++	}
++	if (!os_atomic_load(&oneios_sapd_ready, acquire)) {
++		memcpy(oneios_sapd_procs, procs, sizeof(procs));
++		memcpy(oneios_sapd_env, env, sizeof(env));
++		os_atomic_store(&oneios_sapd_ready, 1, release);
++	}
++}
++
++/* The exec's executable leaf name, read from the saved executable_path. NULL-safe. */
++static const char *
++oneios_exec_leaf(struct image_params *imgp)
++{
++	if (imgp->ip_strings == NULL) {
++		return NULL;
++	}
++	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	const char *leaf = path;
++	for (const char *c = path; *c != '\0'; ++c) {
++		if (*c == '/') {
++			leaf = c + 1;
++		}
++	}
++	return leaf;
++}
++
++/*
++ * Is this exec one of the sapd storefront/weather daemons, with sapd present and enabled? The boot-arg
++ * kill-switch is checked first, before any image field is read. Only an exec whose leaf matches the list
++ * then costs a one-time marker lookup, and the lookup result is cached only when the marker is present,
++ * so an early exec before 0081's mount is up cannot latch the hook off for the rest of the boot. The daemon
++ * execs are few, so the handful of lookups while the marker is still absent (sapd not enabled) are negligible.
++ * Without an add-on and without the marker an exec costs the leaf comparison (the boot arguments are parsed once, by the
++ * first exec that gets this far).
++ */
++static int
++oneios_sapd_inject_target(struct image_params *imgp)
++{
++	static int marker_present = 0; /* 0: not yet confirmed; 1: confirmed present (cached) */
++	if (oneios_sapd_inject == 0) {
++		return 0;
++	}
++	if (!os_atomic_load(&oneios_sapd_ready, acquire)) {
++		oneios_sapd_inject_init();
++	}
++	const char *leaf = oneios_exec_leaf(imgp);
++	if (leaf == NULL) {
++		return 0;
++	}
++	int matched = 0;
++	if (oneios_sapd_procs[0] != '\0') {
++		matched = oneios_list_has(oneios_sapd_procs, leaf);
++	} else {
++		for (size_t i = 0; i < sizeof(oneios_sapd_inject_daemons) / sizeof(oneios_sapd_inject_daemons[0]); ++i) {
++			if (strcmp(leaf, oneios_sapd_inject_daemons[i]) == 0) {
++				matched = 1;
++				break;
++			}
++		}
++	}
++	if (!matched || oneios_sapd_env[0] == '\0') {
++		return 0;
++	}
++	if (!marker_present) {
++		vnode_t vp = NULLVP;
++		int error = vnode_lookup(ONEIOS_SAPD_ENABLED_MARKER, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
++		if (error) {
++			return 0;
++		}
++		vnode_put(vp);
++		marker_present = 1;
++	}
++	if (!os_atomic_xchg(&oneios_sapd_announced, 1, relaxed)) {
++		printf("OneiOS sapd-inject: processes \"%s\", env \"%s\"\n",
++		    oneios_sapd_procs[0] ? oneios_sapd_procs : "default", oneios_sapd_env);
++	}
++	return 1;
++}
++#endif /* XNU_HOSTED */
+ 
+ /*
+  * exec_extract_strings
+@@ -6941,6 +7091,28 @@
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0082, upstream OneiOS 0124): when sapd is installed and enabled, add DYLD_INSERT_LIBRARIES for the store/AMS/
++	 * Weather daemons so they load the Mescal action-signature hook (docs/sapd.md). It is appended as an
++	 * ordinary env string, inside the env region and before the envv[] NULL, exactly like the loop above; the
++	 * gate (boot-arg + marker) is evaluated before this edit. The printf is a lasting xnuhost.log proof line.
++	 */
++	if (oneios_sapd_inject_target(imgp)) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(oneios_sapd_env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++		printf("OneiOS sapd-inject: %s gets the Mescal hook via DYLD_INSERT_LIBRARIES\n", oneios_exec_leaf(imgp));
++	}
++#endif /* XNU_HOSTED */
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+diff -urN a/bsd/kern/oneios_service_addon.inc b/bsd/kern/oneios_service_addon.inc
+--- a/bsd/kern/oneios_service_addon.inc	2026-12-07 13:34:21.087074500 +0300
++++ b/bsd/kern/oneios_service_addon.inc	2026-12-07 13:29:38.412708600 +0300
+@@ -108,3 +108,98 @@
+ 	}
+ 	return 0;
+ }
++
++/*
++ * 0082 (upstream OneiOS 0124): list helpers of the sapd DYLD insert. Also pure, so the host test covers them.
++ */
++
++/* Is `leaf` one of the comma-separated items of `list`? Exact match, empty items are ignored, nothing is allocated. */
++__attribute__((unused)) static int
++oneios_list_has(const char *list, const char *leaf)
++{
++	const size_t length = strlen(leaf);
++	if (length == 0) {
++		return 0;
++	}
++	const char *item = list;
++	while (*item) {
++		const char *end = item;
++		while (*end && *end != ',') {
++			++end;
++		}
++		if ((size_t)(end - item) == length && !strncmp(item, leaf, length)) {
++			return 1;
++		}
++		item = *end ? end + 1 : end;
++	}
++	return 0;
++}
++
++/* A library leaf name below /private/var/oneios/sapd/lib: 1..63 characters of [A-Za-z0-9._-], not starting with '.'. */
++__attribute__((unused)) static int
++oneios_lib_name_ok(const char *name, size_t length)
++{
++	if (length == 0 || length > 63 || name[0] == '.') {
++		return 0;
++	}
++	for (size_t i = 0; i < length; ++i) {
++		const char c = name[i];
++		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++/*
++ * DYLD_INSERT_LIBRARIES=/private/var/oneios/sapd/lib/NAME[:...] for the comma-separated leaf names in `libs`. Returns 0 and
++ * fills `out`, or -1 (out holds an empty string) for an empty list, a bad or empty name, or a result that does not fit.
++ */
++__attribute__((unused)) static int
++oneios_sapd_env_build(const char *libs, char *out, size_t out_size)
++{
++	static const char prefix[] = "DYLD_INSERT_LIBRARIES=", directory[] = "/private/var/oneios/sapd/lib/";
++	size_t used = 0;
++	unsigned names = 0;
++	if (out_size == 0) {
++		return -1;
++	}
++	out[0] = 0;
++	if (out_size < sizeof(prefix)) {
++		return -1;
++	}
++	memcpy(out, prefix, sizeof(prefix));
++	used = sizeof(prefix) - 1;
++	const char *item = libs;
++	for (;;) {
++		const char *end = item;
++		while (*end && *end != ',') {
++			++end;
++		}
++		const size_t length = (size_t)(end - item);
++		if (!oneios_lib_name_ok(item, length)) {
++			out[0] = 0;
++			return -1;
++		}
++		/* separator + directory + name + NUL must fit */
++		const size_t need = (names ? 1 : 0) + (sizeof(directory) - 1) + length + 1;
++		if (out_size - used < need) {
++			out[0] = 0;
++			return -1;
++		}
++		if (names) {
++			out[used++] = ':';
++		}
++		memcpy(out + used, directory, sizeof(directory) - 1);
++		used += sizeof(directory) - 1;
++		memcpy(out + used, item, length);
++		used += length;
++		out[used] = 0;
++		++names;
++		if (!*end) {
++			break;
++		}
++		item = end + 1;
++	}
++	return 0;
++}

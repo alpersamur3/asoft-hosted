@@ -1,0 +1,175 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2888,10 +2888,49 @@
+ 	hosted_iokit_say(name, request, found ? 1 : 0, answer);
+ }
+ 
++/*
++ * asoft (2026-12-10, hp8), a debugging aid for a monitor plugged in while macOS runs: every registry property WindowServer reads
++ * from the monitor's framebuffer (its external property is true) and the answer; at most 1500 lines. Boot argument
++ * asoft-iouc-monitor=0 turns it off.
++ */
++static int asoft_iokit_monitor_state = -1;
++static uint32_t asoft_iokit_monitor_lines;
++static IORegistryEntry *asoft_iokit_not_monitor;
++
++static void
++asoft_iokit_monitor_property(io_object_t object, const char *plane, const char *property, kern_return_t ret)
++{
++	if (asoft_iokit_monitor_state < 0) {
++		int on = 1;
++		(void)PE_parse_boot_argn("asoft-iouc-monitor", &on, sizeof(on));
++		asoft_iokit_monitor_state = on != 0;
++	}
++	if (asoft_iokit_monitor_state == 0 || asoft_iokit_monitor_lines >= 1500 || property == NULL) {
++		return;
++	}
++	char name[33] = "";
++	proc_name(proc_selfpid(), name, sizeof(name));
++	if (strcmp(name, "WindowServer") != 0) {
++		return;
++	}
++	IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, object);
++	if (entry == NULL || entry == asoft_iokit_not_monitor) {
++		return;
++	}
++	if (entry->getProperty("external") != kOSBooleanTrue) {
++		asoft_iokit_not_monitor = entry;
++		return;
++	}
++	asoft_iokit_monitor_lines++;
++	IOLog("asoft-iokit: %s[%d] monitor property \"%s\"%s%s -> %s (0x%x)\n", name, proc_selfpid(), property, plane && plane[0] ? " in " : "",
++	    plane && plane[0] ? plane : "", ret == kIOReturnSuccess ? "found" : "not found", ret);
++}
++
+ static void
+ hosted_iokit_property(io_object_t object, const char *plane, const char *property, uint32_t options, kern_return_t ret)
+ {
+ 	char name[33];
++	asoft_iokit_monitor_property(object, plane, property, ret);   /* asoft hp8: the monitor properties */
+ 	if (!hosted_iokit_traced(name, sizeof(name))) {
+ 		return;
+ 	}
+@@ -5805,10 +5844,121 @@
+ 	}
+ }
+ 
++/*
++ * asoft (2026-12-10), a debugging aid for a monitor plugged in while macOS runs: every method called on a user client of the
++ * monitor's framebuffer (its provider has external = true), its scalars in and out, the first bytes of its structures and its
++ * answer; at most 20000 lines, the swap waits (selector 6) only for their first 20. On in this test kernel; boot argument
++ * asoft-iouc-monitor=0 turns it off.
++ */
++extern "C" struct arm_saved_state *find_user_regs(thread_t);
++extern "C" void hosted_calltrace_bt(uint32_t seq, struct arm_saved_state *state);     /* 0075: asoft-calltrace-bt frames */
++static int asoft_iouc_monitor_state = -1;
++static uint32_t asoft_iouc_monitor_lines, asoft_iouc_monitor_waits;
++static IOService *asoft_iouc_not_monitor;
++
++static void
++asoft_iouc_scalars(char *out, size_t capacity, const uint64_t *values, uint32_t count)
++{
++	size_t used = 0;
++	out[0] = 0;
++	for (uint32_t i = 0; values != NULL && i < count && i < 6 && used + 20 < capacity; i++) {
++		used += (size_t)snprintf(out + used, capacity - used, i ? " %llx" : "%llx", (unsigned long long)values[i]);
++	}
++}
++
++static void
++asoft_iouc_bytes(char *out, const void *data, uint32_t length)
++{
++	static const char digits[] = "0123456789abcdef";
++	const uint8_t *bytes = (const uint8_t *)data;
++	uint32_t n = data == NULL ? 0 : (length < 16 ? length : 16);
++	for (uint32_t i = 0; i < n; i++) {
++		out[2 * i] = digits[bytes[i] >> 4];
++		out[2 * i + 1] = digits[bytes[i] & 15];
++	}
++	out[2 * n] = 0;
++}
++
++/* asoft: a refused call on the panel's framebuffer, each selector and status at most once in 10 s, 2000 lines in all */
++static void
++asoft_iouc_panel(uint32_t selector, IOReturn ret, const IOExternalMethodArguments *args)
++{
++	static struct { uint32_t selector; IOReturn ret; uint64_t next; } seen[32];
++	static uint32_t lines;
++	uint64_t now = mach_absolute_time(), pause = 0;
++	unsigned i = 0;
++	if (lines >= 2000) {
++		return;
++	}
++	while (i < 31 && seen[i].next != 0 && (seen[i].selector != selector || seen[i].ret != ret)) {
++		i++;
++	}
++	if (seen[i].selector == selector && seen[i].ret == ret && now < seen[i].next) {
++		return;
++	}
++	nanoseconds_to_absolutetime(10ULL * NSEC_PER_SEC, &pause);
++	seen[i].selector = selector;
++	seen[i].ret = ret;
++	seen[i].next = now + pause;
++	lines++;
++	char name[33] = "", in[128], sin[33];
++	proc_name(proc_selfpid(), name, sizeof(name));
++	asoft_iouc_scalars(in, sizeof(in), args->scalarInput, args->scalarInputCount);
++	asoft_iouc_bytes(sin, args->structureInput, args->structureInputSize);
++	IOLog("asoft-iouc: %s[%d] panel selector %u in [%s] {%u: %s} -> 0x%x\n", name, proc_selfpid(), selector, in,
++	    args->structureInputSize, sin, ret);
++}
++
++static void
++asoft_iouc_monitor(IOUserClient *client, uint32_t selector, IOReturn ret, const IOExternalMethodArguments *args)
++{
++	if (asoft_iouc_monitor_state < 0) {
++		int on = 1;
++		(void)PE_parse_boot_argn("asoft-iouc-monitor", &on, sizeof(on));
++		asoft_iouc_monitor_state = on != 0;
++	}
++	if (asoft_iouc_monitor_state == 0 || client == NULL || args == NULL || asoft_iouc_monitor_lines >= 20000) {
++		return;
++	}
++	if (strcmp(client->getMetaClass()->getClassName(), "IOMobileFramebufferUserClient") != 0) {
++		return;
++	}
++	IOService *provider = client->getProvider();
++	if (provider != NULL && ret != kIOReturnSuccess && selector != 6 && provider->getProperty("external") != kOSBooleanTrue) {
++		asoft_iouc_panel(selector, ret, args);
++		return;
++	}
++	if (provider == NULL || provider == asoft_iouc_not_monitor) {
++		return;
++	}
++	if (provider->getProperty("external") != kOSBooleanTrue) {
++		asoft_iouc_not_monitor = provider;
++		return;
++	}
++	if (selector == 6 && asoft_iouc_monitor_waits++ >= 20) {
++		return;
++	}
++	char name[33] = "", in[128], out[128], sin[33], sout[33];
++	proc_name(proc_selfpid(), name, sizeof(name));
++	asoft_iouc_scalars(in, sizeof(in), args->scalarInput, args->scalarInputCount);
++	asoft_iouc_scalars(out, sizeof(out), args->scalarOutput, args->scalarOutputCount);
++	asoft_iouc_bytes(sin, args->structureInput, args->structureInputSize);
++	asoft_iouc_bytes(sout, args->structureOutput, args->structureOutputSize);
++	asoft_iouc_monitor_lines++;
++	IOLog("asoft-iouc: %s[%d] monitor selector %u in [%s] {%u: %s} -> 0x%x out [%s] {%u: %s}\n", name, proc_selfpid(), selector, in,
++	    args->structureInputSize, sin, ret, out, args->structureOutputSize, sout);
++	/* who asked: the user stack of the power change (12), the display device (22) and the swap end (5), as 0075's lines with
++	 * this line's number (asoft-calltrace-bt frames; none without it) */
++	if (selector == 12 || selector == 22 || selector == 5) {
++		hosted_calltrace_bt(asoft_iouc_monitor_lines, find_user_regs((thread_t)IOThreadSelf()));
++	}
++}
++
+ static void
+ hosted_iouc_trace(IOUserClient *client, uint32_t selector, IOReturn ret, const IOExternalMethodArguments *args, struct hosted_iouc_ct *ct)
+ {
+ 	hosted_iouc_calltrace(client, args, selector, ret, ct);        /* 0072: before the 0029 filter */
++	asoft_iouc_monitor(client, selector, ret, args);             /* asoft: the monitor's framebuffer, every call */
+ 	if (hosted_iouc_state < 0) {
+ 		hosted_iouc_state = PE_parse_boot_argn("oneios-iouc", hosted_iouc_names, sizeof(hosted_iouc_names)) && hosted_iouc_names[0];
+ 	}

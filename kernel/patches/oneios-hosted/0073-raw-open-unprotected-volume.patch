@@ -1,0 +1,183 @@
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -5360,6 +5360,50 @@
+ 	error = open1at(vfs_context_current(), &nd, flags, &va,
+ 	    NULL, NULL, retval, fd, authfd);
+ 
++#if XNU_HOSTED
++	/*
++	 * ASoftware hosted (0073): a raw encrypted open (O_DP_GETRAWENCRYPTED) that fails with EINVAL is done once more
++	 * as a plain open, and that is accepted only when the file is on a volume without content protection
++	 * (MNT_CPROTECT clear: the guest's unencrypted Data volume), where the raw bytes of a file are its plain bytes;
++	 * on any other volume the second open is closed again and the first EINVAL returned. The guest's adid reads
++	 * Library/adi.pb this way and got EINVAL (2026-11-19). The descriptor returned is the second open's.
++	 */
++	if (error == EINVAL && (dpflags & O_DP_GETRAWENCRYPTED) && !(dpflags & O_DP_AUTHENTICATE) && !(flags & O_CREAT)) {
++		struct vnode_attr va2;
++		struct nameidata nd2;
++		struct fileproc *fp2 = NULL;
++		struct vnode *vp2 = NULLVP;
++		proc_t p2 = vfs_context_proc(ctx);
++		int32_t fd2 = -1;
++		int error2;
++
++		VATTR_INIT(&va2);
++		VATTR_SET(&va2, va_mode, cmode & ACCESSPERMS);
++		NDINIT(&nd2, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, segflg, path, ctx);
++		error2 = open1at(vfs_context_current(), &nd2, flags, &va2, NULL, NULL, &fd2, fd, authfd);
++		if (error2 == 0) {
++			boolean_t plain = FALSE;
++			if (fp_getfvp(p2, fd2, &fp2, &vp2) == 0) {
++				mount_t mp2 = vnode_mount(vp2);
++				plain = mp2 != NULL && !(vfs_flags(mp2) & MNT_CPROTECT);
++				fp_drop(p2, fd2, fp2, 0);
++			}
++			if (plain) {
++				static uint32_t hosted_rawopen_lines;
++				if (hosted_rawopen_lines < 8) {
++					hosted_rawopen_lines++;        /* racy: a line more or less */
++					printf("asoft-rawopen: %s[%d] raw-encrypted open refused (EINVAL) on a volume without data protection: opened plain\n",
++					    proc_best_name(p2), proc_getpid(p2));
++				}
++				*retval = fd2;
++				error = 0;
++			} else {
++				(void)close_nocancel(p2, current_cached_proc_cred(PROC_NULL), fd2);
++			}
++		}
++	}
++#endif /* XNU_HOSTED */
++
+ 	return error;
+ }
+ 
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -205,6 +205,22 @@
+ 	return error;
+ }
+ 
++#if XNU_HOSTED
++/*
++ * ASoftware hosted (0073): "asoft-rawopen: EINVAL at SITE", the first 8 times, for a raw encrypted open (FENCRYPTED)
++ * that a call below vn_open_auth answers EINVAL, or for the compound open that FENCRYPTED is cleared at.
++ */
++void
++hosted_rawopen_site(const char *site)
++{
++	static uint32_t lines;
++	if (lines < 8) {
++		lines++;        /* racy: a line more or less */
++		printf("asoft-rawopen: EINVAL at %s\n", site);
++	}
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  * May do nameidone() to allow safely adding an FSEvent.  Cue off of ni_dvp to
+  * determine whether that has happened.
+@@ -606,6 +622,11 @@
+ 		/* Do a lookup, possibly going directly to filesystem for compound operation */
+ 		do {
+ 			if ((error = namei(ndp))) {
++#if XNU_HOSTED
++				if (error == EINVAL && (fmode & FENCRYPTED)) {
++					hosted_rawopen_site("namei");
++				}
++#endif /* XNU_HOSTED */
+ 				goto out;
+ 			}
+ 			vp = ndp->ni_vp;
+@@ -613,6 +634,17 @@
+ 
+ 			/* Check for batched lookup-open */
+ 			batched = vnode_compound_open_available(dvp);
++#if XNU_HOSTED
++			/*
++			 * ASoftware hosted (0073): the same for the compound open of a file system that has one (apfs): the
++			 * mode it gets must not say FENCRYPTED on a volume without content protection.
++			 */
++			if (batched && (fmode & FENCRYPTED) && vnode_mount(dvp) != NULL &&
++			    !(vfs_flags(vnode_mount(dvp)) & MNT_CPROTECT)) {
++				hosted_rawopen_site("compound open: FENCRYPTED cleared");
++				fmode &= ~FENCRYPTED;
++			}
++#endif /* XNU_HOSTED */
+ 			if (batched && ((vp == NULLVP) || (vnode_mount(dvp) == vnode_mount(vp)))) {
+ 				error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0, fmode, NULL, NULL, ctx);
+ 				vp = ndp->ni_vp;
+@@ -642,6 +674,11 @@
+ 		ndp->ni_dvp = NULLVP;
+ 
+ 		if (error) {
++#if XNU_HOSTED
++			if (error == EINVAL && (fmode & FENCRYPTED)) {
++				hosted_rawopen_site("VNOP_COMPOUND_OPEN");
++			}
++#endif /* XNU_HOSTED */
+ 			goto bad;
+ 		}
+ 	}
+@@ -688,6 +725,11 @@
+ 		if (!did_create) {
+ 			error = vn_authorize_open_existing(vp, &ndp->ni_cnd, fmode, ctx, NULL);
+ 			if (error) {
++#if XNU_HOSTED
++				if (error == EINVAL && (fmode & FENCRYPTED)) {
++					hosted_rawopen_site("vn_authorize_open_existing");
++				}
++#endif /* XNU_HOSTED */
+ 				goto bad;
+ 			}
+ 		}
+@@ -716,6 +758,24 @@
+ 			}
+ 		}
+ 
++#if XNU_HOSTED
++		/*
++		 * ASoftware hosted (0073): a raw encrypted open (open_dprotected_np with O_DP_GETRAWENCRYPTED, which the guest's
++		 * adid uses for Library/adi.pb) of a file on a volume without content protection. The Data volume is an
++		 * unencrypted APFS volume (MNT_CPROTECT clear) and apfs answers EINVAL to FENCRYPTED for a file that is not
++		 * encrypted. The raw bytes of such a file are its plain bytes: open it plain. fmode goes back to the caller
++		 * (*fmodep below), so the file's fg_flag carries no FENCRYPTED and its reads are plain too.
++		 */
++		if ((fmode & FENCRYPTED) && vnode_mount(vp) != NULL && !(vfs_flags(vnode_mount(vp)) & MNT_CPROTECT)) {
++			static uint32_t hosted_rawopen_lines;
++			if (hosted_rawopen_lines < 8) {
++				hosted_rawopen_lines++;        /* racy: a line more or less */
++				printf("asoft-rawopen: %s[%d] raw-encrypted open on a volume without data protection: plain open\n",
++				    proc_best_name(current_proc()), proc_getpid(current_proc()));
++			}
++			fmode &= ~FENCRYPTED;
++		}
++#endif /* XNU_HOSTED */
+ 		error = VNOP_OPEN(vp, fmode, ctx);
+ 		if (error) {
+ 			/*
+@@ -727,6 +787,11 @@
+ 				error = VNOP_OPEN(vp, fmode | FREAD, ctx);
+ 			}
+ 			if (error) {
++#if XNU_HOSTED
++				if (error == EINVAL && (fmode & FENCRYPTED)) {
++					hosted_rawopen_site("VNOP_OPEN");
++				}
++#endif /* XNU_HOSTED */
+ 				goto bad;
+ 			}
+ 		}
+@@ -750,6 +815,11 @@
+ 	 */
+ 	error = vn_open_auth_finish(vp, fmode, ctx);
+ 	if (error) {
++#if XNU_HOSTED
++		if (error == EINVAL && (fmode & FENCRYPTED)) {
++			hosted_rawopen_site("vn_open_auth_finish");
++		}
++#endif /* XNU_HOSTED */
+ 		ref_failed = TRUE;
+ 		goto bad;
+ 	}

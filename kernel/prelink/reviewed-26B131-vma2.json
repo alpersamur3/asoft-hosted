@@ -1,0 +1,29 @@
+{
+ "about": "Reviewed pins of the VirtualMac2,1 macOS 27.2.1 (26B131) kernelcache.release.vma2 for the macOS kernel.kc: addresses and names read from the kernelcache's own symbol tables (asoft-macos, x32-reviewed.py). No Apple code.",
+ "kernelcache_sha256": "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142",
+ "entry": "com.apple.kernel",
+ "early_security_init": {
+  "bundle": "com.apple.driver.AppleMobileFileIntegrity",
+  "original": "0xfffffe000861fe84",
+  "check": {
+   "address": "0xfffffe000861fe84",
+   "size": 32,
+   "sha256": "6fcf262e226627b6b5957dc1a5f3d99c9eb3a4016003f136e8ae986b87f98d23"
+  },
+  "evidence": "AMFI's external symbol _amfi_register_mac_policy (vma2 keeps AMFI's symbol table): it calls _initializeAppleMobileFileIntegrity and returns 0 (UniXNU's macOS 27.3 profile pins the same routine of mac17j)."
+ },
+ "sites": [
+  {
+   "site": "0xfffffe0007b4bbc8",
+   "native_symbol": "_unixnu_kernel_stack_shift",
+   "check": {
+    "address": "0xfffffe0007b4bbc8",
+    "size": 8,
+    "sha256": "f3a94b3a20f0da5e67f9e06df41bc7b9f8acdac17cb618c504c2671200425f22"
+   },
+   "evidence": "AppleMobileFileIntegrity's GOT slot whose target is Apple's _PAGE_SHIFT_CONST (by the kernel's own symbol). As for 24A446 (reviewed-24A446-v54.json): the CoreEntitlements stack check assumes 16 KiB stacks; the slot is bound to UniXNU's unixnu_kernel_stack_shift."
+  }
+ ],
+ "functions": [],
+ "data": []
+}

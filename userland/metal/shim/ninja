@@ -1,0 +1,16 @@
+#!/bin/bash
+# ninja for the kernel base's build scripts: build-turnip-darwin.py runs "ninja -j24"; on a machine shared with
+# other work NINJA_JOBS caps that. Without NINJA_JOBS this is the real ninja with its arguments as they are.
+self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+real=
+IFS=: read -ra dirs <<< "$PATH"
+for d in "${dirs[@]}"; do
+  if [ "$d" != "$self" ] && [ -x "$d/ninja" ]; then real=$d/ninja; break; fi
+done
+[ -n "$real" ] || { echo "ninja (shim): no ninja in PATH" >&2; exit 127; }
+args=()
+for a in "$@"; do
+  case "$a" in -j[0-9]*) [ -n "${NINJA_JOBS:-}" ] && a=-j$NINJA_JOBS ;; esac
+  args+=("$a")
+done
+exec "$real" "${args[@]}"

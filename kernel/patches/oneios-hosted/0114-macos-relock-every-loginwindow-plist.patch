@@ -1,0 +1,208 @@
+OneiOS hosted 0090: the relock value is cleared in every loginwindow plist.
+
+0086 looked at /Library/Preferences/ByHost/com.apple.loginwindow.<platform UUID>.plist only; the store of phone runs
+J/L had no file of that name ("not opened (2)", run M, 2026-12-04) and loginwindow still asked for the password at
+boot. The kernel now looks at com.apple.loginwindow.plist and ByHost/com.apple.loginwindow.*.plist in
+/Library/Preferences, /private/var/root/Library/Preferences and each /Users/NAME/Library/Preferences on the Data volume,
+sets autoLoginUserScreenLocked to false in each (0086's in-place bplist change) and logs each file and a count with the
+platform UUID. asoft-mac-relock=1 still keeps macOS's behaviour.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9482,32 +9482,34 @@
+ 	return "left alone: its true is shared and the plist has no false";
+ }
+ 
+-static void
+-asoft_mac_relock_clear(void)
++/*
++ * OneiOS hosted 0090: every loginwindow plist, not one. 0086 looked at the ByHost file named after the platform UUID
++ * only, and the store of phone runs J/L had none ("not opened (2)", run M, 2026-12-04) while loginwindow still locked at
++ * boot: the value was in another loginwindow plist. Looked at now, on the Data volume: com.apple.loginwindow.plist and
++ * ByHost/com.apple.loginwindow.*.plist in /Library/Preferences, /private/var/root/Library/Preferences and each
++ * /Users/NAME/Library/Preferences (at most 16 ByHost files a folder, 8 users). Each file found: one 0086 line with its
++ * path; then "asoft-relock: N loginwindow plists looked at (platform UUID U)".
++ */
++#include <sys/dirent.h>
++#include <sys/uio.h>
++#define ASOFT_RELOCK_DATA "/System/Volumes/Data"
++#define ASOFT_RELOCK_NAMES 16
++
++/* One plist: 0 when it is not there, else 1 (and one line). */
++static int
++asoft_mac_relock_file(const char *path)
+ {
+ 	static const char key[] = "autoLoginUserScreenLocked";
+-	int keep = 0;
+-	if (PE_parse_boot_argn("asoft-mac-relock", &keep, sizeof(keep)) && keep) {
+-		printf("asoft-relock: asoft-mac-relock=%d: macOS's relock at boot kept\n", keep);
+-		return;
+-	}
+-	unsigned char u[16];
+-	mach_timespec_t wait = { 2, 0 };
+-	if (IOBSDGetPlatformUUID(u, wait) != KERN_SUCCESS) {
+-		printf("asoft-relock: no platform UUID: left alone\n");
+-		return;
+-	}
+-	char path[192];
+-	snprintf(path, sizeof(path), "/System/Volumes/Data/Library/Preferences/ByHost/com.apple.loginwindow."
+-	    "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X.plist", u[0], u[1], u[2], u[3], u[4], u[5],
+-	    u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+-	const char *name = strrchr(path, '/') + 1;
++	const char *name = path + strlen(ASOFT_RELOCK_DATA);
+ 	vfs_context_t ctx = vfs_context_current();
+ 	vnode_t vp = NULLVP;
+ 	int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (error == ENOENT || error == ENOTDIR) {
++		return 0;
++	}
+ 	if (error) {
+-		printf("asoft-relock: %s: not opened (%d): never locked\n", name, error);
+-		return;
++		printf("asoft-relock: %s: not opened (%d): left alone\n", name, error);
++		return 1;
+ 	}
+ 	off_t size = -1;
+ 	(void)vnode_size(vp, &size, ctx);
+@@ -9522,7 +9524,7 @@
+ 		if (data != NULL) {
+ 			kfree_data(data, cap);
+ 		}
+-		return;
++		return 1;
+ 	}
+ 	struct asoft_bplist bp = { .data = data, .length = (size_t)size };
+ 	const uint8_t *trailer = data + size - 32;
+@@ -9560,11 +9562,131 @@
+ 		if (error) {
+ 			printf("asoft-relock: %s: %s true: not written (%d)\n", name, key, error);
+ 			kfree_data(data, cap);
+-			return;
++			return 1;
+ 		}
+ 	}
+ 	printf("asoft-relock: %s: %s %s\n", name, key, said);
+ 	kfree_data(data, cap);
++	return 1;
++}
++
++/*
++ * Names in the folder DIR: those that start with PREFIX and end with ".plist", or with PREFIX NULL the folders less
++ * "Shared" and dot names. At most ASOFT_RELOCK_NAMES, into names; the count.
++ */
++static int
++asoft_mac_relock_list(const char *dir, const char *prefix, char (*names)[MAXNAMLEN + 1])
++{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	if (vnode_open(dir, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx)) {
++		return 0;
++	}
++	int n = 0;
++	const int size = 4096;
++	char *buf = vnode_vtype(vp) == VDIR ? kalloc_data(size, Z_WAITOK | Z_ZERO) : NULL;
++	uio_t auio = buf != NULL ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	off_t offset = 0;
++	int eof = 0;
++	size_t plen = prefix != NULL ? strlen(prefix) : 0;
++	while (auio != NULL && !eof && n < ASOFT_RELOCK_NAMES) {
++		int entries = 0;
++		uio_reset(auio, offset, UIO_SYSSPACE, UIO_READ);
++		uio_addiov(auio, CAST_USER_ADDR_T(buf), size);
++		if (VNOP_READDIR(vp, auio, 0, &eof, &entries, ctx)) {
++			break;
++		}
++		int got = size - (int)uio_resid(auio);
++		if (got <= 0) {
++			break;
++		}
++		offset = uio_offset(auio);
++		for (int pos = 0; pos + (int)__offsetof(struct dirent, d_name) <= got && n < ASOFT_RELOCK_NAMES;) {
++			struct dirent *dp = (struct dirent *)(void *)(buf + pos);
++			if (dp->d_reclen == 0 || pos + dp->d_reclen > got) {
++				eof = 1;
++				break;
++			}
++			pos += dp->d_reclen;
++			size_t len = dp->d_namlen;
++			if (dp->d_ino == 0 || len == 0 || len > MAXNAMLEN || dp->d_name[0] == '.') {
++				continue;
++			}
++			if (prefix == NULL) {
++				if (dp->d_type != DT_DIR || (len == 6 && !strncmp(dp->d_name, "Shared", 6))) {
++					continue;
++				}
++			} else if (len < plen + 6 || strncmp(dp->d_name, prefix, plen) || strncmp(dp->d_name + len - 6, ".plist", 6)) {
++				continue;
++			}
++			memcpy(names[n], dp->d_name, len);
++			names[n][len] = '\0';
++			n++;
++		}
++	}
++	if (auio != NULL) {
++		uio_free(auio);
++	}
++	if (buf != NULL) {
++		kfree_data(buf, size);
++	}
++	vnode_close(vp, FREAD, ctx);
++	return n;
++}
++
++/* One preferences folder: its com.apple.loginwindow.plist and ByHost/com.apple.loginwindow.*.plist. */
++static int
++asoft_mac_relock_prefs(const char *prefs)
++{
++	char path[320];
++	int looked = 0;
++	snprintf(path, sizeof(path), "%s/com.apple.loginwindow.plist", prefs);
++	looked += asoft_mac_relock_file(path);
++	char (*names)[MAXNAMLEN + 1] = kalloc_data(ASOFT_RELOCK_NAMES * (MAXNAMLEN + 1), Z_WAITOK | Z_ZERO);
++	if (names == NULL) {
++		return looked;
++	}
++	snprintf(path, sizeof(path), "%s/ByHost", prefs);
++	int n = asoft_mac_relock_list(path, "com.apple.loginwindow.", names);
++	for (int k = 0; k < n; k++) {
++		snprintf(path, sizeof(path), "%s/ByHost/%s", prefs, names[k]);
++		looked += asoft_mac_relock_file(path);
++	}
++	kfree_data(names, ASOFT_RELOCK_NAMES * (MAXNAMLEN + 1));
++	return looked;
++}
++
++static void
++asoft_mac_relock_clear(void)
++{
++	int keep = 0;
++	if (PE_parse_boot_argn("asoft-mac-relock", &keep, sizeof(keep)) && keep) {
++		printf("asoft-relock: asoft-mac-relock=%d: macOS's relock at boot kept\n", keep);
++		return;
++	}
++	unsigned char u[16] = { 0 };
++	mach_timespec_t wait = { 2, 0 };
++	char uuid[40];
++	if (IOBSDGetPlatformUUID(u, wait) == KERN_SUCCESS) {
++		snprintf(uuid, sizeof(uuid), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", u[0], u[1],
++		    u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
++	} else {
++		strlcpy(uuid, "none", sizeof(uuid));
++	}
++	int looked = asoft_mac_relock_prefs(ASOFT_RELOCK_DATA "/Library/Preferences");
++	looked += asoft_mac_relock_prefs(ASOFT_RELOCK_DATA "/private/var/root/Library/Preferences");
++	char (*users)[MAXNAMLEN + 1] = kalloc_data(ASOFT_RELOCK_NAMES * (MAXNAMLEN + 1), Z_WAITOK | Z_ZERO);
++	if (users != NULL) {
++		int n = asoft_mac_relock_list(ASOFT_RELOCK_DATA "/Users", NULL, users);
++		for (int k = 0; k < n && k < 8; k++) {
++			char prefs[320];
++			snprintf(prefs, sizeof(prefs), ASOFT_RELOCK_DATA "/Users/%s/Library/Preferences", users[k]);
++			looked += asoft_mac_relock_prefs(prefs);
++		}
++		kfree_data(users, ASOFT_RELOCK_NAMES * (MAXNAMLEN + 1));
++	}
++	printf("asoft-relock: %d loginwindow plists looked at (platform UUID %s)%s\n", looked, uuid,
++	    looked ? "" : ": never locked");
+ }
+ #endif /* XNU_HOSTED */
+ /*

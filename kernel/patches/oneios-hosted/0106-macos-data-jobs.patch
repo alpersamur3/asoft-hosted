@@ -1,0 +1,102 @@
+OneiOS hosted 0082: macOS runs the launchd job lists (oneios-enable-jobs, oneios-disable-jobs) on its Data mount.
+
+Run H (2026-12-03): launchd respawned failing daemons all session (xpcproxy exit 78 x188 for the deny-exec'd
+mobileactivationd and cryptexd, usbmuxd exit 1 x90, lskdd x27). The job lists ran only in iOS's owner Data mount; on
+macOS launchd (pid 1) mounts Data at /System/Volumes/Data itself, and mount_common now runs the lists there, once.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9116,9 +9116,8 @@
+  * 217% after a brightness change and the brightness never reached the panel (phone, 2026-11-12).
+  */
+ static void
+-oneios_jobs_enable(void)
++asoft_jobs_enable_at(const char *path)
+ {
+-	static const char path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ 	char labels[256] = "com.apple.analyticsd";
+ 	vfs_context_t ctx = vfs_context_current();
+ 	(void)PE_parse_boot_argn("oneios-enable-jobs", labels, sizeof(labels));
+@@ -9199,9 +9198,8 @@
+  * (phone, 2026-11-12 14:12); the four corpses at a time filled the kernel's corpse limit, so a later crash had no report.
+  */
+ static void
+-oneios_jobs_disable(void)
++asoft_jobs_disable_at(const char *path)
+ {
+-	static const char path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ 	static const char empty[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+ 	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+ 	    "<plist version=\"1.0\">\n<dict>\n</dict>\n</plist>\n";
+@@ -9292,6 +9290,25 @@
+ 	}
+ 	kfree_data(text, cap);
+ }
++
++static const char asoft_jobs_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
++
++/*
++ * OneiOS hosted 0082: the same two lists on macOS. macOS does not take iOS's owner Data mount (where the calls below
++ * run); launchd mounts the Data volume itself, as init (pid 1), at /System/Volumes/Data, and reads its overrides
++ * after that. mount_common calls this once, after that mount succeeded and its locks are dropped, before mount()
++ * returns to launchd. One line, then the lists' own lines:
++ *   oneios-jobs: macOS Data volume mounted: /System/Volumes/Data/private/var/db/com.apple.xpc.launchd/disabled.plist
++ */
++void asoft_jobs_data_mounted(void);
++void
++asoft_jobs_data_mounted(void)
++{
++	static const char path[] = "/System/Volumes/Data/private/var/db/com.apple.xpc.launchd/disabled.plist";
++	printf("oneios-jobs: macOS Data volume mounted: %s\n", path);
++	asoft_jobs_enable_at(path);
++	asoft_jobs_disable_at(path);
++}
+ #endif /* XNU_HOSTED */
+ #if XNU_HOSTED
+ /*
+@@ -9932,10 +9949,10 @@
+ 	oneios_icon_store_refresh(p, scratch);        /* 0036 */
+ 	oneios_lsd_first_boot_done(p, scratch);       /* 0037 */
+ 	oneios_store_report(p, scratch);              /* 0060 */
+-	oneios_jobs_enable();                         /* 0044 */
++	asoft_jobs_enable_at(asoft_jobs_path);      /* 0044 */
+ 	asoft_log_private(p, scratch);               /* 0074 */
+ 	oneios_feature_flags_off(p, scratch);         /* 0048 */
+-	oneios_jobs_disable();                        /* 0053 */
++	asoft_jobs_disable_at(asoft_jobs_path);     /* 0053 */
+ 	oneios_swap_folder();                         /* 0057 */
+ #endif
+ }
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -198,6 +198,9 @@
+     user_addr_t bufp, int *sizep, boolean_t is_64_bit,
+     boolean_t partial_copy);
+ static int fsync_common(proc_t p, struct fsync_args *uap, int flags);
++#if XNU_HOSTED
++extern void asoft_jobs_data_mounted(void);     /* kern_exec.c, 0082 */
++#endif /* XNU_HOSTED */
+ static int mount_common(const char *fstypename, vnode_t pvp, vnode_t vp,
+     struct componentname *cnp, user_addr_t fsmountargs,
+     int flags, uint32_t internal_flags, char *labelstr, vfs_context_t ctx);
+@@ -2013,6 +2016,20 @@
+ 		mp->mnt_lflag &= ~MNT_LMOUNT;
+ 		mount_unlock(mp);
+ 	}
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted 0082: macOS's Data volume, mounted by launchd (pid 1): the launchd job lists (kern_exec.c,
++	 * asoft_jobs_data_mounted) before launchd reads its overrides. Once a boot.
++	 */
++	if (error == 0 && mp != NULL && !(flags & MNT_UPDATE) && proc_getpid(vfs_context_proc(ctx)) == 1 &&
++	    strcmp(mp->mnt_vfsstat.f_mntonname, "/System/Volumes/Data") == 0) {
++		static bool asoft_data_jobs_done;
++		if (!asoft_data_jobs_done) {
++			asoft_data_jobs_done = true;
++			asoft_jobs_data_mounted();
++		}
++	}
++#endif /* XNU_HOSTED */
+ 
+ 	return error;
+ 

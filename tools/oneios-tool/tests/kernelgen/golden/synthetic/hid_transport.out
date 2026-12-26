@@ -1,0 +1,60 @@
+// A made-up source for the edit list "hid_transport": every anchor once, between lines of its own.
+// (before anchor 0)
+// OneiOS (build-oneios-hid.py): a side key's event, OneiOSSideKeys.inc at the end of this file; a touch
+// frame's scan time, OneiOSTouchTime.inc after it.
+static bool oneios_side_key(unsigned code, int32_t value);
+static void oneios_touch_scan(int32_t value);
+static void oneios_touch_frame_begin(void);
+static void oneios_touch_frame_end(void);
+static void oneios_touch_still(void);
+// a pointer device (xnuhost's mouse=1), ASoftwarePointer.inc at the end of this file
+#define ASOFT_KIND_POINTER_HOVER 7
+struct droidvm_input;
+struct droidvm_input_event;
+static bool asoft_is_pointer(struct droidvm_input *d, const uint8_t *abs, unsigned nabs, const uint8_t *keys,
+                              unsigned nkeys);
+static bool asoft_pointer_event(struct droidvm_input *d, const struct droidvm_input_event *e);
+static void asoft_pointer_publish(struct droidvm_input *d);
+struct droidvm_input_desc { uint64_t address;
+// (before anchor 1)
+                // OneiOS: backboardd takes identifiers below 30 only (MAX_PATH_COUNT); the next free one of 1..28.
+                uint8_t id = 29;
+                if (s < DROIDVM_INPUT_SLOTS) {
+                    static uint8_t oneios_next_id = 1;
+                    for (unsigned tries = 0; tries < 28; ++tries) {
+                        uint8_t c = oneios_next_id;
+                        oneios_next_id = c >= 28 ? 1 : (uint8_t)(c + 1);
+                        bool used = false;
+                        for (unsigned j = 0; j < n && !used; ++j) used = next[j].id == c;
+                        if (!used) { id = c; break; }
+                    }
+                }
+// (before anchor 2)
+    if (e->type == EV_SYN) return e->code == SYN_REPORT;
+    if (e->type == EV_KEY && oneios_side_key(e->code, e->value)) return false;   // OneiOS: any device's side keys
+    if (e->type == 4 && e->code == 5) { oneios_touch_scan(e->value); return false; }   // OneiOS: EV_MSC / MSC_TIMESTAMP
+    if (d->kind == ASOFT_KIND_POINTER_HOVER) return asoft_pointer_event(d, e);   // OneiOS
+// (before anchor 3)
+                else if (d->kind == ASOFT_KIND_POINTER_HOVER) asoft_pointer_publish(d);   // OneiOS
+                else { oneios_touch_frame_begin(); touch_frame(); oneios_touch_frame_end(); }   // OneiOS: the scan time
+// (before anchor 4)
+        oneios_touch_still();   // OneiOS: a held finger at the panel's rate on the scan clock (OneiOSTouchTime.inc)
+// (before anchor 5)
+        input_bit(abs, nabs, ABS_Z))
+        return KIND_MOTION;
+    if (asoft_is_pointer(d, abs, nabs, keys, nkeys)) return ASOFT_KIND_POINTER_HOVER;   // OneiOS
+    if (oneios_has_side_keys(keys, nkeys)) return KIND_KEYBOARD;   // OneiOS
+    return KIND_NONE;
+// (before anchor 6)
+static bool oneios_has_side_keys(const uint8_t *keys, unsigned size);
+static bool input_bit(const uint8_t *bits, unsigned size, unsigned bit) {
+// (before anchor 7)
+               d->kind == KIND_TRACKPAD ? "trackpad" :
+               d->kind == ASOFT_KIND_POINTER_HOVER ? "pointer with hover" : "keyboard");   // OneiOS
+// (the end)
+
+// made-up side keys
+
+// made-up touch time
+
+// made-up pointer

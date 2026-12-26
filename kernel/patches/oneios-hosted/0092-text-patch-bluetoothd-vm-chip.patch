@@ -1,0 +1,188 @@
+ASoftware hosted 0092: named patches of user code in the text fixup pass; the first is bluetoothd's chip init gate.
+
+macOS 26B131 bluetoothd never powers the bridged controller. With kern.hv_vmm_present 1 its chip init logs
+"Bluetooth is running inside a Virtual Machine, so skipping chip initialization" and succeeds only for transport 10,
+the in-process virtual controller (BTVC: HCI answered in software, Bonjour peers instead of a radio). xnuhost's
+/bluetooth node says transport-encoding 1 (H4 on /dev/cu.BLTH) when the phone's controller is bridged, so chip init
+fails quietly (S25 runs BT1 and H). With the VM hidden from it (owner-hide-vmm) it takes the real-chip path, whose
+boot result is 2 ("Unknown platform/chipset/manufacturer combination"); a Settings toggle then gets error 310002 and
+power stays off (S25 run 2026-12-10 12:19).
+
+hosted_text.c gets a table of named patches, off unless the boot argument asoft-text-patch=NAME[,NAME] names them.
+Each is a run of words found in a page as it was read (PC-relative calls and addresses included, so it occurs once in
+its file); one word of it is replaced in the same pass as the host's fixups, so it is in the page's record and the
+signature still checks with the original words. Not tied to a file name or offset: a different build does not match.
+
+"bluetoothd-vm-chip": in chip init's VM branch (arm64e vmaddr 0x10056b618) `cset w19, eq` after `cmp w0, #0xa`
+becomes `mov w19, #1`: in a VM, chip init succeeds for any transport (the host has booted the controller). Transport
+10 behaves as before. Use with bluetoothd off owner-hide-vmm (it must see the VM). Logs "asoft-text-patch: NAME on"
+once and each hit (first 16): "asoft-text-patch: NAME at word W of a page (object O offset F): OLD -> NEW".
+
+The same name has a second word (PC run 2026-12-10, kernel btvc7): after chip init, bluetoothd's transport/chipset
+selection (vmaddr 0x10020001c) sets chipset 1, the internal Apple chip, when no external dongle and no chipset is known.
+The HCI init then asks that chip's model with an Apple vendor command (VSC ReadVerboseConfigVersionInfo, for chipsets
+1..1999); the VSC object comes from the chip init the VM rule skips, so the send fails at once (0xe11), the init chain
+ends with it (init state 3) and bluetoothd restarts ("HCI initialization failed", reason 0x6c) right after the Reset's
+Command Complete. `movz w0, #1` there becomes `movz w0, #0`: chipset 0, bluetoothd's class for an external controller,
+which skips the Apple vendor steps. A bridged controller is not an Apple chip.
+
+--- a/osfmk/arm64/hosted/hosted_text.c
++++ b/osfmk/arm64/hosted/hosted_text.c
+@@ -22,6 +22,12 @@
+  *
+  * A record is found by physical page number. Records of pages that were freed stay until the page number
+  * is fixed again; a stale one cannot match, because a page read in again has its original words.
++ *
++ * Named patches (asoft-text-patch=NAME[,NAME]): a few words of Apple's code changed in the same pass, so
++ * they share the record and the signature still checks (rule 3). Each is found by its words alone (a run
++ * of instructions that occurs once in its file, PC-relative calls and addresses included), never by file
++ * name or offset: a fat file, another slice or a cached copy find it the same way, and a build that differs
++ * does not match and is left as it is. Off unless the boot argument names it.
+  */
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+@@ -33,6 +39,7 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <libkern/OSAtomic.h>
++#include <pexpert/pexpert.h>
+ #include <string.h>
+ 
+ #if XNU_HOSTED
+@@ -63,9 +70,124 @@
+ static uint32_t hosted_text_scratch[HOSTED_TEXT_WORDS_MAX] __attribute__((aligned(16)));
+ 
+ struct hosted_text_stats {
+-	uint64_t pages_fixed, pages_clean, words_fixed, already_fixed, originals, no_record_memory;
++	uint64_t pages_fixed, pages_clean, words_fixed, already_fixed, originals, no_record_memory, patches_applied;
+ } hosted_text_stats;
+ 
++struct hosted_text_patch {
++	const char *name;
++	uint32_t    count;          /* words of the pattern */
++	uint32_t    at;             /* the word of the pattern that changes */
++	uint32_t    to;             /* what it becomes */
++	uint32_t    pattern[12];
++};
++
++static const struct hosted_text_patch hosted_text_patches[] = {
++	/*
++	 * macOS 26B131 /usr/sbin/bluetoothd (arm64e, vmaddr 0x10056b5f4), chip init. With kern.hv_vmm_present set it
++	 * logs "Bluetooth is running inside a Virtual Machine, so skipping chip initialization" and then succeeds only
++	 * for transport 10, the in-process virtual controller (BTVC: HCI answered in software, Bonjour peers instead of a
++	 * radio): `bl` transport getter; `cmp w0, #0xa`; `cset w19, eq`. xnuhost's /bluetooth node says
++	 * transport-encoding 1 (H4 on /dev/cu.BLTH) when the phone's controller is bridged; that controller is already
++	 * booted by Android's HAL, which is what the VM rule assumes. So in a VM chip init succeeds for any transport:
++	 * `cset w19, eq` becomes `mov w19, #1`. Transport 10 (no bridge, the PC) behaves as before. Needs bluetoothd
++	 * to see the VM: it must not be on owner-hide-vmm.
++	 */
++	{ "bluetoothd-vm-chip", 10, 9, 0x52800033,
++	  { 0xb00028a3, 0x9103d063, 0x910203e4, 0xaa1303e1, 0x52800002, 0x52800045, 0x940d8350, 0x97f00ac5, 0x7100281f,
++	    0x1a9f17f3 } },
++	/*
++	 * The same bluetoothd, its chipset (getter 0x10018359c, global 0x100be18b4), set by the transport/chipset selection
++	 * at 0x10020001c: no external dongle found and no chipset yet -> chipset 1, the internal Apple (Broadcom-family)
++	 * chip, whose model the init then asks with Apple vendor commands (step 0x1001939f0: VSC ReadVerboseConfigVersionInfo
++	 * for chipsets 1..1999). The VSC object is made by the chip init the VM rule skips, so that send fails at once
++	 * (0xe11, "VSC failed"), the HCI init chain ends with it and bluetoothd restarts ("HCI initialization failed",
++	 * PC run 2026-12-10). A bridged controller is not an Apple chip: the chipset stays 0, bluetoothd's class for an
++	 * external (third-party) controller, which skips the Apple vendor steps. `movz w0, #1` becomes `movz w0, #0`.
++	 * Same name: both are needed for a bridged controller in a VM.
++	 */
++	{ "bluetoothd-vm-chip", 8, 7, 0x52800000,
++	  { 0x340000e0, 0x97fe0d66, 0xf90003e0, 0xb0003dc0, 0x912f9800, 0x94021681, 0x14000003, 0x52800020 } },
++};
++#define HOSTED_TEXT_PATCHES (sizeof(hosted_text_patches) / sizeof(hosted_text_patches[0]))
++
++static uint32_t hosted_text_patch_on;       /* bit i: hosted_text_patches[i] named by the boot argument */
++static bool     hosted_text_patch_parsed;   /* lock held */
++static uint32_t hosted_text_patch_said;
++
++/* Which named patches the boot argument turns on. Lock held. Not inlined: its buffers must not sit in the frame of
++ * hosted_text_fix_page, which runs deep in the fault path. */
++static void __attribute__((noinline))
++hosted_text_patch_parse(void)
++{
++	char arg[256];
++
++	hosted_text_patch_parsed = true;
++	if (!PE_parse_boot_argn("asoft-text-patch", arg, sizeof(arg))) {
++		return;
++	}
++	for (char *p = arg; *p != '\0';) {
++		char *end = p;
++		while (*end != '\0' && *end != ',') {
++			end++;
++		}
++		size_t len = (size_t)(end - p);
++		bool known = false;
++		for (uint32_t i = 0; i < HOSTED_TEXT_PATCHES; i++) {
++			if (strlen(hosted_text_patches[i].name) == len && strncmp(hosted_text_patches[i].name, p, len) == 0) {
++				hosted_text_patch_on |= 1u << i;
++				known = true;
++			}
++		}
++		if (!known && len != 0) {
++			char unknown[64];
++			size_t n = len < sizeof(unknown) - 1 ? len : sizeof(unknown) - 1;
++			memcpy(unknown, p, n);
++			unknown[n] = '\0';
++			printf("asoft-text-patch: no patch named %s\n", unknown);
++		}
++		p = *end == ',' ? end + 1 : end;
++	}
++	for (uint32_t i = 0; i < HOSTED_TEXT_PATCHES; i++) {
++		if (hosted_text_patch_on & (1u << i)) {
++			printf("asoft-text-patch: %s on\n", hosted_text_patches[i].name);
++		}
++	}
++}
++
++/*
++ * The named patches that are on, in a page: `original` is the page as it was read, `words` the page being
++ * fixed. Returns the number of words changed. Lock held. Not inlined (see hosted_text_patch_parse).
++ */
++static uint32_t __attribute__((noinline))
++hosted_text_patch_page(const uint32_t *original, uint32_t *words, const void *object, uint64_t offset)
++{
++	uint32_t changed = 0;
++
++	if (!hosted_text_patch_parsed) {
++		hosted_text_patch_parse();
++	}
++	for (uint32_t p = 0; hosted_text_patch_on != 0 && p < HOSTED_TEXT_PATCHES; p++) {
++		const struct hosted_text_patch *patch = &hosted_text_patches[p];
++		if (!(hosted_text_patch_on & (1u << p))) {
++			continue;
++		}
++		for (uint32_t i = 0; i + patch->count <= HOSTED_TEXT_WORDS; i++) {
++			if (original[i] != patch->pattern[0] ||
++			    memcmp(&original[i], patch->pattern, patch->count * sizeof(uint32_t)) != 0) {
++				continue;
++			}
++			words[i + patch->at] = patch->to;
++			changed++;
++			hosted_text_stats.patches_applied++;
++			if (hosted_text_patch_said++ < 16) {
++				printf("asoft-text-patch: %s at word 0x%x of a page (object %p offset 0x%llx): 0x%08x -> 0x%08x\n",
++				    patch->name, i + patch->at, object, (unsigned long long)offset, patch->pattern[patch->at], patch->to);
++			}
++		}
++	}
++	return changed;
++}
++
+ static struct hosted_text_record **
+ hosted_text_slot(ppnum_t page)
+ {
+@@ -111,7 +233,9 @@
+ 		return 0;
+ 	}
+ 	memcpy(hosted_text_scratch, words, PAGE_SIZE);
+-	if (hosted_text_fixup(words, PAGE_SIZE) != 0) {
++	uint32_t host_changed = hosted_text_fixup(words, PAGE_SIZE);
++	uint32_t patched = hosted_text_patch_page(hosted_text_scratch, words, object, offset);
++	if (host_changed != 0 || patched != 0) {
+ 		for (uint32_t i = 0; i < HOSTED_TEXT_WORDS; i++) {
+ 			changed += words[i] != hosted_text_scratch[i];
+ 		}
