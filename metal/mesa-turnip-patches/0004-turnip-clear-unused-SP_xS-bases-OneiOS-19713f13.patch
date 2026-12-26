@@ -1,0 +1,66 @@
+From 55af32ddc82345b86a4abca3f3201b6fdbce7646 Mon Sep 17 00:00:00 2001
+From: Alper Samur <85391235+alpersamur3@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:21:11 +0300
+Subject: [PATCH 04/13] turnip: clear unused SP_xS bases (OneiOS 19713f13)
+
+OneiOS upstream userland/metal/turnip-clear-unused-sp-xs-bases.patch as of 6d82440 (19713f13). Applied unchanged.
+---
+ src/freedreno/vulkan/tu_clear_blit.cc |  5 ++++-
+ src/freedreno/vulkan/tu_shader.cc     | 22 ++++++++++++++++++++++
+ 2 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 9a1a48a..a0eca08 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1044,10 +1044,13 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
+ 
+-   with_crb (cs, 2 * 5 + 2 * 12) {
++   with_crb (cs, 2 * 5 + 2 * 12 + 2 * 3) {
+       tu6_emit_xs_config<CHIP>(crb, { .vs = vs, .fs = fs });
+       struct tu_pvtmem_config pvtmem = {};
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_VERTEX, vs, &pvtmem, vs_iova);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_CTRL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_EVAL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_GEOMETRY, NULL, &pvtmem, 0);
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_FRAGMENT, fs, &pvtmem, fs_iova);
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 96f5aca..492bf5b 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -1875,6 +1875,28 @@ tu6_emit_xs(struct tu_crb &crb,
+ {
+    if (!xs) {
+       /* shader stage disabled */
++      if (CHIP >= A8XX) {
++         switch (stage) {
++         case MESA_SHADER_VERTEX:
++            crb.add(A6XX_SP_VS_BASE());
++            break;
++         case MESA_SHADER_TESS_CTRL:
++            crb.add(A6XX_SP_HS_BASE());
++            break;
++         case MESA_SHADER_TESS_EVAL:
++            crb.add(A6XX_SP_DS_BASE());
++            break;
++         case MESA_SHADER_GEOMETRY:
++            crb.add(A6XX_SP_GS_BASE());
++            break;
++         case MESA_SHADER_FRAGMENT:
++            crb.add(A6XX_SP_PS_BASE());
++            break;
++         case MESA_SHADER_COMPUTE:
++            crb.add(A6XX_SP_CS_BASE());
++            break;
++         }
++      }
+       return;
+    }
+ 
+-- 
+2.43.0
+

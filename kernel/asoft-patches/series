@@ -1,0 +1,58 @@
+# ASoftware's part of the hosted XNU series, applied after ../hosted-patches/series (0001-0076), in this order.
+# The names are final (asoft- for our switches and log lines). The number is the order; 0090 was a diagnostic and is
+# not applied (not-applied/).
+#
+# Checked on 2026-12-09 (../build-record/series-check.sh): applied to the 29 XNU files they touch, as the PC build
+# had them after 0001-0076 and the rename of our names, the result is byte for byte the source kit 5a1b537e's objects
+# were compiled from. Not checked: 0001-0076 applied to Apple's XNU from nothing (see the README, "The kernel").
+#
+# From OneiOS's later series, ported by hand (upstream 0116, 0082, 0120):
+0077-madvise-reusable-skip.patch
+0078-dyld-rw-data-const.patch
+0079-root-domain-grant.patch
+# Ours: a task whose Linux process is gone is signalled once, with interrupts on.
+0080-process-gone-interrupts.patch
+# The App Store's signing service (ports of upstream 0121 and 0124, then ours).
+0081-oneios-service-boot-addon.patch
+0082-sapd-dyld-inject.patch
+0083-sapd-dyld-policy-notes.patch
+# Ours: Messages' migration mark, so an incoming SMS shows its banner.
+0084-messages-migrated.patch
+0085-sapd-lib-mac-access.patch
+0086-sapd-lib-diagnostics.patch
+0087-sapd-appstore-app.patch
+0088-sapd-trace-off.patch
+# Ours: LaunchServices' database is kept only with the last boot's app file nodes.
+0089-ls-store-nodes.patch
+# Ours: TPIDR_EL0 holds the hosted kernel's current thread; nothing writes a user value into it.
+0091-tpidr-el0-is-the-kernel-thread.patch
+# Ours: an image set with an OS volume and no SystemOS volume (watchOS) boots with the root as the cache volume.
+0130-root-is-cache-volume.patch
+# 0131 is not an XNU-tree patch: the display driver answers asoft-display-ppi as its dot pitch (hosted-patches/display, build-record/0131).
+# 0132 is not an XNU-tree patch either (0132-crown-hid.patch is the record of it, not applied here): "OneiOS crown", the watch's Digital Crown as a HID device fed by xnuhost's mouse=1 pointer (hosted-patches/hid, ASoftwarePointer.inc, asoft-hid-crown; build-record/0132, kernel k15).
+# Ours: boot argument asoft-timezone=ZONE links the Data volume's localtime to that zone at every boot (the app sends the phone's zone); inert without it. Test: kernel/tests/asoft-timezone/run.sh.
+0160-timezone-link.patch
+# Ours: boot argument asoft-memlimit=NAME:MB[,...] raises the active and inactive memory limits of the named processes to MB (never lowers, fatal flags as they were) and prints their footprint at 100 MB steps; inert without it. Test: kernel/tests/asoft-memlimit/run.sh.
+0161-asoft-memlimit.patch
+# Ours: boot argument asoft-bigalloc=NAME:MB prints every allocation of MB megabytes or more that the named process makes in its own map (mach_vm_allocate, mach_vm_map, anonymous mmap) with the tag, the result, the user pc/lr and a frame-pointer backtrace and the shared cache's base and slide; asoft-bigalloc-rate=N (10 a second), asoft-bigalloc-max=N (2000 lines); inert without it. Test: kernel/tests/asoft-bigalloc/run.sh. (0164, the display's asoft-display-ready, is hosted-patches/display, not an XNU-tree patch.)
+# Ours: asoft-memlimit=*:MB (on top of 0161): the name "*" floors the memory limits of every process (a GPU client may be any process); of a named entry and "*" the larger MB applies, only named processes get the footprint lines. Test: kernel/tests/asoft-memlimit/run.sh.
+0165-asoft-memlimit-all.patch
+
+# Ours, from the iOS 27 line (asoft-hosted branch asoft-ram 0092, 0093, 0095, renumbered 0170, 0171, 0173; 0094, launchd's job cache, is not taken: iOS 16's launchd has no such cache and it is off by default):
+# the guest gives memory back to the host. 0058/0066 return only pages XNU has freed, and XNU frees none while its file cache fills the RAM, so the
+# host's swap got the rest. 0171 is the balloon (the ram_target host call: the engine's pressure bridge names a target, the free-page thread takes that
+# many free pages and returns them, XNU's pageout then drops file cache); 0173 holds the pressure level at warning while the host is still short;
+# 0170 is a report, off unless asoft-mem-report=SECONDS. The balloon is on by default (asoft-balloon=0 off), inert while the engine's asoft-pressure is off.
+0170-memory-report.patch
+0171-balloon.patch
+0173-pressure-note.patch
+0090-sandbox-watch-mach-lookup.patch
+# Ours (the watch): IOSurfaceRoot grants NanoSettings, whose open the iPhone platform profile refused (Settings died at launch).
+0133-iosurface-nanosettings-grant.patch
+# 16 KiB VM pages and the cache file's kernel half: the iOS 27 line's files (asoft/g1-kernel-020-16k 7eca4a2), unchanged. Both off without their boot argument:
+# asoft-vm-16k=1: a VM page is four entries of the 4 KiB tables and one fault maps all of it. asoft-cache-file=1|2: names each task's shared region to the
+# engine, which then fills clean pages of the dyld cache from the image file (needs the table beside kernel.kc and an engine with cachefile.c).
+0182-asoft-vm-16k.patch
+0190-asoft-cache-file.patch
+# A program's name is copied to the stack before a printf shows it (the shipped kernel was linked again with this kern_exec.o).
+0186-sapd-hook-lines-before-printf.patch

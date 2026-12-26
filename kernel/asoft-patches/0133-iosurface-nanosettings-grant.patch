@@ -1,0 +1,64 @@
+# 0133 (ours, the watch): IOSurfaceRoot grants NanoSettings, so Settings gets an IOSurface and stops dying at launch.
+# Cause: capture t1216/bbcpu/CAR-log.txt has "IOUC IOSurfaceRootUserClient failed MACF in process pid N, NanoSettings" for each of
+# its six launches (469, 484, 499, 504, 510, 759), and for no other watch process. NanoSettings (/Applications/NanoSettings.app,
+# watchOS 24S118) has com.apple.private.security.no-sandbox, and its com.apple.security.iokit-user-client-class lists only the GPU's
+# classes (AGXCommandQueue, AGXDevice, AGXDeviceUserClient, AGXSharedUserClient, IOAccel*), not IOSurfaceRootUserClient. Carousel names
+# IOSurfaceRootUserClient in its exception list; ClockFace and the widget hosts open it without naming it. The verdict on NanoSettings
+# is the iPhone's platform profile in this collection's Sandbox kext (0090: the watch's own cannot be swapped in), which has no
+# rule for this watch-only app. Not a class-name mismatch: the refused class is Apple's IOSurfaceRootUserClient on Apple's IOSurfaceRoot.
+# Fix: native_sandbox_grant (0033) publishes NativeSandboxGrantProcess = "NanoSettings" on IOSurfaceRoot the first time it is asked
+# (as 0079 does for the root domain); exact name, so NanoSettingsViewService and every other process keep the sandbox's verdict.
+# Exposes: only NanoSettings's open of IOSurfaceRoot (and setting its properties) skips the sandbox. asoft-surface-grant=0 turns it off.
+# Applies on top of 0077-0089 (same file as 0033's hunks, in the PC build's sources).
+diff -urN a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4722,6 +4722,35 @@
+ 	char name[33] = {};
+ 	proc_selfname(name, sizeof(name));
+ 	static int told = 0;
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0133, ours; the watch): a grant on IOSurfaceRoot for NanoSettings, published the first time the service is asked
++	 * (Apple's IOSurface kext is closed and nothing else in the tree sets one; 0079 does the same for the root domain at its start).
++	 * The watch capture t1216/bbcpu/CAR-log.txt holds six lines "IOUC IOSurfaceRootUserClient failed MACF in process pid N,
++	 * NanoSettings" (pid 469, 484, 499, 504, 510, 759), one per launch, and none for any other watch process. NanoSettings carries
++	 * com.apple.private.security.no-sandbox and a com.apple.security.iokit-user-client-class list of the GPU's classes alone
++	 * (AGX..., IOAccel...), not IOSurfaceRootUserClient; the processes that open IOSurfaceRoot fine get the class from an exception
++	 * list (Carousel names it) or, as far as the captures show, from their app profile. The verdict on NanoSettings's open is the
++	 * iPhone's platform profile in the Sandbox kext this watch collection carries (0090), which has no rule for this watch-only app.
++	 * The grant names NanoSettings alone (exact name, no prefix: NanoSettingsViewService and every other process keep the sandbox's
++	 * verdict). With it the open skips the sandbox's verdict and message filter, as an unsandboxed process's does, and NanoSettings
++	 * may set properties on IOSurfaceRoot (the same grant stands in for that check, above). Boot argument asoft-surface-grant=0 turns
++	 * it off (default 1). One line: "asoft-surface: NativeSandboxGrantProcess published (NanoSettings)". Not booted.
++	 */
++	if (!list && 0 == strcmp(service->getMetaClass()->getClassName(), "IOSurfaceRoot")) {
++		static int surfaceGrant = -1;
++		if (surfaceGrant < 0) {
++			uint32_t on = 1;
++			PE_parse_boot_argn("asoft-surface-grant", &on, sizeof(on));
++			surfaceGrant = on != 0;
++		}
++		if (surfaceGrant) {
++			service->setProperty("NativeSandboxGrantProcess", "NanoSettings");
++			list = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantProcess"));
++			IOLog("asoft-surface: NativeSandboxGrantProcess published (NanoSettings)\n");
++		}
++	}
++#endif /* XNU_HOSTED */
+ 	if (!list) {
+ 		const char * cls = service->getMetaClass()->getClassName();
+ 		if (told < 64 && 0 == strncmp(cls, "AGX", 3)) {
+@@ -4755,7 +4784,11 @@
+ 		}
+ 		at += length + (at[length] == ',' ? 1 : 0);
+ 	}
+-	if (told < 64) {
++	if (told < 64
++#if XNU_HOSTED
++	    && strcmp(service->getMetaClass()->getClassName(), "IOSurfaceRoot")   /* every process opens it: not the AGX lines' budget */
++#endif
++	    ) {
+ 		++told;
+ 		IOLog("native-sandbox-grant: %s not in %s's grant \"%s\"\n", name, service->getMetaClass()->getClassName(), list->getCStringNoCopy());
+ 	}

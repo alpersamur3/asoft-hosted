@@ -1,0 +1,293 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -97,6 +97,7 @@
+ #include "msm/msm_proto.h"
+ #include "drm2kgsl/msm_kgsl.h"
+ #include "drm2kgsl/drm2kgsl_renderer.h"
++#include "oneios_blobcache.h"   /* ONEIOS (patch 0010): the kept objects of stitched blobs */
+ 
+ /*
+  * The VBO reserves the guest's entire GPU VA range.  It is virtual-only
+@@ -461,6 +462,10 @@
+     * object, which this BO does NOT own: the free never frees or unbinds it as its own. */
+    struct kgsl_piece *pieces;
+    uint32_t nr_pieces;
++   /* ONEIOS (patch 0010): what the stitched object was made with, for the keep at its free (see kgsl_blobcache_release): the flags of the
++    * import, and the number of punches seen before its pages were looked at. */
++   uint32_t stitch_flags;
++   uint64_t stitch_gen;
+ };
+ DEFINE_CAST(drm_object, kgsl_object)
+ 
+@@ -560,6 +565,8 @@
+    bool unbind_freed;
+    bool unbind_err_logged;   /* ONEIOS: the targeted unbind of a freed address BO failed once (logged once per context) */
+    bool stitch_err_logged;   /* ONEIOS: a stitch of address runs failed once (logged once per context) */
++   uint64_t bc_owner;        /* ONEIOS (0010): this context's number for the kept objects' key (never reused; 0 = not given yet) */
++   bool bc_dead;             /* ONEIOS (0010): the context is ending: what is freed from now on is not kept */
+    bool chunk_err_logged;    /* ONEIOS (0008): a BO of pieces was not unbound at its free, so its chunk objects stay (logged once per context) */
+    struct kgsl_ctab *ctab;   /* ONEIOS (0008): this context's chunk objects; NULL until its first BO of pieces and again after its end */
+ 
+@@ -1326,6 +1333,9 @@
+  * One mutex (g_cobj_lock) protects every table, keep list and the registry of tables; it is never held across an ioctl.
+  */
+ static uint64_t oneios_now_ns(void);
++static bool kgsl_blobcache_release(struct kgsl_context *kctx, int fd, struct kgsl_object *obj, bool want_keep);
++static void kgsl_blobcache_drop(struct kgsl_context *kctx);
++static void kgsl_blobcache_punched(uint64_t fd_off, uint64_t size);
+ 
+ static struct {
+    uint64_t blobs, fellback, pieces, imported, import_ns, alive, kept_bytes, freed, retired, evicted, failed_unbinds;
+@@ -2125,10 +2135,16 @@
+          unbound = !obj->bound_lost && !kgsl_vbo_unbind_chunks_at(kctx, obj);
+       /* ONEIOS: a stitched BO: its one object (no chunk has an id of its own then). */
+       if (obj->stitched_id) {
+-         if (kctx->unbind_freed && obj->guest_alloc && !unbound)
+-            kgsl_vbo_op(kctx, obj->stitched_id, kctx->va_slice_base, kctx->va_slice_size,
+-                        KGSL_GPUMEM_RANGE_OP_UNBIND);
+-         kgsl_free_gpuobj(dctx->fd, obj->stitched_id);
++         /* ONEIOS (0010): an object that was unbound by its targeted unbind may be kept for the next blob of the same pages (and its key
++          * is noted either way, for the statistics). Anything else is freed as before. */
++         const bool kept = obj->chunks[0].addr &&
++            kgsl_blobcache_release(kctx, dctx->fd, obj, unbound && kctx->unbind_freed && obj->guest_alloc);
++         if (!kept) {
++            if (kctx->unbind_freed && obj->guest_alloc && !unbound)
++               kgsl_vbo_op(kctx, obj->stitched_id, kctx->va_slice_base, kctx->va_slice_size,
++                           KGSL_GPUMEM_RANGE_OP_UNBIND);
++            kgsl_free_gpuobj(dctx->fd, obj->stitched_id);
++         }
+       }
+       for (uint32_t i = 0; i < obj->nr_chunks; i++) {
+          if (obj->stitched_id)
+@@ -3725,6 +3741,8 @@
+ 
+ #define STITCH_ADD(f, v) __atomic_fetch_add(&g_stitch_stats.f, (uint64_t)(v), __ATOMIC_RELAXED)
+ 
++static __thread uint64_t g_last_view_ns, g_last_import_ns;
++
+ /* From this many runs a blob of address runs is imported as ONE object (DRM2KGSL_STITCH_MIN_RUNS, read
+  * once; 0 = never: one object per run). */
+ static uint32_t
+@@ -3791,6 +3809,7 @@
+ void
+ drm2kgsl_renderer_ram_discarded(uint64_t fd_off, uint64_t size)
+ {
++   kgsl_blobcache_punched(fd_off, size);   /* ONEIOS (0010): kept objects of stitched blobs over these pages */
+    if (!size || !__atomic_load_n(&g_ntabs, __ATOMIC_ACQUIRE))
+       return;
+    const uint64_t U = g_chunk_bytes;      /* set before the first table existed */
+@@ -3856,6 +3875,8 @@
+    if (span != MAP_FAILED)
+       munmap(span, total);
+    uint64_t t3 = oneios_now_ns();
++   g_last_view_ns = t1 - t0;       /* ONEIOS (0010): this thread's last stitch, for kgsl_chunks_import_runs */
++   g_last_import_ns = t2 - t1;
+    STITCH_ADD(view_ns, t1 - t0);
+    STITCH_ADD(import_ns, t2 - t1);
+    STITCH_ADD(unmap_ns, t3 - t2);
+@@ -3863,17 +3884,155 @@
+    return id;
+ }
+ 
++/* ONEIOS (patch 0010): the cache of the stitched objects of freed blobs (oneios_blobcache.h). DRM2KGSL_BLOB_CACHE_RUNS (read once) is
++ * the budget of runs the kept objects may stand for: 0 or unset = off, and then nothing is kept; the statistics run all the same.
++ * DRM2KGSL_BLOB_CACHE_MB (default 256, 0 = no limit) caps the bytes of pages the kept objects pin, which a run budget does not. */
++static struct bc g_bc;
++static pthread_once_t g_bc_once = PTHREAD_ONCE_INIT;
++static uint64_t g_bc_owners;
++
++static uint64_t
++kgsl_env_number(const char *name, uint64_t fallback)
++{
++   const char *env = getenv(name);
++   char *end;
++   if (!env || !env[0])
++      return fallback;
++   unsigned long long v = strtoull(env, &end, 10);
++   return *end == 0 ? v : fallback;
++}
++
++static void
++kgsl_bc_setup(void)
++{
++   bc_init(&g_bc, kgsl_env_number("DRM2KGSL_BLOB_CACHE_RUNS", 0), kgsl_env_number("DRM2KGSL_BLOB_CACHE_MB", 256) << 20);
++   if (g_bc.budget_runs)
++      drm_dbg("blob cache on: %" PRIu64 " runs, %" PRIu64 " MiB", g_bc.budget_runs, g_bc.budget_bytes >> 20);
++}
++
++static struct bc *
++kgsl_bc(void)
++{
++   pthread_once(&g_bc_once, kgsl_bc_setup);
++   return &g_bc;
++}
++
++static uint64_t
++kgsl_bc_owner(struct kgsl_context *kctx)
++{
++   uint64_t id = __atomic_load_n(&kctx->bc_owner, __ATOMIC_ACQUIRE);
++   if (!id) {
++      uint64_t fresh = __atomic_add_fetch(&g_bc_owners, 1, __ATOMIC_RELAXED);
++      id = __atomic_compare_exchange_n(&kctx->bc_owner, &(uint64_t){ 0 }, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
++         ? fresh : __atomic_load_n(&kctx->bc_owner, __ATOMIC_ACQUIRE);
++   }
++   return id;
++}
++
++/* The run list of a BO's chunks as the cache's key reads it; NULL when out of memory. */
++static struct bc_run *
++kgsl_bc_runs(const struct kgsl_chunk *chunks, uint32_t n)
++{
++   struct bc_run *runs = malloc((size_t)n * sizeof(*runs));
++   for (uint32_t i = 0; runs && i < n; i++)
++      runs[i] = (struct bc_run) { .off = chunks[i].fd_off, .size = chunks[i].size };
++   return runs;
++}
++
++static void
++kgsl_bc_release_object(int fd, uint32_t id)
++{
++   kgsl_free_gpuobj(fd, id);
++}
++
++/* Totals since the start (the cache's counters and what it holds now) as 16 numbers:
++ *  [0] stitched creates   [1] ... whose pages equal a recently freed blob's (the last 512 are remembered, cache on or off)
++ *  [2] their runs   [3] ns their views took   [4] ns their imports took
++ *  [5] kept objects handed back   [6] the runs they saved   [7] creates the cache had no object for   [8] hits at another GPU address (rebound)
++ *  [9] kept objects freed for the budget   [10] dropped because their pages were punched   [11] frees not kept (punched while the blob lived, too big)
++ *  [12] objects kept   [13] objects held now   [14] runs held now   [15] bytes held now (not totals). */
++void drm2kgsl_renderer_blobcache_stats(uint64_t out[16]);
++void
++drm2kgsl_renderer_blobcache_stats(uint64_t out[16])
++{
++   const struct bc_stats s = bc_stats_get(kgsl_bc());
++   const uint64_t v[16] = { s.creates, s.same_key, s.same_key_runs, s.same_key_view_ns, s.same_key_import_ns, s.hits, s.hit_runs, s.misses,
++                            s.iova_moved, s.evicted, s.punched, s.refused, s.kept, s.gauge_entries, s.gauge_runs, s.gauge_bytes };
++   memcpy(out, v, sizeof v);
++}
++
++static void
++kgsl_blobcache_punched(uint64_t fd_off, uint64_t size)
++{
++   struct bc *b = kgsl_bc();
++   struct bc_entry *doomed = NULL;
++   bc_punch(b, fd_off, size, &doomed);
++   bc_reap(b, doomed, true, kgsl_bc_release_object);
++}
++
++static void
++kgsl_blobcache_drop(struct kgsl_context *kctx)
++{
++   struct bc *b = kgsl_bc();
++   struct bc_entry *doomed = NULL;
++   __atomic_store_n(&kctx->bc_dead, true, __ATOMIC_RELEASE);
++   if (!kctx->bc_owner)
++      return;                   /* never made a stitched blob: nothing of its is kept */
++   bc_drop_owner(b, kctx->bc_owner, &doomed);
++   bc_reap(b, doomed, false, kgsl_bc_release_object);
++}
++
++/* A stitched BO's last reference is gone and its range is unbound (`want_keep`): keep its KGSL object for the next blob made of the same
++ * pages, or note its key for the statistics only. True when the object was kept (the caller must not free it). Nothing is wrong with
++ * handing the object to a blob at another GPU address: it is unbound, and the new blob binds it where it lives. The guest has waited for
++ * its submissions before it released the resource (the comment at struct kgsl_context.unbind_freed), as it must for the unbind above. */
++static bool
++kgsl_blobcache_release(struct kgsl_context *kctx, int fd, struct kgsl_object *obj, bool want_keep)
++{
++   struct bc *b = kgsl_bc();
++   struct bc_run *runs = kgsl_bc_runs(obj->chunks, obj->nr_chunks);
++   struct bc_entry *doomed = NULL;
++   if (!runs)
++      return false;
++   const bool kept = bc_release(b, kgsl_bc_owner(kctx), fd, obj->stitch_flags, runs, obj->nr_chunks, obj->stitched_id, obj->iova,
++                                obj->stitch_gen, want_keep && !__atomic_load_n(&kctx->bc_dead, __ATOMIC_ACQUIRE), &doomed);
++   free(runs);
++   bc_reap(b, doomed, true, kgsl_bc_release_object);
++   return kept;
++}
++
+ /* kgsl_chunks_import() for a BO's chunks, stitched when they are address runs and there are enough of
+  * them: then `*stitched_id` is the one object and no chunk has an id. If the stitch fails (the mapping
+- * limit, an import KGSL refuses) the runs are imported one by one as before. */
++ * limit, an import KGSL refuses) the runs are imported one by one as before. With the blob cache on, the
++ * object may be one kept from a freed blob of the same pages (see oneios_blobcache.h): unbound, and
++ * nothing to map or import. `iova` is the BO's GPU address (0 = not known yet); `*gen` is the number of
++ * punches before the pages were looked at, which the BO keeps for its free. */
+ static int
+ kgsl_chunks_import_runs(struct kgsl_context *kctx, int fd, struct kgsl_chunk *chunks, uint32_t n,
+-                        uint32_t kgsl_flags, uint32_t *stitched_id)
++                        uint32_t kgsl_flags, uint32_t *stitched_id, uint64_t iova, uint64_t *gen)
+ {
+    const uint32_t min_runs = kgsl_stitch_min_runs();
+    *stitched_id = 0;
++   *gen = 0;
+    if (chunks[0].addr && min_runs && n >= min_runs && g_blob_arena.fd >= 0) {
++      struct bc *b = kgsl_bc();
++      struct bc_run *runs = kgsl_bc_runs(chunks, n);
++      bool same_key = false;
++      *gen = bc_gen(b);
++      if (runs) {
++         uint32_t kept;
++         const bool hit = bc_take(b, kgsl_bc_owner(kctx), kgsl_flags, runs, n, iova, &kept, &same_key);
++         free(runs);
++         if (hit) {
++            *stitched_id = kept;
++            STITCH_ADD(blobs, 1);
++            STITCH_ADD(runs, n);
++            return 0;
++         }
++      }
+       uint32_t id = kgsl_runs_stitch(fd, chunks, n, kgsl_flags);
++      if (same_key)
++         bc_account(b, g_last_view_ns, g_last_import_ns);
+       if (id) {
+          *stitched_id = id;
+          STITCH_ADD(blobs, 1);
+@@ -4109,7 +4268,9 @@
+       free(pobj);
+    }
+    uint32_t sid;
+-   if (kgsl_chunks_import_runs(kctx, dctx->fd, chunks, n, kgsl_guest_memflags(true, total), &sid)) {
++   uint64_t gen;
++   const uint32_t memflags = kgsl_guest_memflags(true, total);
++   if (kgsl_chunks_import_runs(kctx, dctx->fd, chunks, n, memflags, &sid, 0, &gen)) {
+       int error = errno ? errno : ENOMEM;
+       kgsl_chunks_drop(dctx->fd, chunks, n);
+       return -error;
+@@ -4122,6 +4283,8 @@
+       return -ENOMEM;
+    }
+    nobj->stitched_id = sid;
++   nobj->stitch_flags = memflags;
++   nobj->stitch_gen = gen;
+    nobj->chunks = chunks;
+    nobj->nr_chunks = n;
+    if (kgsl_diag_enabled())
+@@ -4211,7 +4374,8 @@
+       uint32_t sid = 0;
+       /* ONEIOS (0008): from kept chunk objects when DRM2KGSL_CHUNK_KB is set and this BO suits it (else the ordinary way) */
+       const bool by_pieces = kgsl_pieces_make(kctx, obj, chunks, n, !!(obj->flags & (MSM_BO_CACHED_COHERENT | MSM_BO_CACHED)));
+-      if (!by_pieces && kgsl_chunks_import_runs(kctx, dctx->fd, chunks, n, kgsl_flags, &sid)) {
++      uint64_t sgen = 0;
++      if (!by_pieces && kgsl_chunks_import_runs(kctx, dctx->fd, chunks, n, kgsl_flags, &sid, obj->iova, &sgen)) {
+          kgsl_chunks_drop(dctx->fd, chunks, n);
+          kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+          return -ENOMEM;
+@@ -4219,6 +4383,8 @@
+       obj->chunks = chunks;
+       obj->nr_chunks = n;
+       obj->stitched_id = sid;
++      obj->stitch_flags = kgsl_flags;
++      obj->stitch_gen = sgen;
+       obj->mem_id = by_pieces ? obj->pieces[0].co->mem_id : sid ? sid : chunks[0].mem_id;
+       obj->dmabuf_fd = chunks[0].fd;   /* the resource gets a dup of it below; the chunks own it */
+ 
+@@ -4473,6 +4639,8 @@
+    /* ONEIOS (0008): every chunk object of this context goes now, while its fd is open (the slice was unbound above; drm_context_deinit
+     * closes the fd). The BOs of pieces freed by the deinit then find no table and release nothing. */
+    kgsl_ctab_destroy(kctx);
++   /* ONEIOS (0010): the kept objects of stitched blobs, the same way: while the fd is open, and what the deinit frees after this is not kept. */
++   kgsl_blobcache_drop(kctx);
+    if (kctx->pending_guest_fd >= 0) {   /* ONEIOS: a dma-buf parked for a get_blob that never came */
+       close(kctx->pending_guest_fd);
+       kctx->pending_guest_fd = -1;

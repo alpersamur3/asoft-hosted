@@ -1,0 +1,329 @@
+# OneiOS: Turnip GMEM correctness fixes for Adreno 750 (`TU_DEBUG=nocb`):
+# 1. `fd6_view.cc`: `view->is_mutable = is_mutable` (`layout->is_mutable && tile_mode == TILE6_3`),
+#    so linear mutable images (small icon textures below linear_fallback_threshold_texels, linear
+#    IOSurfaces) are not treated as tiled-mutable during GMEM loads/stores.
+# 2. `tu_clear_blit.cc`: `tu_gmem_transfer_swap_fixup` on GMEM loads/stores (`event_blit_run`,
+#    `r2d_dst_impl`, `r3d_dst_impl`, `r3d_dst_gmem`), avoiding a double R<->B swap on BGRA8
+#    attachments when a frame mixes GMEM and sysmem passes; disable `BLIT_EVENT_STORE_AND_CLEAR`
+#    when `gmem_transfer` overrides `COLOR_SWAP` to `WZYX` on a non-mutable swapped view (which
+#    otherwise swaps R<->B on the clear color); and fix `tu_copy_image_to_image`
+#    checking `src_image->layout[0].is_mutable` where `dst_image->layout[0].is_mutable` is meant.
+# 3. `fd6_layout.c` + `tu_clear_blit.{cc,h}`: `tu_attachment_unpadded` loads and stores unpadded
+#    explicit-layout / host-imported linear attachments over their exact texels (3D load / CP_BLIT
+#    store) instead of whole `gmem_align_w x gmem_align_h` tiles past their edges.
+# 4. `tu_cmd_buffer.cc` + `tu_knl_darwin.cc`: prefer GMEM for passes with unbacked lazily-allocated
+#    (memoryless) attachments, and expose lazy BOs only when `!TU_DEBUG(SYSMEM)`.
+#
+# Hardware/correctness hunks extracted from Droid-VM-UniXNU's `turnip-gmem-mutable-swap.patch` and
+# `turnip-render-mode-for-attachment-memory.patch` (rebased onto mesa-droidvm cecc0e96 + the
+# adreno-compiler-inputs.json patch stack, without conflicting telemetry rings).
+diff --git a/src/freedreno/fdl/fd6_layout.c b/src/freedreno/fdl/fd6_layout.c
+index 67491ab..65c2054 100644
+--- a/src/freedreno/fdl/fd6_layout.c
++++ b/src/freedreno/fdl/fd6_layout.c
+@@ -193,7 +193,11 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
+           * aligned gmem store. turnip can use CP_BLIT to work without this
+           * extra alignment, but gallium driver doesn't implement it yet
+           */
+-         if (layout->cpp > 4)
++         /* An explicit layout's rows are their owner's (an imported surface's): they take the
++          * hardware's own alignment, 64 bytes, and turnip loads and stores such an image over its
++          * texels alone where its size is not whole blocks (tu_attachment_unpadded).
++          */
++         if (layout->cpp > 4 && !explicit_layout)
+             layout->pitchalign = fdl_cpp_shift(layout) - 2;
+ 
+          /* when possible, use a bit more alignment than necessary
+diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
+index b36890a..e3cd675 100644
+--- a/src/freedreno/fdl/fd6_view.cc
++++ b/src/freedreno/fdl/fd6_view.cc
+@@ -539,7 +539,12 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+       tile_mode == TILE6_LINEAR && args->base_miplevel != layout->mip_levels - 1;
+ 
+    view->ubwc_enabled = ubwc_enabled;
+-   view->is_mutable = layout->is_mutable;
++   /* Mutability changes how a tiled image's swap is stored (MUTABLEEN above, only set for TILE6_3). A linear image keeps its
++    * swap in memory whatever its formats, so it is not mutable for the code that loads and stores it through tile memory
++    * (tu_clear_blit.cc and the GMEM input attachments of tu_cmd_buffer.cc take the swap and MUTABLEEN for a mutable view): it
++    * swapped the tile's red and blue once more on the way to memory.
++    */
++   view->is_mutable = is_mutable;
+    view->color_swap = color_swap;
+ 
+    view->RB_MRT_BUF_INFO =
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index a0eca08..65366e2 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -509,12 +509,26 @@ r2d_src_buffer_unaligned(struct tu_cmd_buffer *cmd,
+                    TPL1_A2D_SRC_TEXTURE_PITCH(CHIP, .pitch = pitch));
+ }
+ 
++/* GMEM holds a colour in the byte order its render target writes it in: a linear image's MRT swap (WXYZ for BGRA) is already applied
++ * there, as system memory rendering writes it. A load or a store therefore moves the bytes as they are, with the identity swap on the
++ * memory side too; the image's own swap on top exchanged red and blue against what system memory rendering writes. A mutable tiled
++ * image (MUTABLEEN) keeps its swap.
++ */
++static inline uint32_t
++tu_gmem_transfer_swap_fixup(uint32_t info, uint32_t swap_mask, uint32_t identity, bool mutable_view)
++{
++   return mutable_view ? info : ((info & ~swap_mask) | identity);
++}
++
+ template <chip CHIP>
+ static void
+-r2d_dst(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
+-        enum pipe_format src_format)
++r2d_dst_impl(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
++             enum pipe_format src_format, bool gmem_transfer)
+ {
+    uint32_t dst_info = iview->RB_A2D_DEST_BUFFER_INFO;
++   if (gmem_transfer)
++      dst_info = tu_gmem_transfer_swap_fixup(dst_info, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP__MASK,
++                                             A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP(WZYX), iview->is_mutable);
+    enum a6xx_format fmt = (enum a6xx_format) pkt_field_get(
+       A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT, dst_info);
+    enum pipe_format dst_format = iview->format;
+@@ -529,6 +543,14 @@ r2d_dst(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
+    tu_cs_image_flag_ref(cs, iview, layer);
+ }
+ 
++template <chip CHIP>
++static void
++r2d_dst(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
++        enum pipe_format src_format)
++{
++   r2d_dst_impl<CHIP>(cs, iview, layer, src_format, false);
++}
++
+ static void
+ r2d_dst_buffer(struct tu_cs *cs, enum pipe_format format, uint64_t va, uint32_t pitch,
+                enum pipe_format src_format)
+@@ -1563,10 +1585,13 @@ r3d_src_gmem(struct tu_cmd_buffer *cmd,
+ 
+ template <chip CHIP>
+ static void
+-r3d_dst(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
+-        enum pipe_format src_format)
++r3d_dst_impl(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
++             enum pipe_format src_format, bool gmem_transfer)
+ {
+    uint32_t mrt_buf_info = iview->RB_MRT_BUF_INFO;
++   if (gmem_transfer)
++      mrt_buf_info = tu_gmem_transfer_swap_fixup(mrt_buf_info, A6XX_RB_MRT_BUF_INFO_COLOR_SWAP__MASK,
++                                                 A6XX_RB_MRT_BUF_INFO_COLOR_SWAP(WZYX), iview->is_mutable);
+ 
+    enum a6xx_format fmt = (enum a6xx_format) pkt_field_get(
+       A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT, mrt_buf_info);
+@@ -1596,6 +1621,14 @@ r3d_dst(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
+       tu_cs_emit_regs(cs, GRAS_SU_RENDER_CNTL(CHIP));
+ }
+ 
++template <chip CHIP>
++static void
++r3d_dst(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
++        enum pipe_format src_format)
++{
++   r3d_dst_impl<CHIP>(cs, iview, layer, src_format, false);
++}
++
+ template <chip CHIP>
+ static void
+ r3d_dst_buffer(struct tu_cs *cs, enum pipe_format format, uint64_t va, uint32_t pitch,
+@@ -1636,6 +1669,8 @@ r3d_dst_gmem(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+       }
+    } else {
+       gmem_offset = tu_attachment_gmem_offset(cmd, att, layer);
++      RB_MRT_BUF_INFO = tu_gmem_transfer_swap_fixup(RB_MRT_BUF_INFO, A6XX_RB_MRT_BUF_INFO_COLOR_SWAP__MASK,
++                                                    A6XX_RB_MRT_BUF_INFO_COLOR_SWAP(WZYX), iview->is_mutable);
+    }
+ 
+    /* On a7xx we must always use FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8. See
+@@ -2134,10 +2169,16 @@ event_blit_run(struct tu_cmd_buffer *cmd,
+                const struct tu_render_pass_attachment *att,
+                const struct fdl6_view *fdl_view,
+                uint32_t layer,
+-               bool separate_stencil)
++               bool separate_stencil,
++               bool gmem_transfer = false)
+ {
+    tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, 4);
+-   tu_cs_emit(cs, fdl_view->RB_RESOLVE_SYSTEM_BUFFER_INFO);
++   tu_cs_emit(cs, gmem_transfer ?
++                     tu_gmem_transfer_swap_fixup(fdl_view->RB_RESOLVE_SYSTEM_BUFFER_INFO,
++                                                 A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_SWAP__MASK,
++                                                 A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_SWAP(WZYX),
++                                                 fdl_view->is_mutable) :
++                     fdl_view->RB_RESOLVE_SYSTEM_BUFFER_INFO);
+    tu_cs_image_ref_2d<CHIP>(cs, fdl_view, layer, false);
+ 
+    tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE, 3);
+@@ -3185,14 +3226,14 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+    } else if (is_swapped_format<CHIP>(src_format,
+                                       src_image->layout[0].is_mutable) ||
+               is_swapped_format<CHIP>(dst_format,
+-                                      src_image->layout[0].is_mutable)) {
++                                      dst_image->layout[0].is_mutable)) {
+       /* If either format has a non-identity swap, then we can't copy
+        * to/from it.
+        */
+       use_staging_blit = true;
+    } else if (!src_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
+       src_format = dst_format;
+-   } else if (!dst_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
++   } else if (!dst_image->layout[0].ubwc || dst_image->layout[0].is_mutable) {
+       dst_format = src_format;
+    } else {
+       /* Both formats use UBWC and so neither can be reinterpreted.
+@@ -5287,12 +5328,17 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+ {
+    assert(blit_event_type != BLIT_EVENT_CLEAR);
+    uint32_t clear_mask = 0;
++   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
+ 
+    /* BLIT_EVENT_STORE_AND_CLEAR would presumably swallow the
+     * BLIT_EVENT_CLEAR at the start of a renderpass, and be more efficient.
++    * Disable it when gmem_transfer overrides COLOR_SWAP to WZYX on a non-mutable
++    * swapped view (e.g. linear BGRA8 with WXYZ), which would otherwise swap R<->B
++    * on the clear value.
+     */
+    if (blit_event_type == BLIT_EVENT_STORE && clear_value &&
+        attachment->clear_mask &&
++       (fdl_view->is_mutable || fdl_view->color_swap == WZYX) &&
+        use_generic_clear_for_image_clear(cmd, iview->image)) {
+       blit_event_type = BLIT_EVENT_STORE_AND_CLEAR;
+ 
+@@ -5328,8 +5374,6 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+    uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, format);
+    event_blit_setup(cs, buffer_id, attachment, blit_event_type, clear_mask);
+ 
+-   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
+-
+    for_each_layer(i, attachment->used_views, cmd->state.framebuffer->layers) {
+       if (cmd->state.pass->has_fdm && cmd->state.fdm_subsampled) {
+             struct apply_blit_scissor_state state = {
+@@ -5342,7 +5386,7 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+       } else if (scissor_per_layer) {
+          tu6_emit_blit_scissor(cmd, cs, i, align_scissor);
+       }
+-      event_blit_run<CHIP>(cmd, cs, attachment, fdl_view, i, separate_stencil);
++      event_blit_run<CHIP>(cmd, cs, attachment, fdl_view, i, separate_stencil, true);
+    }
+ 
+    tu_flush_for_access(&cmd->state.cache, TU_ACCESS_BLIT_WRITE_GMEM,
+@@ -5425,6 +5466,24 @@ fdm_apply_load_coords(struct tu_cmd_buffer *cmd,
+    r3d_coords_raw(cmd, cs, coords);
+ }
+ 
++/* A linear attachment over memory imported from a host pointer (an IOSurface's pages) or laid out by its owner (an explicit DRM
++ * format modifier layout, whose pitch fdl6_layout aligns to 64 bytes alone) has no padding past its edges: its rows are as tight
++ * as their owner made them and its last row may end the memory. GMEM loads and stores by blit events move whole gmem_align_w x
++ * gmem_align_h blocks, so such an attachment whose size is not whole blocks is loaded and stored by draws and 2D blits over its
++ * texels alone, and still renders in GMEM.
++ */
++bool
++tu_attachment_unpadded(struct tu_cmd_buffer *cmd, const struct tu_image_view *iview)
++{
++   const struct fd_dev_info *info = cmd->device->physical_device->info;
++   return iview->image->layout[0].tile_mode == TILE6_LINEAR &&
++          (iview->image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++           (iview->image->vk.external_handle_types &
++            (VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
++             VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT))) &&
++          (iview->view.width % info->gmem_align_w || iview->view.height % info->gmem_align_h);
++}
++
+ template <chip CHIP>
+ static void
+ load_3d_blit(struct tu_cmd_buffer *cmd,
+@@ -5573,6 +5632,7 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
+ 
+    if (TU_DEBUG(3D_LOAD) ||
+        cmd->state.pass->has_fdm ||
++       tu_attachment_unpadded(cmd, iview) ||
+        /* Replicating unresolve seems to not work and the blob never uses it.
+         */
+        (a != gmem_a)) {
+@@ -5621,7 +5681,7 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
+                           VK_IMAGE_ASPECT_COLOR_BIT, 0, false,
+                           dst_fdl_view->ubwc_enabled,
+                           true);
+-   r2d_dst<CHIP>(cs, dst_fdl_view, layer, src_format);
++   r2d_dst_impl<CHIP>(cs, dst_fdl_view, layer, src_format, true);
+ 
+    /* Note: we compute the swap here instead of using the color_swap as
+     * programmed when we setup the color attachment because the attachment in
+@@ -5734,7 +5794,7 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+ 
+    r3d_coords(cmd, cs, render_area->offset, render_area->offset, render_area->extent);
+ 
+-   r3d_dst<CHIP>(cs, dst_fdl_view, layer, src_format);
++   r3d_dst_impl<CHIP>(cs, dst_fdl_view, layer, src_format, true);
+ 
+    r3d_src_gmem<CHIP>(cmd, cs, src_fdl_view, src_format, dst_format, gmem_offset, cpp);
+ 
+@@ -5784,6 +5844,9 @@ tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
+    if (TU_DEBUG(UNALIGNED_STORE))
+       return true;
+ 
++   if (tu_attachment_unpadded(cmd, iview))
++      return true;
++
+    unsigned render_area_count =
+       cmd->state.per_layer_render_area ? cmd->state.pass->num_views : 1;
+ 
+diff --git a/src/freedreno/vulkan/tu_clear_blit.h b/src/freedreno/vulkan/tu_clear_blit.h
+index b21ec4d..611fd10 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.h
++++ b/src/freedreno/vulkan/tu_clear_blit.h
+@@ -100,6 +100,9 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+ void
+ tu_choose_gmem_layout(struct tu_cmd_buffer *cmd);
+ 
++bool
++tu_attachment_unpadded(struct tu_cmd_buffer *cmd, const struct tu_image_view *iview);
++
+ void
+ tu_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer,
+                         VkDeviceAddress dstAddr,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 4558423..7b83606 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1443,6 +1443,17 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+       return true;
+    }
+ 
++   /* An attachment in lazily allocated memory that has none yet (a transient attachment, Metal's memoryless texture) keeps none in
++    * GMEM rendering, where it lives in tile memory alone, while SYSMEM rendering makes its memory for good
++    * (tu_allocate_transient_attachments). The autotuner's choice, SYSMEM by default for passes of few draws, is a matter of bandwidth,
++    * which does not weigh the memory: a 3048x2032 RGBA16F attachment is 48 MiB. */
++   for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
++      const struct tu_image_view *iview = cmd->state.attachments[i];
++      if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) && iview->image->mem &&
++          iview->image->mem->lazy && !iview->image->mem->bo)
++         return false;
++   }
++
+    tu_autotune::render_mode optimal_mode =
+       cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
+    bool use_sysmem = optimal_mode == tu_autotune::render_mode::SYSMEM;
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index a05a072..20c06ac 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -1971,8 +1971,11 @@ tu_knl_darwin_load(struct tu_instance *instance)
+    device->has_set_iova = !!(info->flags & NativeAdrenoDeviceClientIova);
+    device->va_start = info->va_start;
+    device->va_size = info->va_size;
+-   /* TU_DARWIN_LAZY_BOS=0: no lazily allocated memory type, as before (darwin_sparse_vma_init). */
+-   device->has_lazy_bos = device->has_set_iova && debug_get_bool_option("TU_DARWIN_LAZY_BOS", true);
++   /* Lazily allocated memory only where passes may keep attachments in tile memory (darwin_sparse_vma_init). With every pass in
++    * system memory (TU_DEBUG=sysmem) a lazy BO is backed in full on the render thread inside vkCmdEndRenderPass; without the type
++    * a memoryless attachment is ordinary pooled device memory. */
++   device->has_lazy_bos =
++      device->has_set_iova && !TU_DEBUG(SYSMEM) && debug_get_bool_option("TU_DARWIN_LAZY_BOS", true);
+    device->has_sparse = false;
+    device->has_sparse_prr = false;
+    device->has_raytracing = false;

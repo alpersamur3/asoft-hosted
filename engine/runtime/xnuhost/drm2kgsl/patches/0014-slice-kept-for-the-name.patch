@@ -1,0 +1,210 @@
+--- b/drm2kgsl_renderer.c	2026-11-21 19:02:46.017677959 +0300
++++ c/drm2kgsl_renderer.c	2026-11-21 19:02:46.037677954 +0300
+@@ -529,6 +529,8 @@
+    uint64_t va_slice_base;
+    uint64_t va_slice_size;
+    int va_slice_idx;
++   char slice_name[24];      /* the context's name, for kgsl_va_slice_release */
++   bool slice_had_bo;        /* a GEM_NEW came: the guest uses this context's slice */
+ 
+    /* The context's first commands, printed when it goes (kgsl_trace). */
+    struct { char kind; int32_t ret; uint64_t a, b; } trace[40];
+@@ -704,24 +706,125 @@
+    return true;
+ }
+ 
+-/* ONEIOS: the first run of `units` free units, or -1. */
++/* A context's address slice and the guest's two contexts per process (rootless S25, 2026-11-21).
++ *
++ * The guest's Vulkan driver opens a short context to look at the GPU (it asks for the slice, makes a queue and
++ * closes) and after it the device's own context. It places the device's buffers in the slice the FIRST context was
++ * told and checks them against the slice the SECOND was told. With one process at a time the second context gets the
++ * slice the first gave back, the lowest free one. When another process's context takes that slice in between, the two
++ * differ: the driver refuses its own first buffer and the process is left without a GPU device (its plugin prints
++ * "no-device device: OutOfMemory(Device)"; nothing of it reaches this side). That happened in 9 of 30 runs, to the
++ * home screen, the icon service or the render server, which then drew in software.
++ *
++ * So a slice given back by a context that made no buffer is kept for the next context of the same name for
++ * KGSL_SLICE_KEEP_MS, and other contexts take it only when nothing else is free. Two processes of ONE name that open
++ * at once are not told apart here (a context carries only its name): that needs the guest driver to use its device
++ * context's slice.
++ *
++ * DRM2KGSL_SLICE_MODE, bits: 1 = keep such slices (the default); 2 = a test of the above: when such a context goes,
++ * the lowest slice that may be taken is taken at once and held for KGSL_SLICE_SQUAT_MS, as a second process's context
++ * would. With 2 alone a process whose second context then gets another slice loses its device (6 of 8 processes in
++ * run y1, the two that got their slice again kept it), with 3 none does (run y2). */
++#define KGSL_SLICE_KEEP_MS  5000
++#define KGSL_SLICE_SQUAT_MS 500
++
++static struct { char name[24]; int idx; unsigned units; uint64_t until_ms; } g_va_kept[8];
++static struct { int idx; unsigned units; uint64_t until_ms; } g_va_squat = { .idx = -1 };
++
+ static int
+-kgsl_va_slice_claim(unsigned units)
++kgsl_slice_mode(void)
+ {
+-   int idx = -1;
++   static int mode = -1;
++   if (mode < 0) {
++      const char *env = getenv("DRM2KGSL_SLICE_MODE");
++      mode = env ? atoi(env) : 1;
++   }
++   return mode;
++}
+ 
+-   pthread_mutex_lock(&g_va_slices_lock);
++static uint64_t
++kgsl_slice_now_ms(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
++}
++
++/* Is unit i inside a slice that is kept for a context to come? g_va_slices_lock held. */
++static bool
++kgsl_slice_kept_covers(unsigned i, uint64_t now)
++{
++   for (unsigned k = 0; k < ARRAY_SIZE(g_va_kept); k++)
++      if (g_va_kept[k].units && g_va_kept[k].until_ms > now &&
++          i >= (unsigned)g_va_kept[k].idx && i < (unsigned)g_va_kept[k].idx + g_va_kept[k].units)
++         return true;
++   return false;
++}
++
++static void
++kgsl_va_slice_mark(int idx, unsigned units)
++{
++   for (unsigned k = 0; k < units; k++)
++      oneios_va_unit_set((unsigned)idx + k, true);
++   g_va_units_live += units;
++   g_va_contexts_live++;
++}
++
++static void
++kgsl_va_slice_unmark(int idx, unsigned units)
++{
++   for (unsigned k = 0; k < units; k++)
++      oneios_va_unit_set((unsigned)idx + k, false);
++   g_va_units_live -= units;
++   g_va_contexts_live--;
++}
++
++/* ONEIOS: the first run of `units` free units (with skip_kept, outside the kept slices), marked used; or -1.
++ * g_va_slices_lock held. */
++static int
++kgsl_va_slice_first_fit(unsigned units, bool skip_kept, uint64_t now)
++{
+    for (unsigned i = 0, run = 0; units && i < g_va_units; i++) {
+-      run = oneios_va_unit_used(i) ? 0 : run + 1;
++      run = (oneios_va_unit_used(i) || (skip_kept && kgsl_slice_kept_covers(i, now))) ? 0 : run + 1;
+       if (run == units) {
+-         idx = (int)(i + 1 - units);
+-         for (unsigned k = 0; k < units; k++)
+-            oneios_va_unit_set((unsigned)idx + k, true);
+-         g_va_units_live += units;
+-         g_va_contexts_live++;
+-         break;
++         int idx = (int)(i + 1 - units);
++         kgsl_va_slice_mark(idx, units);
++         return idx;
+       }
+    }
++   return -1;
++}
++
++static int
++kgsl_va_slice_claim(unsigned units, const char *name)
++{
++   const int mode = kgsl_slice_mode();
++   const uint64_t now = kgsl_slice_now_ms();
++   int idx = -1;
++
++   pthread_mutex_lock(&g_va_slices_lock);
++   if (g_va_squat.idx >= 0 && g_va_squat.until_ms <= now) {
++      kgsl_va_slice_unmark(g_va_squat.idx, g_va_squat.units);
++      g_va_squat.idx = -1;
++   }
++   /* The slice this name's last context gave back unused. */
++   for (unsigned k = 0; (mode & 1) && idx < 0 && k < ARRAY_SIZE(g_va_kept); k++) {
++      if (!g_va_kept[k].units || g_va_kept[k].until_ms <= now || g_va_kept[k].units != units ||
++          strcmp(g_va_kept[k].name, name))
++         continue;
++      bool free_now = true;
++      for (unsigned u = 0; u < units; u++)
++         free_now = free_now && !oneios_va_unit_used((unsigned)g_va_kept[k].idx + u);
++      if (free_now) {
++         idx = g_va_kept[k].idx;
++         kgsl_va_slice_mark(idx, units);
++      }
++      g_va_kept[k].units = 0;      /* taken, or lost when nothing else was free */
++   }
++   if (idx < 0)
++      idx = kgsl_va_slice_first_fit(units, (mode & 1) != 0, now);
++   if (idx < 0 && (mode & 1))
++      idx = kgsl_va_slice_first_fit(units, false, now);      /* nothing else is free: a kept slice goes */
+    pthread_mutex_unlock(&g_va_slices_lock);
+ 
+    return idx;
+@@ -733,12 +836,38 @@
+    if (kctx->va_slice_idx < 0)
+       return;
+ 
++   const int mode = kgsl_slice_mode();
++   const uint64_t now = kgsl_slice_now_ms();
++
+    pthread_mutex_lock(&g_va_slices_lock);
+    const unsigned units = (unsigned)(kctx->va_slice_size >> ONEIOS_VA_UNIT_SHIFT);
+-   for (unsigned k = 0; k < units; k++)
+-      oneios_va_unit_set((unsigned)kctx->va_slice_idx + k, false);
+-   g_va_units_live -= units;
+-   g_va_contexts_live--;
++   kgsl_va_slice_unmark(kctx->va_slice_idx, units);
++   if (!kctx->slice_had_bo) {
++      if ((mode & 1) && kctx->slice_name[0]) {
++         unsigned at = 0;
++         for (unsigned k = 0; k < ARRAY_SIZE(g_va_kept); k++) {
++            if (!g_va_kept[k].units || g_va_kept[k].until_ms <= now) {
++               at = k;
++               break;
++            }
++            if (g_va_kept[k].until_ms < g_va_kept[at].until_ms)
++               at = k;
++         }
++         snprintf(g_va_kept[at].name, sizeof g_va_kept[at].name, "%s", kctx->slice_name);
++         g_va_kept[at].idx = kctx->va_slice_idx;
++         g_va_kept[at].units = units;
++         g_va_kept[at].until_ms = now + KGSL_SLICE_KEEP_MS;
++      }
++      if (mode & 2) {
++         if (g_va_squat.idx >= 0)
++            kgsl_va_slice_unmark(g_va_squat.idx, g_va_squat.units);
++         g_va_squat.idx = kgsl_va_slice_first_fit(2, (mode & 1) != 0, now);
++         g_va_squat.units = 2;
++         g_va_squat.until_ms = now + KGSL_SLICE_SQUAT_MS;
++         drm_err("slice test: context %s gave back slice %d unused, slice %d is held for %d ms", kctx->slice_name,
++                 kctx->va_slice_idx, g_va_squat.idx, KGSL_SLICE_SQUAT_MS);
++      }
++   }
+    pthread_mutex_unlock(&g_va_slices_lock);
+    kctx->va_slice_idx = -1;
+ }
+@@ -2907,6 +3036,7 @@
+    drm_dbg("guest-alloc obj=%p blob_id=%u iova=0x%" PRIx64 " size=0x%" PRIx64,
+            (void *)obj, req->blob_id, req->iova, blob_size);
+    kgsl_trace(kctx, 'N', 0, req->iova, blob_size);
++   kctx->slice_had_bo = true;
+    return 0;
+ 
+ out_error:
+@@ -4878,7 +5008,9 @@
+    /* Claim a disjoint VA slice for this context (geometry set at init). */
+    {
+       const unsigned units = oneios_va_units_for(debug_len, debug_name);
+-      int idx = kgsl_va_slice_claim(units);
++      snprintf(kctx->slice_name, sizeof kctx->slice_name, "%.*s",
++               (int)(debug_name ? strnlen(debug_name, debug_len) : 0), debug_name ? debug_name : "");
++      int idx = kgsl_va_slice_claim(units, kctx->slice_name);
+       if (idx < 0) {
+          drm_err("context %.*s: no room for %u GiB of GPU addresses (%u contexts hold %u of %u GiB): not made",
+                  (int)(debug_name ? strnlen(debug_name, debug_len) : 0), debug_name ? debug_name : "", units,

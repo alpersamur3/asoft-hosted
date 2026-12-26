@@ -1,0 +1,46 @@
+// A made-up source for the edit list "audio": every anchor once, between lines of its own.
+// (before anchor 0)
+extern kmod_info_t g_kernel_kmod_info;
+// (before anchor 1)
+    bool isInput;
+// (before anchor 2)
+    uint32_t channels() const { return isInput ? InputChannels : OutputChannels; }
+// (before anchor 3)
+        transportSet(!isInput, true);
+// (before anchor 4)
+        transportSet(!isInput, false);
+// (before anchor 5)
+            const uint32_t played = droidvm_snd_play(at, PeriodFrames);
+// (before anchor 6)
+            droidvm_audio_played = droidvm_audio_played + played;
+// (before anchor 7)
+        droidvm_audio_periods = droidvm_audio_periods + 1;
+// (before anchor 8)
+    DroidVMAudioDevice *device = OSTypeAlloc(DroidVMAudioDevice);
+// (before anchor 9)
+    setNumber(e, "output latency", Latency);
+// (before anchor 10)
+    bool speaker = publishDevice(resources, false, "Speaker", "droidvm-audio-out");
+    bool mic = publishDevice(resources, true, "Mic", "droidvm-audio-in");
+// (before anchor 11)
+    IOLog("DroidVMAudio: published Speaker=%d Mic=%d as IOAudio2Devices\n", speaker, mic);
+// (before anchor 11a)
+        const uint64_t deadline = startTime + absolute(done + PeriodFrames);
+// (before anchor 11b)
+        else clock_delay_until(deadline);
+// (before anchor 12)
+    uint64_t done = 0;
+// (before anchor 13)
+    setNumber(e, "output safety offset", SafetyOffset);
+// (before anchor 14)
+    if (OSArray *a = OSArray::withCapacity(1)) { e->setProperty("controls", a); a->release(); }
+// (before anchor 15)
+bool DroidVMAudioDevice::start(IOService *provider) {
+// (before anchor 16)
+    case 2:                                                // SetControlValue: no controls are published
+        return kIOReturnBadArgument;
+// (before anchor 17)
+        int16_t *at = buffer + uint32_t(done % RingFrames) * ch;
+// (before anchor 18)
+        done += PeriodFrames;
+// (the end)

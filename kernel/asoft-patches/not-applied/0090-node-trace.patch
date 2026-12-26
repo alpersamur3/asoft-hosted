@@ -1,0 +1,195 @@
+# 0090 (ours, diagnostic): asoft-node-trace=1 prints, for up to 80 execs of paths inside a .app, the exec'd vnode's fsid/fsid64/
+# file ID and mount, a fresh lookup of the bundle directory and of the path, and vnode_getparent, to see which node LaunchServices
+# is handed for a process. Off by default.
+diff -urN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-07 18:24:08.637314700 +0300
++++ b/bsd/kern/kern_exec.c	2026-12-07 18:24:08.668799500 +0300
+@@ -7660,6 +7660,177 @@
+  *	vnode_getattr:???
+  *	vnode_authorize:???
+  */
++#if XNU_HOSTED
++/*
++ * asoft (0090): a diagnostic for CommCenter's -9499 on Settings.
++ * For up to 80 execs of a ".app/" executable it prints the exec'd vnode's node
++ * and the nodes its path resolves to now (the bundle directory, the executable
++ * and the parent vnode). Off unless the boot argument asoft-node-trace=1.
++ */
++#define ASOFT_NODE_TRACE_MAX 80
++
++static void
++asoft_node_ids(vnode_t vnp, vfs_context_t ctx, uint32_t *fsid, uint32_t *fsid64a, uint32_t *fsid64b,
++    uint64_t *fileid, char *fstype, size_t fstype_len, uint32_t *mnt_fsid)
++{
++	struct vnode_attr va;
++
++	*fsid = 0;
++	*fsid64a = 0;
++	*fsid64b = 0;
++	*fileid = 0;
++	if (fstype != NULL) {
++		fstype[0] = '\0';
++	}
++	if (mnt_fsid != NULL) {
++		*mnt_fsid = 0;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_fsid);
++	VATTR_WANTED(&va, va_fsid64);
++	VATTR_WANTED(&va, va_fileid);
++	if (vnode_getattr(vnp, &va, ctx) == 0) {
++		if (VATTR_IS_SUPPORTED(&va, va_fsid)) {
++			*fsid = (uint32_t)va.va_fsid;
++		}
++		if (VATTR_IS_SUPPORTED(&va, va_fsid64)) {
++			*fsid64a = (uint32_t)va.va_fsid64.val[0];
++			*fsid64b = (uint32_t)va.va_fsid64.val[1];
++		}
++		if (VATTR_IS_SUPPORTED(&va, va_fileid)) {
++			*fileid = (uint64_t)va.va_fileid;
++		}
++	}
++	mount_t mp = vnode_mount(vnp);
++	if (mp != NULL) {
++		struct vfsstatfs *sp = vfs_statfs(mp);
++		if (sp != NULL) {
++			if (fstype != NULL) {
++				strlcpy(fstype, sp->f_fstypename, fstype_len);
++			}
++			if (mnt_fsid != NULL) {
++				*mnt_fsid = (uint32_t)sp->f_fsid.val[0];
++			}
++		}
++	}
++}
++
++static void
++asoft_node_trace(struct image_params *imgp)
++{
++	static int enabled = -1;
++	static int printed = 0;
++	vnode_t vp = imgp->ip_vp;
++
++	if (enabled < 0) {
++		uint32_t arg = 0;
++		(void)PE_parse_boot_argn("asoft-node-trace", &arg, sizeof(arg));
++		enabled = arg != 0 ? 1 : 0;
++	}
++	if (enabled == 0 || vp == NULLVP || os_atomic_load(&printed, relaxed) >= ASOFT_NODE_TRACE_MAX) {
++		return;
++	}
++
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	if (path == NULL) {
++		return;
++	}
++	int len = MAXPATHLEN;
++	if (vn_getpath(vp, path, &len) != 0 || strnstr(path, ".app/", MAXPATHLEN) == NULL) {
++		kfree_data(path, MAXPATHLEN);
++		return;
++	}
++	if (os_atomic_inc_orig(&printed, relaxed) >= ASOFT_NODE_TRACE_MAX) {
++		kfree_data(path, MAXPATHLEN);
++		return;
++	}
++
++	vfs_context_t kctx = vfs_context_kernel();
++	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
++
++	/* the exec'd vnode */
++	uint32_t v_fsid, v_fs64a, v_fs64b, v_mfsid;
++	uint64_t v_file;
++	char v_type[MFSTYPENAMELEN];
++	asoft_node_ids(vp, kctx, &v_fsid, &v_fs64a, &v_fs64b, &v_file, v_type, sizeof(v_type), &v_mfsid);
++	char mnton[64];
++	mnton[0] = '\0';
++	mount_t vmp = vnode_mount(vp);
++	if (vmp != NULL && vfs_statfs(vmp) != NULL) {
++		strlcpy(mnton, vfs_statfs(vmp)->f_mntonname, sizeof(mnton));
++	}
++
++	/* the bundle directory: the path cut at the last '/' */
++	char *dirpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	int derr = -1;
++	uint32_t d_fsid = 0, d_a, d_b, d_mfsid = 0;
++	uint64_t d_file = 0;
++	char d_type[MFSTYPENAMELEN];
++	d_type[0] = '\0';
++	vnode_t dvp = NULLVP;
++	if (dirpath != NULL) {
++		strlcpy(dirpath, path, MAXPATHLEN);
++		char *slash = NULL;
++		for (char *c = dirpath; *c != '\0'; ++c) {
++			if (*c == '/') {
++				slash = c;
++			}
++		}
++		if (slash != NULL && slash != dirpath) {
++			*slash = '\0';
++		}
++		derr = vnode_lookup(dirpath, 0, &dvp, kctx);
++		if (derr == 0) {
++			asoft_node_ids(dvp, kctx, &d_fsid, &d_a, &d_b, &d_file, d_type, sizeof(d_type), &d_mfsid);
++		} else {
++			dvp = NULLVP;
++			derr = -1;
++		}
++	}
++
++	/* the executable path again */
++	int lerr = -1;
++	int same = 0;
++	uint32_t l_fsid = 0, l_a, l_b;
++	uint64_t l_file = 0;
++	vnode_t lvp = NULLVP;
++	if (vnode_lookup(path, 0, &lvp, kctx) == 0) {
++		lerr = 0;
++		same = (lvp == vp);
++		asoft_node_ids(lvp, kctx, &l_fsid, &l_a, &l_b, &l_file, NULL, 0, NULL);
++		vnode_put(lvp);
++	}
++
++	/* the parent vnode */
++	int perr = -1;
++	int pdir = 0;
++	uint32_t p_fsid = 0, p_a, p_b;
++	uint64_t p_file = 0;
++	vnode_t pvp = vnode_getparent(vp);
++	if (pvp != NULLVP) {
++		perr = 0;
++		pdir = (pvp == dvp);
++		asoft_node_ids(pvp, kctx, &p_fsid, &p_a, &p_b, &p_file, NULL, 0, NULL);
++		vnode_put(pvp);
++	}
++
++	printf("asoft-node: %s[%d] exec %s: vp fsid 0x%x/fsid64 0x%x:0x%x file 0x%llx on %s %s (0x%x); dir lookup fsid 0x%x file 0x%llx on %s (0x%x); path lookup same %d fsid 0x%x file 0x%llx; parent fsid 0x%x file 0x%llx same-as-dir %d; errors l%d/d%d/p%d\n",
++	    p != NULL ? proc_best_name(p) : "?", p != NULL ? proc_getpid(p) : -1, path,
++	    v_fsid, v_fs64a, v_fs64b, (unsigned long long)v_file, v_type, mnton, v_mfsid,
++	    d_fsid, (unsigned long long)d_file, d_type, d_mfsid,
++	    same, l_fsid, (unsigned long long)l_file,
++	    p_fsid, (unsigned long long)p_file, pdir, lerr, derr, perr);
++
++	if (dvp != NULLVP) {
++		vnode_put(dvp);
++	}
++	if (dirpath != NULL) {
++		kfree_data(dirpath, MAXPATHLEN);
++	}
++	kfree_data(path, MAXPATHLEN);
++}
++#endif /* XNU_HOSTED */
++
+ static int
+ exec_check_permissions(struct image_params *imgp)
+ {
+@@ -7754,6 +7925,10 @@
+ 
+ 	/* XXX May want to indicate to underlying FS that vnode is open */
+ 
++#if XNU_HOSTED
++	asoft_node_trace(imgp);
++#endif /* XNU_HOSTED */
++
+ 	return error;
+ }
+ 

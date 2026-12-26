@@ -1,0 +1,326 @@
+asoft hosted 0170 (iOS 27 24A446): a report of where the guest's memory is, off by default.
+
+asoft-mem-report=SECONDS (0, the default: never) makes the free-page thread (0058) print the tasks by footprint, the
+large resident regions of the six largest tasks, the kernel's wired memory by tag, zone and kext, the shared region
+and the page counts. It changes nothing. iOS 27 seals the shared region's map: it is read without its lock (the lock
+asserts !vm_map_is_sealed).
+
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -2163,6 +2163,287 @@
+ 	    hosted_fr_stats.longest_run, hosted_fr_stats.neighbours);
+ }
+ 
++/*
++ * asoft hosted 0092: where the guest's memory is (asoft-mem-report=SECONDS; 0, the default: never). The free-page
++ * thread prints, every SECONDS:
++ *   asoft-mem-tasks: N tasks, footprint F MiB (internal I, compressed C, iokit K)
++ *   asoft-mem-tasks: NAME[PID<PPID] fFOOT iINTERNAL cCOMPRESSED kIOKIT jPRIORITY; ...        (KiB; four tasks a line,
++ *                    largest footprint first; j = the memorystatus priority band)
++ *   asoft-mem-site: flags 0x.. site S tag T size N KiB mapped M KiB NAME                     (vm_page_diagnose's rows of
++ *                    1 MiB and more: the kernel's wired memory by tag, kext, zone and counter)
++ *   asoft-mem-shared: the shared region: N objects, R MiB resident (W wired), I MiB of it internal
++ *   asoft-mem-big: NAME[PID] xMIB.KIB(tag T, resident R) ...   (regions of 8 MiB and more with that much resident, of the
++ *                    six tasks with the largest footprint: the GPU pools by their size)
++ * Read only: nothing is changed by it.
++ */
++static TUNABLE(uint32_t, hosted_mr_every_s, "asoft-mem-report", 0);
++#include <vm/vm_shared_region_xnu.h>
++#include <vm/vm_shared_region_internal.h>
++#include <mach/kmod.h>
++struct proc;
++extern void proc_iterate(unsigned int flags, int (*callout)(struct proc *, void *), void *arg,
++    int (*filterfn)(struct proc *, void *), void *filterarg);
++extern task_t proc_task(struct proc *);
++extern int proc_pid(struct proc *);
++extern int proc_ppid(struct proc *);
++extern const char *proc_best_name(struct proc *);
++extern int proc_get_memstat_priority(struct proc *, boolean_t);
++extern uint64_t get_task_phys_footprint(task_t);
++extern uint64_t get_task_internal(task_t);
++extern uint64_t get_task_compressed(task_t);
++extern uint64_t get_task_iokit_mapped(task_t);
++extern struct proc *proc_find(int pid);
++extern int proc_rele(struct proc *p);
++extern kmod_info_t *kmod;
++
++#define HOSTED_MR_TASKS 768
++struct hosted_mr_task {
++	int      pid, ppid, prio;
++	uint64_t foot, internal, compressed, iokit;
++	char     name[20];
++};
++static struct hosted_mr_task hosted_mr_tasks[HOSTED_MR_TASKS];
++static uint16_t hosted_mr_order[HOSTED_MR_TASKS];
++static uint32_t hosted_mr_count;
++
++static int
++hosted_mr_visit(struct proc *p, __unused void *arg)
++{
++	task_t task = proc_task(p);
++	if (task == TASK_NULL || hosted_mr_count >= HOSTED_MR_TASKS) {
++		return 0;                               /* PROC_RETURNED */
++	}
++	struct hosted_mr_task *t = &hosted_mr_tasks[hosted_mr_count++];
++	t->pid = proc_pid(p);
++	t->ppid = proc_ppid(p);
++	t->prio = proc_get_memstat_priority(p, TRUE);
++	t->foot = get_task_phys_footprint(task);
++	t->internal = get_task_internal(task);
++	t->compressed = get_task_compressed(task);
++	t->iokit = get_task_iokit_mapped(task);
++	strlcpy(t->name, proc_best_name(p), sizeof(t->name));
++	return 0;
++}
++
++/* The lines go out in small groups with a pause: the console is a serial line the host reads. */
++static void
++hosted_mr_pause(void)
++{
++	assert_wait_timeout((event_t)&hosted_mr_count, THREAD_UNINT, 5, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++hosted_mr_log_tasks(void)
++{
++	uint64_t foot = 0, internal = 0, compressed = 0, iokit = 0;
++
++	hosted_mr_count = 0;
++	proc_iterate(1U /* PROC_ALLPROCLIST */, hosted_mr_visit, NULL, NULL, NULL);
++	for (uint32_t i = 0; i < hosted_mr_count; i++) {      /* insertion sort, largest footprint first */
++		uint32_t j = i;
++		while (j > 0 && hosted_mr_tasks[hosted_mr_order[j - 1]].foot < hosted_mr_tasks[i].foot) {
++			hosted_mr_order[j] = hosted_mr_order[j - 1];
++			j--;
++		}
++		hosted_mr_order[j] = (uint16_t)i;
++		foot += hosted_mr_tasks[i].foot;
++		internal += hosted_mr_tasks[i].internal;
++		compressed += hosted_mr_tasks[i].compressed;
++		iokit += hosted_mr_tasks[i].iokit;
++	}
++	printf("asoft-mem-tasks: %u tasks, footprint %llu MiB (internal %llu, compressed %llu, iokit %llu)\n", hosted_mr_count,
++	    foot >> 20, internal >> 20, compressed >> 20, iokit >> 20);
++	for (uint32_t i = 0; i < hosted_mr_count; i += 4) {
++		char   line[240];
++		size_t at = 0;
++		for (uint32_t k = i; k < i + 4 && k < hosted_mr_count; k++) {
++			const struct hosted_mr_task *t = &hosted_mr_tasks[hosted_mr_order[k]];
++			int n = snprintf(line + at, sizeof(line) - at, "%s[%d<%d] f%llu i%llu c%llu k%llu j%d; ", t->name, t->pid, t->ppid,
++			    t->foot >> 10, t->internal >> 10, t->compressed >> 10, t->iokit >> 10, t->prio);
++			if (n < 0 || (size_t)n >= sizeof(line) - at) {
++				break;
++			}
++			at += (size_t)n;
++		}
++		line[at] = 0;
++		printf("asoft-mem-tasks: %s\n", line);
++		if ((i & 31) == 28) {
++			hosted_mr_pause();
++		}
++	}
++}
++
++extern vm_map_t get_task_map(task_t);
++extern kern_return_t mach_vm_region_recurse(vm_map_t, mach_vm_address_t *, mach_vm_size_t *, uint32_t *,
++    vm_region_recurse_info_t, mach_msg_type_number_t *);
++#define HOSTED_MR_BIG (8ull << 20)
++static void
++hosted_mr_log_big(void)
++{
++	for (uint32_t i = 0; i < hosted_mr_count && i < 6; i++) {
++		const struct hosted_mr_task *t = &hosted_mr_tasks[hosted_mr_order[i]];
++		struct proc *p = proc_find(t->pid);
++		if (p == NULL) {
++			continue;
++		}
++		vm_map_t map = t->pid == 0 ? VM_MAP_NULL : get_task_map(proc_task(p));
++		char   line[240];
++		size_t at = 0;
++		uint32_t found = 0;
++		mach_vm_address_t address = 0;
++		for (uint32_t seen = 0; map != VM_MAP_NULL && seen < 20000; seen++) {
++			mach_vm_size_t size = 0;
++			uint32_t depth = 0;                     /* the shared region is one submap entry: not entered */
++			vm_region_submap_info_data_64_t info;
++			mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
++			if (mach_vm_region_recurse(map, &address, &size, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS) {
++				break;
++			}
++			if (!info.is_submap && size >= HOSTED_MR_BIG && ptoa_64(info.pages_resident) >= HOSTED_MR_BIG) {
++				int n = snprintf(line + at, sizeof(line) - at, "%llu KiB (tag %u, resident %llu); ", size >> 10,
++				    info.user_tag, ptoa_64(info.pages_resident) >> 10);
++				if (n > 0 && (size_t)n < sizeof(line) - at) {
++					at += (size_t)n;
++				}
++				if (++found % 4 == 0) {
++					printf("asoft-mem-big: %s[%d] %s\n", t->name, t->pid, line);
++					at = 0;
++				}
++			}
++			address += size;
++		}
++		if (at != 0) {
++			printf("asoft-mem-big: %s[%d] %s\n", t->name, t->pid, line);
++		}
++		proc_rele(p);
++		hosted_mr_pause();
++	}
++}
++
++static void
++hosted_mr_log_sites(void)
++{
++	uint32_t n = vm_page_diagnose_estimate() + 64;
++	vm_size_t size = (vm_size_t)n * sizeof(mach_memory_info_t);
++	mach_memory_info_t *info = kalloc_data(size, Z_WAITOK | Z_ZERO);
++	uint32_t printed = 0;
++
++	if (info == NULL) {
++		return;
++	}
++	if (vm_page_diagnose(info, n, 0, false) == KERN_SUCCESS) {
++		for (uint32_t i = 0; i < n; i++) {
++			const char *name = info[i].name;
++			if (info[i].size < (1ull << 20) && info[i].mapped < (1ull << 20)) {
++				continue;
++			}
++			if ((info[i].flags & VM_KERN_SITE_TYPE) == VM_KERN_SITE_KMOD && !(info[i].flags & VM_KERN_SITE_NAMED)) {
++				for (kmod_info_t *k = kmod; k != NULL; k = k->next) {
++					if ((uint64_t)k->id == info[i].site) {
++						name = k->name;
++						break;
++					}
++				}
++			}
++			printf("asoft-mem-site: flags 0x%llx site %llu tag %u size %llu KiB mapped %llu KiB %.80s\n", info[i].flags,
++			    info[i].site, info[i].tag, info[i].size >> 10, info[i].mapped >> 10, name);
++			if ((++printed & 7) == 0) {
++				hosted_mr_pause();
++			}
++		}
++	}
++	kfree_data(info, size);
++}
++
++static void
++hosted_mr_log_shared(void)
++{
++	/* SpringBoard's and every daemon's region: launchd's */
++	struct proc *p1 = proc_find(1);
++	struct vm_shared_region *sr = NULL;
++	vm_object_t seen[96];
++	uint32_t nseen = 0;
++	uint64_t resident = 0, wired = 0, internal = 0;
++
++	if (p1 != NULL) {
++		sr = vm_shared_region_get(proc_task(p1));       /* a reference, dropped at the end */
++		proc_rele(p1);
++	}
++	if (sr == NULL) {
++		printf("asoft-mem-shared: launchd has no shared region\n");
++		return;
++	}
++	vm_map_t map = vm_shared_region_vm_map(sr);
++	if (map == VM_MAP_NULL) {
++		vm_shared_region_deallocate(sr);
++		return;
++	}
++	VM_MAP_LOCK_CTX_DECLARE(ctx);
++	vm_map_entry_t entry;
++	/* iOS 27 seals the shared region's map: it never changes again, takes no lock (the lock asserts) and is read as it is */
++	const bool sealed = vm_map_is_sealed(map);
++	if (!sealed) {
++		vm_map_ilk_lock(map);
++		if (vm_map_range_sh_lock(ctx, &map, VMRL_WHOLE_MAP_START, VMRL_WHOLE_MAP_END,
++		    VMRL_SH_STREAM | VMRL_SH_WHOLE_MAP | VMRL_SH_ILK_LOCKED | VMRL_SH_NO_DESCEND_TRANSPARENT) != KERN_SUCCESS) {
++			vm_shared_region_deallocate(sr);
++			return;
++		}
++	}
++	for (entry = sealed ? vm_map_first_entry(map) : vm_map_range_stream_next(ctx);
++	    sealed ? entry != vm_map_to_entry(map) : entry != VM_MAP_ENTRY_NULL;
++	    entry = sealed ? entry->vme_next : vm_map_range_stream_next(ctx)) {
++		if (entry->is_sub_map) {
++			continue;
++		}
++		vm_object_t object = VME_OBJECT(entry);
++		for (int depth = 0; object != VM_OBJECT_NULL && depth < 8; depth++) {
++			bool had = false;
++			for (uint32_t i = 0; i < nseen; i++) {
++				had = had || seen[i] == object;
++			}
++			vm_object_lock_shared(object);
++			vm_object_t next = object->shadow;
++			if (!had && nseen < 96) {
++				seen[nseen++] = object;
++				resident += object->resident_page_count;
++				wired += object->wired_page_count;
++				if (object->internal) {
++					internal += object->resident_page_count;
++				}
++			}
++			vm_object_unlock(object);
++			object = next;
++		}
++	}
++	if (!sealed) {
++		vm_map_range_sh_unlock(ctx, &map);
++	}
++	vm_shared_region_deallocate(sr);
++	printf("asoft-mem-shared: the shared region: %u objects, %llu MiB resident (%llu wired), %llu MiB of it internal\n", nseen,
++	    HOSTED_FR_MIB(resident), HOSTED_FR_MIB(wired), HOSTED_FR_MIB(internal));
++}
++
++extern uint32_t memstat_critical_threshold, memstat_idle_threshold, memstat_soft_threshold;
++extern unsigned int memorystatus_level;
++static void
++hosted_mr_log(void)
++{
++	hosted_mr_log_tasks();
++	hosted_mr_log_big();
++	hosted_mr_log_sites();
++	hosted_mr_log_shared();
++	printf("asoft-mem-pages: external %llu MiB, internal %llu, cleaned %llu, xpmapped external %llu, pageable external %llu, "
++	    "stolen %llu, kernelcache %llu\n", HOSTED_FR_MIB(counter_load(&vm_page_external_count)), HOSTED_FR_MIB(counter_load(&vm_page_internal_count)),
++	    HOSTED_FR_MIB(vm_page_cleaned_count), HOSTED_FR_MIB(vm_page_xpmapped_external_count),
++	    HOSTED_FR_MIB(vm_page_pageable_external_count), HOSTED_FR_MIB(vm_page_stolen_count),
++	    HOSTED_FR_MIB(vm_page_kernelcache_count));
++	printf("asoft-mem-limits: free target %u, min %u, reserved %u pages; memorystatus level %u%%, thresholds (pages) critical %u, idle %u, soft %u\n",
++	    vm_page_free_target, vm_page_free_min, vm_page_free_reserved, memorystatus_level, memstat_critical_threshold, memstat_idle_threshold,
++	    memstat_soft_threshold);
++}
++
+ static void
+ hosted_fr_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -2174,6 +2455,8 @@
+ 	uint64_t last_log = 0, log_every = 0;
+ 
+ 	nanoseconds_to_absolutetime((uint64_t)hosted_fr_log_s * NSEC_PER_SEC, &log_every);
++	uint64_t last_mr = mach_absolute_time(), mr_every = 0;       /* asoft 0092 */
++	nanoseconds_to_absolutetime((uint64_t)hosted_mr_every_s * NSEC_PER_SEC, &mr_every);
+ 	for (;;) {
+ 		bool active = false;
+ 		/* the free target is read each time: it is a sysctl (kern.vm_page_free_target) */
+@@ -2238,6 +2521,10 @@
+ 			last_log = now;
+ 			hosted_fr_log();
+ 		}
++		if (hosted_mr_every_s != 0 && now - last_mr >= mr_every) {
++			last_mr = now;
++			hosted_mr_log();
++		}
+ 		assert_wait_timeout((event_t)&hosted_fr_stats, THREAD_UNINT, MAX(hosted_fr_period_ms, 10u), NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 	}
+@@ -2256,7 +2543,7 @@
+ 	    vm_page_free_target, hosted_fr_keep_mb, hosted_fr_hysteresis_mb, MAX(1u, MIN(hosted_fr_batch_pages, HOSTED_FR_BATCH_MAX)),
+ 	    MAX(1u, MIN(hosted_fr_run_pages, HOSTED_FR_RUN_MAX)), hosted_fr_period_ms, os_atomic_load(&hosted_fr_reported, relaxed),
+ 	    vm_page_free_count);
+-	if (!hosted_fr_on && hosted_fr_log_s == 0) {
++	if (!hosted_fr_on && hosted_fr_log_s == 0 && hosted_mr_every_s == 0) {
+ 		return;
+ 	}
+ 	if (kernel_thread_start_priority(hosted_fr_thread, NULL, BASEPRI_UTILITY, &thread) == KERN_SUCCESS) {

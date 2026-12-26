@@ -1,0 +1,132 @@
+# 0090 (ours): a platform process is not refused a name lookup by the iPhone's platform sandbox profile.
+# The watch kernel collection is made of the iPhone's kernelcache (iOS 27.0.1, 24A446), so the Sandbox kext carries the
+# iPhone's platform profile ("Protobox"), which refuses every service name it does not list, and it lists none that only
+# watchOS has. launchd's sandbox_check_by_audit_token("mach-lookup", name) = __mac_syscall("Sandbox", 2, request) came back
+# refused (error 159: "Protobox: UserEventAgent(28) deny(1) mach-lookup com.apple.magicswitchd.checkin"), the MagicSwitch plug-in's
+# XPC connection went invalid, its handler cleared the work queue, and the wrist callback did dispatch_async(NULL): UserEventAgent
+# crashed (EXC_BAD_ACCESS at 0x54) every 6 to 28 s. When launchd asks about a name filter (6 global-name, 7 local-name,
+# 0x32 xpc-service-name) for a process that is a platform binary, a refusal becomes "allowed". Apps (their own profiles), other
+# callers and other filters are untouched. One line per process and name: "asoft-sandbox: PROC[PID] NAME refused by the platform
+# profile, allowed (0090)". asoft-sandbox-allow=0 turns it off.
+# Why not the watch's own profile: its Sandbox kext (3051.40.81, watchOS 27.2) and the iPhone's (3051.0.52) hold the profile bundle in
+# __TEXT.__const with another layout (16 header bytes more in the iPhone's, 48 against 34 profiles, every later offset +0x10, and
+# the kext code addresses its own static tables at fixed offsets behind the bundle), and a whole watch kext cannot be bound to this
+# kernel: its xnu imports are addresses of the watch kernelcache, which the pins (pairs/stubs/reviewed-24A446) do not cover.
+# Applies on top of 0083 (same file, security/mac_base.c).
+diff -urN a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c	2026-12-16 20:39:57.061628788 +0300
++++ b/security/mac_base.c	2026-12-16 20:39:57.125628793 +0300
+@@ -73,6 +73,7 @@
+ #include <string.h>
+ #include <security/mac_internal.h>
+ #include <security/mac_mach_internal.h>
++#include <sys/codesign.h>
+ #include <sys/param.h>
+ #include <sys/vnode.h>
+ #include <sys/vnode_internal.h>
+@@ -1566,6 +1567,94 @@
+ extern int asoft_sapd_dyld_policy(proc_t p, user_addr_t arg, int error);
+ #endif
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0090, ours): the watch's platform processes are not refused a mach-lookup by the iPhone's platform profile.
++ *
++ * The kernel collection of the watch is made of the iPhone's kernelcache (iOS 27.0.1, 24A446), so its Sandbox kext carries
++ * the iPhone's platform profile ("Protobox"), which has no rule for the services only watchOS has: it refuses what it does
++ * not list. launchd asks it with sandbox_check_by_audit_token("mach-lookup", name) = __mac_syscall("Sandbox", 2, request);
++ * the kext writes its answer (0 = allowed) to the 64-bit word request[0] points to. The refusal made the MagicSwitch plug-in's
++ * XPC connection of UserEventAgent invalid, and its handler cleared the queue the wrist callback then dispatched on
++ * (dispatch_async(NULL), EXC_BAD_ACCESS at 0x54, every 6 to 28 s). The watch's own profile cannot be used here (its Sandbox
++ * kext is from another kernelcache build and its profile bundle has another layout: notes in the commit), so:
++ *
++ * request = { result*, pid, op, filter, value*, flags, ... } (libsystem_sandbox 24S118). When launchd (the caller) asks about
++ * a name filter (6 global-name, 7 local-name, 0x32 xpc-service-name: sandbox_check_by_audit_token's types 2, 3 and 12) for
++ * a process that is a platform binary, a refusal is turned into "allowed" after the kext gave it. Not touched: every other
++ * process (apps and their containers keep their profile), every other caller, every other filter (files, sysctl, iokit).
++ * One line per process and name the first time, "asoft-sandbox: PROC[PID] NAME refused by the platform profile, allowed
++ * (0090)". asoft-sandbox-allow=0 turns it off.
++ * Limit: the iPhone profile's lookup restrictions between system daemons are not enforced on the watch, not even those the
++ * watch's own profile has too. That is no loss of a boundary here (the guest is one process tree under the host), but a
++ * lookup the real watch would refuse now succeeds.
++ */
++static TUNABLE(int, asoft_sandbox_allow_on, "asoft-sandbox-allow", 1);
++#define ASOFT_SANDBOX_SEEN 64
++static struct {
++	int32_t pid;
++	uint32_t hash;
++} asoft_sandbox_seen[ASOFT_SANDBOX_SEEN];
++static uint32_t asoft_sandbox_seen_count;
++
++static bool
++asoft_sandbox_first(int32_t pid, const char *name)
++{
++	uint32_t h = 5381;
++	for (const char *c = name; *c; c++) {
++		h = h * 33 + (uint8_t)*c;
++	}
++	for (uint32_t i = 0; i < asoft_sandbox_seen_count && i < ASOFT_SANDBOX_SEEN; i++) {
++		if (asoft_sandbox_seen[i].pid == pid && asoft_sandbox_seen[i].hash == h) {
++			return false;
++		}
++	}
++	uint32_t slot = os_atomic_inc_orig(&asoft_sandbox_seen_count, relaxed);
++	if (slot >= ASOFT_SANDBOX_SEEN) {
++		return false;
++	}
++	asoft_sandbox_seen[slot].pid = pid;
++	asoft_sandbox_seen[slot].hash = h;
++	return true;
++}
++
++static void
++asoft_sandbox_allow(proc_t caller, user_addr_t arg)
++{
++	uint64_t request[5];
++	uint64_t result = 0, zero = 0;
++	char name[128];
++	size_t length;
++
++	if (!asoft_sandbox_allow_on || proc_pid(caller) != 1 || copyin(arg, request, sizeof(request)) != 0 || request[0] == 0) {
++		return;
++	}
++	if (request[3] != 6 && request[3] != 7 && request[3] != 0x32) {
++		return;
++	}
++	if (copyin((user_addr_t)request[0], &result, sizeof(result)) != 0 || result == 0) {
++		return;
++	}
++	if (request[4] == 0 || copyinstr((user_addr_t)request[4], name, sizeof(name), &length) != 0) {
++		return;
++	}
++	proc_t target = proc_find((int)(uint32_t)request[1]);
++	if (target == PROC_NULL) {
++		return;
++	}
++	const bool platform = csproc_get_platform_binary(target) != 0;
++	char pname[MAXCOMLEN + 1];
++	strlcpy(pname, proc_best_name(target), sizeof(pname));
++	proc_rele(target);
++	if (!platform) {
++		return;
++	}
++	if (copyout(&zero, (user_addr_t)request[0], sizeof(zero)) == 0 && asoft_sandbox_first((int32_t)request[1], name)) {
++		printf("asoft-sandbox: %s[%d] %s refused by the platform profile, allowed (0090)\n", pname, (int)(uint32_t)request[1], name);
++	}
++}
++#endif
++
+ int
+ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ {
+@@ -1639,6 +1728,10 @@
+ 	if (uap->call == 90 && strcmp(target, "AMFI") == 0) {
+ 		error = asoft_sapd_dyld_policy(p, uap->arg, error);
+ 	}
++	/* OneiOS hosted (0090, ours): see asoft_sandbox_allow. */
++	if (uap->call == 2 && error == 0 && strcmp(target, "Sandbox") == 0) {
++		asoft_sandbox_allow(p, uap->arg);
++	}
+ #endif
+ 	return error;
+ }

@@ -1,0 +1,11 @@
+M=/root/asoft-watch
+A9=/root/oneios-sync-1206/appstore-kernel
+NOPC=/root/asoft-kernel-nopc
+W=/root/work/oneios/out/kernel-hosted-pc/unixnu/oneios/ios-27.0.1-24A446/oneios_hosted
+T=/root/work/oneios/out/toolchain
+export UNIXNU_DEVICE=/root/work/oneios/out/hosted-device-pc
+export CROSS_CLANG=$T/unixnu/llvm/bin/clang
+export ONEIOS_IOS_VERSION=27.0
+export UNIXNU_TOOLCHAIN=$T/unixnu
+export PATH=/usr/lib/llvm-23/bin:$T/unixnu/hostbin:$PATH
+export UNIXNU_SDKROOT=$W/tree/.cache/fakeroot

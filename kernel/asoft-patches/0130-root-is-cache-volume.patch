@@ -1,0 +1,298 @@
+asoft hosted 0130 (iOS 27 24A446 kernel): an image set with an OS volume and no SystemOS volume boots with the root volume as the cache volume.
+
+watchOS 27.2 (24S118) keeps its dyld shared cache in the OS volume itself (/System/Library/Caches/com.apple.dyld) and ships no
+cryptexes, so its image set has an "os" disk and no "systemos" (and no "app") disk. native_owner_cache_prepare returned ENXIO
+for it (a panic in load_init_program). Now, when the device tree has a node with oneios,role "os" and a volume UUID and no node with role "systemos"
+(native_dt_root_is_cache, IOKitBSDInit.cpp: read from the IODeviceTree plane that xnuhost wrote before the kernel started, once,
+and not from the disk drivers started so far, so a SystemOS disk whose driver is late keeps the old path; an unreadable tree is the old path;
+oneios_hosted_root_is_cache in oneios_hosted_root.c returns that answer):
+  - native_owner_cache_prepare mounts no union. It keeps the root authorization (read-only, native_verified_block_root_authorized
+    on the root's device, checked again at the end), requires that the OS volume the set names is on the device the root is
+    mounted from (native_verified_block_volume_device, one match), that the root is still the original root, read-only and
+    APFS, and that its device is verified; then the cache counts as authorized by the root. The environment stays unset
+    (dyld's own cache folder), AMFI's SystemOS answer (oneios_systemos_verified) is not given (the root is MNT_ROOTFS).
+  - The boot manifest is the root's alone: native_owner_publish_boot_manifest_root (IOKitBSDInit.cpp) hashes the root volume's
+    identity in the domain "VerifiedRoot.OwnerBootSet.RootOnly.v1" and publishes it through the tail the two-volume function now
+    shares (native_owner_publish_digest, same checks: no existing identity replaced, read back through IOGetBootManifestHash).
+    native_owner_publish_boot_manifest still refuses the same device for both roles. Software AES starts and the dyld flag
+    (bit 3) is set as on the normal path, both after the manifest.
+  - native_cryptex_os_view (kern_exec.c) and oneios_cryptex_views (oneios_hosted_root.c) leave out the OS cryptex view
+    (/System and /usr bound under Cryptexes/OS): the preboot unions stay. Nothing waits: a missing "app" disk is still the
+    immediate ENXIO of oneios_cryptex_views.
+The boot log says it once at the decision: "asoft: image set has an OS volume and no SystemOS volume: the root volume is the cache
+volume ..." and once where the cryptex view is skipped. A set with a SystemOS volume takes the same path with the same checks.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8211,6 +8211,9 @@
+ extern int native_verified_block_volume_device(const char *, dev_t *, char *, size_t);
+ #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
+ extern int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const char *);
++#if XNU_HOSTED
++extern int native_owner_publish_boot_manifest_root(dev_t, const char *);
++#endif
+ #endif
+ #if defined(XNU_OWNER_CACHE_STARTUP) && XNU_OWNER_CACHE_STARTUP
+ extern void commpage_update_dyld_flags(uint64_t);
+@@ -8244,18 +8247,30 @@
+ #define XNU_OWNER_CACHE_VOLUME_UUID "7A23BAC7-E86D-4DF4-B181-E6D80F212AE5"
+ #endif
+ 	const char *volume = XNU_OWNER_CACHE_VOLUME_UUID;
++	int root_is_cache = 0;      /* asoft (0130): hosted, an OS volume and no SystemOS volume */
+ #if XNU_HOSTED
+ 	/*
+ 	 * OneiOS: the SystemOS and OS volumes are the ones the image set names, read from the device tree nodes of
+ 	 * xnuhost's disks (kernel/patches/oneios-hosted/storage/OneiOSHostedDisk.cpp), not build-time constants.
+ 	 */
+ 	extern int oneios_hosted_volume_uuid(const char *, char *);
++	extern int oneios_hosted_root_is_cache(void);   /* the device tree's answer, worked out once */
+ 	static char hosted_systemos_uuid[37], hosted_os_uuid[37];
+-	if (!oneios_hosted_volume_uuid("systemos", hosted_systemos_uuid) || !oneios_hosted_volume_uuid("os", hosted_os_uuid)) {
++	/*
++	 * asoft (0130): an image set with an OS volume and no SystemOS volume (watchOS: its dyld shared cache is in the OS volume
++	 * itself, /System/Library/Caches/com.apple.dyld, and it has no cryptexes). The root volume is then the cache volume: nothing
++	 * is mounted, and the cache is authorized by the root's own checks below. A set with a SystemOS volume goes the way it did.
++	 */
++	root_is_cache = oneios_hosted_root_is_cache();
++	if ((!root_is_cache && !oneios_hosted_volume_uuid("systemos", hosted_systemos_uuid)) || !oneios_hosted_volume_uuid("os", hosted_os_uuid)) {
+ 		printf("OneiOS: xnuhost's disks name no OS or SystemOS volume (an image set without manifest.json)\n");
+ 		return ENXIO;
+ 	}
+-	volume = hosted_systemos_uuid;
++	volume = root_is_cache ? hosted_os_uuid : hosted_systemos_uuid;
++	if (root_is_cache) {
++		printf("asoft: image set has an OS volume and no SystemOS volume: the root volume is the cache volume (no union mount, "
++		    "dyld finds its shared cache in the root; the cryptex views are skipped)\n");
++	}
+ #undef XNU_OWNER_ROOT_VOLUME_UUID
+ #define XNU_OWNER_ROOT_VOLUME_UUID hosted_os_uuid
+ #endif
+@@ -8304,6 +8319,38 @@
+ 	    native_verified_block_root_authorized(root_device);
+ 	if (!root_authorized) goto done;
+ 	native_owner_cache_stage = 1;
++#if XNU_HOSTED
++	if (root_is_cache) {
++		/*
++		 * asoft (0130): the same facts the mount path above establishes for the cache volume, established for the root: the
++		 * volume the manifest names (the OS volume) is on the device the root is mounted from, which is a verified block
++		 * device (root_authorized: read-only, native_verified_block_root_authorized), the file system is APFS, and the
++		 * root is still read-only. No wait: the root is mounted, so its device is published.
++		 */
++		if (!native_verified_block_volume_device(volume, &selected, device_path, sizeof(device_path)) || selected != root_device) {
++			error = EAUTH;
++			goto done;
++		}
++		strlcpy(native_owner_cache_device_path, device_path, sizeof(native_owner_cache_device_path));
++		native_owner_cache_selected_device = selected;
++		native_owner_cache_mounted_device = root_device;
++		native_owner_cache_readonly = (vfs_flags(root_mount) & MNT_RDONLY) != 0;
++		native_owner_cache_actual_mount_flags = vfs_flags(root_mount);
++		native_owner_cache_current_root = (uintptr_t)rootvnode;
++		native_owner_cache_native_union = 0;
++		cache_authorized = native_owner_cache_readonly && rootvnode == original_os_root &&
++		    !strcmp(vfs_statfs(root_mount)->f_fstypename, "apfs") && native_verified_block_root_authorized(root_device);
++		if (!cache_authorized) {
++			error = EAUTH;
++			goto done;
++		}
++		/* No SystemOS mount to name for AMFI (oneios_systemos_verified), and no environment: dyld's default cache folder. */
++		*envp = USER_ADDR_NULL;
++		native_owner_cache_stage = 6;
++		error = 0;
++		goto done;
++	}
++#endif
+ 	for (int waited = 0; !native_verified_block_volume_device(volume, &selected, device_path,
+ 	    sizeof(device_path)); waited++) { if (waited == 200) goto done; delay(50 * 1000); }   /* published late: up to 10 s */
+ 	strlcpy(native_owner_cache_device_path, device_path, sizeof(native_owner_cache_device_path));
+@@ -8369,6 +8416,12 @@
+ 	native_owner_cache_root_recheck = root_recheck;
+ 	if (!root_recheck) error = EAUTH;
+ #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
++#if XNU_HOSTED
++	if (!error && cache_authorized && root_recheck && root_is_cache) {
++		/* One volume: the digest is the root's alone (native_owner_publish_boot_manifest refuses the same device twice). */
++		if (!native_owner_publish_boot_manifest_root(root_device, XNU_OWNER_ROOT_VOLUME_UUID)) error = EAUTH;
++	} else
++#endif
+ 	if (!error && cache_authorized && root_recheck &&
+ 	    !native_owner_publish_boot_manifest(root_device, XNU_OWNER_ROOT_VOLUME_UUID,
+ 	        selected, volume)) error = EAUTH;
+@@ -9100,6 +9153,17 @@
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
++#if XNU_HOSTED
++	{
++		/* asoft (0130): no SystemOS volume (the root is the cache volume): there is no OS cryptex to show, as on a real watch.
++		 * /private/preboot stays the union above; /System and /usr are not bound under Cryptexes/OS. */
++		extern int oneios_hosted_root_is_cache(void);
++		if (oneios_hosted_root_is_cache()) {
++			native_cryptex_os_status = 0;
++			return;
++		}
++	}
++#endif
+ 	native_cryptex_os_stage = 2;
+ 	if ((error = native_cryptex_os_bind(p, scratch, "/System", "/private/preboot/Cryptexes/OS/System", 0))) {
+ 		native_cryptex_os_status = error;
+--- a/bsd/kern/oneios_hosted_root.c
++++ b/bsd/kern/oneios_hosted_root.c
+@@ -1058,6 +1058,21 @@
+ 	oneios_systemos_known = 1;
+ }
+ 
++/*
++ * asoft (0130): the image set has an OS volume and no SystemOS volume (watchOS 27.2: its dyld shared cache is in the OS
++ * volume itself and it has no cryptexes). Then the root volume is the cache volume: native_owner_cache_prepare (kern_exec.c)
++ * mounts nothing and authorizes the cache by the root's own checks, and the OS cryptex view is skipped (a real watch has none).
++ * Decided from the device tree (a node "os" with a volume UUID and no node "systemos"), never from the drivers started so far:
++ * a SystemOS disk whose driver is late must not turn an iOS set into this mode.
++ */
++int oneios_hosted_root_is_cache(void);
++extern int native_dt_root_is_cache(void);        /* IOKitBSDInit.cpp: from the device tree, worked out once */
++int
++oneios_hosted_root_is_cache(void)
++{
++	return native_dt_root_is_cache();
++}
++
+ static bool
+ oneios_fsid_is(mount_t mp, const fsid_t *want)
+ {
+@@ -1117,7 +1132,10 @@
+ 		return error;
+ 	}
+ 	oneios_cryptex_stage = 2;
+-	if ((error = oneios_mount(p, scratch, "bindfs", "/private/preboot/Cryptexes/OS/System", MNT_RDONLY, "/System")) ||
++	if (oneios_hosted_root_is_cache()) {
++		/* asoft (0130): no SystemOS volume, so no OS cryptex; /private/preboot stays the union above. */
++		printf("asoft: no SystemOS volume: the OS cryptex view (Cryptexes/OS/System, Cryptexes/OS/usr) is skipped\n");
++	} else if ((error = oneios_mount(p, scratch, "bindfs", "/private/preboot/Cryptexes/OS/System", MNT_RDONLY, "/System")) ||
+ 	    (error = oneios_mount(p, scratch, "bindfs", "/private/preboot/Cryptexes/OS/usr", MNT_RDONLY, "/usr"))) {
+ 		return error;
+ 	}
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -615,11 +615,14 @@
+ #include <libkern/crypto/sha2.h>
+ extern "C" int native_verified_block_manifest_sha384(dev_t, const char *, uint8_t[48]);
+ extern "C" int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const char *);
++extern "C" int native_owner_publish_boot_manifest_root(dev_t, const char *);
+ extern "C" {
+ volatile int native_owner_boot_manifest_status = -1;
+ uint8_t native_owner_boot_manifest_hash[48];
+ }
+ 
++static int native_owner_publish_digest(const uint8_t digest[48], const char *domain, size_t domainSize);
++
+ extern "C" int
+ native_owner_publish_boot_manifest(dev_t rootDevice, const char *rootUUID,
+     dev_t cacheDevice, const char *cacheUUID)
+@@ -641,6 +644,13 @@
+ 	SHA384_Update(&context, &cacheRole, sizeof(cacheRole));
+ 	SHA384_Update(&context, cacheDigest, sizeof(cacheDigest));
+ 	SHA384_Final(digest, &context);
++	return native_owner_publish_digest(digest, domain, sizeof(domain));
++}
++
++// The tail both publishers share: the digest and its domain into /chosen, read back through IOGetBootManifestHash.
++static int
++native_owner_publish_digest(const uint8_t digest[48], const char *domain, size_t domainSize)
++{
+ 	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+ 	if (!chosen) { native_owner_boot_manifest_status = 2; return 0; }
+ 	// Never replace an existing firmware/Apple identity with an owner identity.
+@@ -649,14 +659,14 @@
+ 		native_owner_boot_manifest_status = 3;
+ 		return 0;
+ 	}
+-	OSData *value = OSData::withBytes(digest, sizeof(digest));
+-	OSData *tag = OSData::withBytes(domain, sizeof(domain));
++	OSData *value = OSData::withBytes(digest, 48);
++	OSData *tag = OSData::withBytes(domain, domainSize);
+ 	bool tagged = tag && chosen->setProperty("owner-boot-manifest-domain", tag);
+ 	bool published = tagged && value && chosen->setProperty("boot-manifest-hash", value);
+ 	uint8_t actual[48];
+ 	size_t actualSize = sizeof(actual);
+ 	bool result = published && IOGetBootManifestHash(reinterpret_cast<char *>(actual), &actualSize) &&
+-	    actualSize == sizeof(digest) && !memcmp(actual, digest, sizeof(digest));
++	    actualSize == 48 && !memcmp(actual, digest, 48);
+ 	if (!result) {
+ 		if (published) chosen->removeProperty("boot-manifest-hash");
+ 		if (tagged) chosen->removeProperty("owner-boot-manifest-domain");
+@@ -669,6 +679,73 @@
+ 	native_owner_boot_manifest_status = result ? 0 : 4;
+ 	return result;
+ }
++
++// asoft (0130): does an IODeviceTree node carry oneios,role == role (OSString, or OSData with or without a trailing NUL)?
++static bool
++native_dt_role_is(IORegistryEntry *entry, const char *role)
++{
++	OSObject *property = entry->getProperty("oneios,role");
++	size_t length = strlen(role);
++	if (OSString *string = OSDynamicCast(OSString, property)) {
++		return string->isEqualTo(role);
++	}
++	if (OSData *data = OSDynamicCast(OSData, property)) {
++		const char *bytes = static_cast<const char *>(data->getBytesNoCopy());
++		unsigned size = data->getLength();
++		return bytes && (size == length || (size == length + 1 && bytes[length] == 0)) && !memcmp(bytes, role, length);
++	}
++	return false;
++}
++
++// asoft (0130): the image set has an OS volume and no SystemOS volume, from the device tree xnuhost wrote before the kernel
++// started (xh_imageset_describe), not from the disk drivers that have started so far: a SystemOS disk whose driver is late
++// is still a SystemOS disk. True only if a node has oneios,role "os" and a oneios,volume-uuid and no node has "systemos".
++// Worked out once; every caller gets the same answer. An unreadable tree answers 0 (the two-volume path).
++extern "C" int
++native_dt_root_is_cache(void)
++{
++	static volatile int answer = -1;
++	if (answer >= 0) {
++		return answer;
++	}
++	int os = 0, systemos = 0, result = 0;
++	IORegistryIterator *iterator = IORegistryIterator::iterateOver(gIODTPlane, kIORegistryIterateRecursively);
++	if (iterator) {
++		while (IORegistryEntry *entry = iterator->getNextObjectRecursive()) {
++			if (native_dt_role_is(entry, "systemos")) {
++				systemos = 1;
++			} else if (native_dt_role_is(entry, "os") && entry->getProperty("oneios,volume-uuid")) {
++				os = 1;
++			}
++		}
++		result = os && !systemos;
++		iterator->release();
++	}
++	answer = result;
++	return result;
++}
++
++// asoft (0130): the boot manifest of a set whose root volume is also its cache volume (no SystemOS volume). The digest is the
++// root volume's alone, in its own domain: native_owner_publish_boot_manifest above refuses one device for both roles, and that
++// stays so for a set that has two volumes.
++extern "C" int
++native_owner_publish_boot_manifest_root(dev_t rootDevice, const char *rootUUID)
++{
++	static const char domain[] = "VerifiedRoot.OwnerBootSet.RootOnly.v1";
++	uint8_t rootDigest[48], digest[48];
++	uint8_t rootRole = 1;
++	if (!native_verified_block_manifest_sha384(rootDevice, rootUUID, rootDigest)) {
++		native_owner_boot_manifest_status = 1;
++		return 0;
++	}
++	SHA384_CTX context;
++	SHA384_Init(&context);
++	SHA384_Update(&context, domain, sizeof(domain));
++	SHA384_Update(&context, &rootRole, sizeof(rootRole));
++	SHA384_Update(&context, rootDigest, sizeof(rootDigest));
++	SHA384_Final(digest, &context);
++	return native_owner_publish_digest(digest, domain, sizeof(domain));
++}
+ #endif
+ 
+ /*

@@ -1,0 +1,40 @@
+--- a/src/drm/drm_context.c	2026-11-17 11:39:24.849444142 +0300
++++ b/src/drm/drm_context.c	2026-11-17 11:39:24.849444142 +0300
+@@ -227,6 +227,11 @@
+ static void
+ drm_context_remove_object(struct drm_context *dctx, struct drm_object *obj)
+ {
++   /* ONEIOS: res_id 0 is a BO the guest made (GEM_NEW) and never turned into a resource: it is in no resource table,
++    * and the u32-key table reserves key 0 (its lookup asserts). A guest process that ends with one (a crashed app)
++    * took the whole host down at the context's teardown (the S25, 2026-11-17 10:32 and three sessions before). */
++   if (!obj->res_id)
++      return;
+    if (drm_context_res_id_unused(dctx, obj->res_id))
+       return;
+ 
+@@ -459,6 +464,8 @@
+       return NULL;
+ 
+    uint32_t id = blob_id;
++   if (!id)
++      return NULL;   /* ONEIOS: key 0 is reserved (see drm_context_remove_object) */
+    struct hash_entry *entry = _mesa_hash_table_search(dctx->blob_table, (void *)(uintptr_t)id);
+    if (!entry)
+       return NULL;
+@@ -494,6 +501,8 @@
+ struct drm_object *
+ drm_context_get_object_from_res_id(struct drm_context *dctx, uint32_t res_id)
+ {
++   if (!res_id)
++      return NULL;   /* ONEIOS: key 0 is reserved (see drm_context_remove_object) */
+    const struct hash_entry *entry = _mesa_hash_table_search(dctx->resource_table, (void *)(uintptr_t)res_id);
+    return likely(entry) ? entry->data : NULL;
+ }
+@@ -501,5 +510,7 @@
+ bool
+ drm_context_res_id_unused(struct drm_context *dctx, uint32_t res_id)
+ {
++   if (!res_id)
++      return false;  /* ONEIOS: 0 is never a resource's id (and its lookup would assert) */
+    return !_mesa_hash_table_search(dctx->resource_table, (void *)(uintptr_t)res_id);
+ }

@@ -1,0 +1,44 @@
+From 6f75333fadd78019b28d0eae09754cd829b267a8 Mon Sep 17 00:00:00 2001
+From: Alper Samur <85391235+alpersamur3@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:21:11 +0300
+Subject: [PATCH 05/13] turnip: a8xx: no fragment shader texture prefetch
+ (OneiOS 6921c44d)
+
+OneiOS upstream userland/metal/turnip-a8xx-no-fs-tex-prefetch.patch as of 6d82440 (6921c44d). Applied unchanged.
+---
+ src/freedreno/common/freedreno_devices.py | 5 +----
+ 1 file changed, 1 insertion(+), 4 deletions(-)
+
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 1e0a1a7..9ec0cd6 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1303,6 +1303,7 @@ a8xx_base = GPUProps(
+         max_texel_buffer_range_elements = (1 << 29) - 1,
+         max_storage_buffer_range_bytes = (1 << 31) - 1,
+         alias_mova_quirk = False,
++        has_fs_tex_prefetch = False,
+     )
+ 
+ # For a8xx, the chicken bit and most other non-ctx reg
+@@ -1373,7 +1374,6 @@ a8xx_gen2 = GPUProps(
+         gmem_per_ccu_color_cache_size = 16 * 1024,
+         gmem_ccu_depth_cache_fraction = CCUColorCacheFraction.FULL.value,
+         gmem_per_ccu_depth_cache_size = 256 * 1024,
+-        has_fs_tex_prefetch = False,
+ 
+         has_salu_int_narrowing_quirk = True
+ )
+@@ -1386,9 +1386,6 @@ add_gpus([
+             gmem_vpc_attr_buf_size = 16384,
+             gmem_vpc_pos_buf_size = 12288,
+             gmem_vpc_bv_pos_buf_size = 20480,
+-            # This is possibly also needed for a830 (and all of a8xx),
+-            # move to a8xx_base if confirmed needed for a830.
+-            has_fs_tex_prefetch = False,
+         )],
+         num_ccu = 1,
+         num_slices = 1,
+-- 
+2.43.0
+

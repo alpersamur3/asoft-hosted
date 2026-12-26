@@ -1,0 +1,165 @@
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -206,6 +206,10 @@
+  *                                     name of a bootstrap lookup, what the daemon answers
+  *   asoft-calltrace-bt=N             also the user stack (N return addresses, at most 16) after each mach_msg line
+  *                                     that sends (hosted_calltrace_bt, systemcalls.c; 0072's sysctl lines get it too)
++ *   asoft-calltrace-rawmsg=N         also (0076) the whole raw message buffer, from the mach_msg_header_t through
++ *                                     msgh_size (at most 512), of each sent and each received message in hex, so the
++ *                                     header, the complex body-descriptor, the descriptors and the inline NDR+RetCode
++ *                                     are all visible with absolute offsets; off (0) without it, independent of msgbody
+  * The line is printed in mach_syscall, or in thread_syscall_return (sleh.c) when the trap blocked with a continuation
+  * (mach_msg's receive does) and so never returns to mach_syscall. A mach_msg line is followed by lines with the same
+  * #N that take no number from asoft-calltrace-max: the destination, the sent body, the reply's header, the received
+@@ -218,6 +222,8 @@
+  *   asoft-calltrace: #13 adid[301] sent body 40 of 40: 0100000005000000...
+  *   asoft-calltrace: #13 adid[301] reply id 1334 size 36 bits 0x12 retcode 0xfffffecc
+  *   asoft-calltrace: #13 adid[301] rcvd body 12 of 12: 0000000001000000ccfeffff
++ *   asoft-calltrace: #13 adid[301] sent raw 40 of 40: 13150000280000000713000003200000...   (0076, rawmsg)
++ *   asoft-calltrace: #13 adid[301] rcvd raw 36 of 36: 12000000240000000320000000000000...   (0076, rawmsg)
+  *   asoft-calltrace: #13 adid[301] bt pc 0x1c5e1b2c4 lr 0x1c5e1a0f0: 0x1c5e19f3c 0x1f2a0c518 0x1f29f8e10
+  * (the first two one line; "retcode" only for a 36-byte simple reply, a mig_reply_error_t: header, NDR record,
+  * RetCode; the body lines only with asoft-calltrace-msgbody, "K of TOTAL": K bytes shown of the TOTAL after the
+@@ -225,7 +231,11 @@
+  * asoft-calltrace-bt). The sent body is copied before the trap, since a send+rcv receives into the same buffer; the
+  * received one is read after a successful receive, from where it landed: mach_msg's msg, mach_msg_overwrite's
+  * rcv_msg (or msg), mach_msg2's data or, for a vector, its msgv_rcv_addr (or msgv_data); its TOTAL is the received
+- * msgh_size less the header. The destination is looked up before the trap, while its name still holds the right
++ * msgh_size less the header. With asoft-calltrace-rawmsg the "sent raw"/"rcvd raw" lines are the same buffers dumped
++ * from offset 0 (the header) through msgh_size, so a complex reply's inline part reads directly: offset 0x18 is the
++ * descriptor count, each following descriptor is 16 bytes in the 64-bit user ABI, and the NDR record (8 bytes) and the
++ * MIG RetCode (4 bytes) follow the last one; the sent buffer is captured before the trap (a send+rcv reuses it). The
++ * destination is looked up before the trap, while its name still holds the right
+  * (a move-send or move-send-once right is gone after it): in the caller's own space with ipc_right_lookup_read (the
+  * lookup of ipc_port_translate_send, without its send-right check, so that a send-once destination resolves too),
+  * which returns the port locked and gives no reference (and io_unlock releases it, as ipc_object_translate does).
+@@ -254,6 +264,7 @@
+ #define HOSTED_MT_MACH_MSG_OVERWRITE    32
+ #define HOSTED_MT_MACH_MSG2             47
+ #define HOSTED_MT_BODY_MAX              256
++#define HOSTED_MT_RAW_MAX               512     /* (0076) asoft-calltrace-rawmsg cap: the whole inline message */
+ #define HOSTED_MT_BODY_PER_LINE         64
+ #define HOSTED_MT_SLOTS                 32
+ 
+@@ -271,10 +282,14 @@
+ 	struct hosted_mt_header header;
+ 	char dest[96];
+ 	uint8_t body[HOSTED_MT_BODY_MAX];
++	uint32_t raw_length;            /* (0076) bytes copied into raw, from the header (offset 0) */
++	uint32_t raw_total;             /* (0076) msgh_size of the sent message */
++	uint8_t raw[HOSTED_MT_RAW_MAX];
+ };
+ static struct hosted_mt_slot hosted_mt_slots[HOSTED_MT_SLOTS];
+ static uint32_t hosted_mt_stamp, hosted_mt_used;
+ static int hosted_mt_body = -1;
++static int hosted_mt_rawmsg = -1;       /* (0076) asoft-calltrace-rawmsg */
+ 
+ /* asoft-calltrace-msgbody, at most HOSTED_MT_BODY_MAX bytes; 0: off. */
+ static int
+@@ -288,6 +303,18 @@
+ 	return hosted_mt_body;
+ }
+ 
++/* (0076) asoft-calltrace-rawmsg, at most HOSTED_MT_RAW_MAX bytes; 0: off. The whole message from the header in hex. */
++static int
++hosted_mt_rawmsg_bytes(void)
++{
++	if (hosted_mt_rawmsg < 0) {
++		int n = 0;
++		(void)PE_parse_boot_argn("asoft-calltrace-rawmsg", &n, sizeof(n));
++		hosted_mt_rawmsg = n < 0 ? 0 : (n > HOSTED_MT_RAW_MAX ? HOSTED_MT_RAW_MAX : n);
++	}
++	return hosted_mt_rawmsg;
++}
++
+ static bool
+ hosted_mt_skipped(int call)
+ {
+@@ -528,6 +555,19 @@
+ 			slot->body_length = n;
+ 		}
+ 	}
++	/* (0076) the whole sent message from the header, captured now because a send+rcv overwrites the buffer */
++	slot->raw_length = 0;
++	slot->raw_total = send_size;
++	const int rawmsg = hosted_mt_rawmsg_bytes();
++	if (rawmsg > 0 && msg != 0 && send_size > 0) {
++		uint32_t n = send_size;
++		if (n > (uint32_t)rawmsg) {
++			n = (uint32_t)rawmsg;
++		}
++		if (copyin(msg, slot->raw, n) == 0) {
++			slot->raw_length = n;
++		}
++	}
+ }
+ 
+ /*
+@@ -569,6 +609,46 @@
+ }
+ 
+ /*
++ * (0076) The whole raw message buffer as lines of the call's #N: SHOWN bytes of the msgh_size TOTAL, from the
++ * mach_msg_header_t (offset 0), HOSTED_MT_BODY_PER_LINE bytes a line, the first "WHAT raw SHOWN of TOTAL:", the others
++ * with "+0xOFFSET" before the colon (the byte offset from the header, so the offsets line up with the message layout:
++ * 0x0 header, 0x18 the descriptor count of a complex message, then the descriptors and the inline NDR+RetCode). Only
++ * with asoft-calltrace-rawmsg, its own frame (noinline), each line under the console's 255-character cut.
++ */
++static void __attribute__((noinline))
++hosted_mt_raw_lines(uint32_t seq, const char *name, int pid, const char *what, const uint8_t *raw, uint32_t shown,
++    uint32_t total)
++{
++	char hex[2 * HOSTED_MT_BODY_PER_LINE + 1];
++	for (uint32_t offset = 0; offset < shown; offset += HOSTED_MT_BODY_PER_LINE) {
++		const uint32_t n = shown - offset < HOSTED_MT_BODY_PER_LINE ? shown - offset : HOSTED_MT_BODY_PER_LINE;
++		hosted_calltrace_hex(hex, sizeof(hex), raw + offset, n);
++		if (offset == 0) {
++			printf("asoft-calltrace: #%u %s[%d] %s raw %u of %u: %s\n", seq, name, pid, what, shown, total, hex);
++		} else {
++			printf("asoft-calltrace: #%u %s[%d] %s raw %u of %u +0x%x: %s\n", seq, name, pid, what, shown, total,
++			    offset, hex);
++		}
++	}
++}
++
++/*
++ * (0076) After a successful receive: the first asoft-calltrace-rawmsg bytes of the whole message at ADDRESS (TOTAL =
++ * msgh_size: header + body + descriptors + inline data), copied in to this frame (noinline) and printed as raw lines.
++ */
++static void __attribute__((noinline))
++hosted_mt_rcvd_raw(uint32_t seq, const char *name, int pid, user_addr_t address, uint32_t total)
++{
++	uint8_t raw[HOSTED_MT_RAW_MAX];
++	const int rawmsg = hosted_mt_rawmsg_bytes();
++	const uint32_t n = total < (uint32_t)rawmsg ? total : (uint32_t)rawmsg;
++	if (n == 0 || copyin(address, raw, n) != 0) {
++		return;
++	}
++	hosted_mt_raw_lines(seq, name, pid, "rcvd", raw, n, total);
++}
++
++/*
+  * At a Mach trap's return (mach_syscall, or thread_syscall_return in sleh.c after a continuation), before x0 is
+  * replaced by the result: the trap's line, when the process is traced, and for a mach_msg trap the lines after it
+  * (destination, sent body, reply header, received body, user stack). The copyins come after the slot is released and
+@@ -676,6 +756,9 @@
+ 		if (noted.body_length > 0) {
+ 			hosted_mt_body_lines(seq, name, pid, "sent", noted.body, noted.body_length, noted.body_total);
+ 		}
++		if (noted.raw_length > 0) {       /* (0076) the whole sent message, from the header */
++			hosted_mt_raw_lines(seq, name, pid, "sent", noted.raw, noted.raw_length, noted.raw_total);
++		}
+ 	}
+ 	if (reply_state > 0) {
+ 		if (have_retcode) {
+@@ -688,6 +771,9 @@
+ 		if (reply.size > sizeof(struct hosted_mt_header) && hosted_mt_body_bytes() > 0) {
+ 			hosted_mt_rcvd_body(seq, name, pid, rcv_addr, reply.size - (uint32_t)sizeof(struct hosted_mt_header));
+ 		}
++		if (reply.size > 0 && hosted_mt_rawmsg_bytes() > 0) {   /* (0076) the whole received message, from the header */
++			hosted_mt_rcvd_raw(seq, name, pid, rcv_addr, reply.size);
++		}
+ 	} else if (reply_state < 0) {
+ 		printf("asoft-calltrace: #%u %s[%d] reply ?\n", seq, name, pid);
+ 	}

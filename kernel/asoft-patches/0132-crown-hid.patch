@@ -1,0 +1,808 @@
+# 0132 (ours, general; the watch): "OneiOS crown", the Digital Crown of watchOS as a HID device fed by the engine's pointer device.
+# Not a patch of the XNU tree (like 0131): the change is in the hosted HID driver (kernel/hosted-patches/hid) and in the generator that
+# stages its sources (oneios-tool kernel gen hid, kernel/tool/crates/oneios-kernel). The files are in place in this tree; this file is the
+# record of the change against 3915a50 (patch -p1 in the repository root) for another tree, and the series lists it as a comment.
+# watchOS takes the Wheel of a HID mouse as the crown (QEMU's usb-crown: the app grid zooms, lists scroll, 1 unit about 1.7 guest pixels,
+# positive scrolls a list down); a Wheel inside a Consumer collection it ignores, and a full mouse steals the touch screen's clicks.
+# xnuhost's mouse=1 makes a virtio-input pointer ("OneiOS mouse": REL_WHEEL, BTN_LEFT/RIGHT/MIDDLE, ABS_RX/ABS_RY). The transport
+# (ASoftwarePointer.inc, the macOS line's pointer code plus a gate) takes it, told from the touch screen by what its config space says
+# (REL_WHEEL, BTN_LEFT, ABS_RX/ABS_RY, no ABS_X), not by its /arm-io/input-N; its frames go to a sink that a third NativeHidInput
+# ("OneiOS crown", crownOnly) registers: a frame with a wheel step becomes one mouse report [0, 0, 0, wheel] (QEMU's 52-byte descriptor
+# byte for byte), position and buttons are dropped. An IOHIDEventDriver personality (Virtual, Generic Desktop / Mouse) like the other two's
+# makes the kernel's event driver take it at once. Log lines "oneios-hid: crown: N wheel events, M HID reports".
+# The gate: boot argument asoft-hid-crown, 0 never, 1 whenever the host has a pointer device, not given: on a watch only (the device
+# tree's model starts with "Watch"). Without it the pointer is left alone as before, so the iOS 27 and iOS 16 kernels built from these
+# sources do not change (a pointer the guest took and nothing read would make the app send a mouse as a pointer, not as touches).
+# Test: kernel/hosted-patches/hid/test_crown.c (kernel/tests/host.sh). Build record: kernel/build-record/0132 (k15).
+diff --git a/kernel/hosted-patches/hid/ASoftwarePointer.inc b/kernel/hosted-patches/hid/ASoftwarePointer.inc
+new file mode 100755
+index 0000000..d1fa1cd
+--- /dev/null
++++ b/kernel/hosted-patches/hid/ASoftwarePointer.inc
+@@ -0,0 +1,128 @@
++// SPDX-License-Identifier: MIT
++// OneiOS: a pointer (xnuhost's mouse=1), appended to the staged DroidVMVirtioInput.c. A mouse or trackpad that the
++// host keeps the cursor of: absolute positions on ABS_RX and ABS_RY (not ABS_X/Y, so that a transport without this
++// leaves the device alone), BTN_LEFT, BTN_RIGHT and BTN_MIDDLE, REL_WHEEL. Each of its frames goes to the sink a HID
++// device registers (native_pointer_set_sink; ASoftwareMacHid.cpp's absolute pointer on the Mac, "OneiOS crown" on the watch):
++// x and y 0..32767 across and down the screen, the buttons as HID's (1 left, 2 right, 4 middle) and the wheel's steps since
++// the last frame.
++// With a second display (a monitor) the device also says REL_X and REL_Y: the cursor is then the guest's, and the frames go to the
++// relative sink (native_pointer_set_relative_sink) with the motion since the last frame, when a HID device registered one.
++//
++// This copy is the macOS line's file with one addition, the gate (asoft_crown_wanted): the device is taken only where a HID
++// device of this kernel uses it. The iOS 27 and iOS 16 kernels are built from the same sources and have no such device, and a
++// pointer the guest takes but nothing reads would be a mouse that no longer clicks as a touch (the engine writes <session>/mouse
++// once the guest posts buffers, and the app then sends a mouse as a pointer, not as touches).
++// Boot argument asoft-hid-crown: 0 never, 1 whenever the host has a pointer device, not given: on a watch only (the device tree's
++// root "model" starts with "Watch").
++enum { ASOFT_EV_REL = 2, ASOFT_ABS_RX = 3, ASOFT_ABS_RY = 4, ASOFT_REL_X = 0, ASOFT_REL_Y = 1, ASOFT_REL_WHEEL = 8,
++       ASOFT_POINTER_RANGE = 32767 };
++
++static struct {
++    int32_t min_x, span_x, min_y, span_y, x, y, wheel, dx, dy;
++    uint8_t buttons, relative;
++} asoft_pointers[DROIDVM_INPUT_DEVICES];
++static void (*asoft_pointer_sink)(void *, int32_t, int32_t, uint8_t, int8_t);
++static void *asoft_pointer_sink_context;
++volatile uint64_t asoft_pointer_reports, asoft_pointer_relative_reports;
++static void (*asoft_relative_sink)(void *, int32_t, int32_t, uint8_t, int8_t);
++static void *asoft_relative_sink_context;
++static int asoft_pointer_has_relative;
++
++// Whether a pointer device found by the transport's start says relative motion.
++int native_pointer_relative(void) { return asoft_pointer_has_relative; }
++
++void native_pointer_set_relative_sink(void (*sink)(void *, int32_t, int32_t, uint8_t, int8_t), void *context) {
++    asoft_relative_sink_context = context;
++    __atomic_store_n(&asoft_relative_sink, sink, __ATOMIC_RELEASE);
++}
++
++void native_pointer_set_sink(void (*sink)(void *, int32_t, int32_t, uint8_t, int8_t), void *context) {
++    asoft_pointer_sink_context = context;
++    __atomic_store_n(&asoft_pointer_sink, sink, __ATOMIC_RELEASE);
++}
++
++// Whether this guest takes a pointer device (see the head of this file). Read once, before the first device is looked at (the
++// personalities need it too, and they are made before the transport starts).
++bool asoft_crown_wanted(void) {
++    static int wanted = -1;
++    if (wanted < 0) {
++        uint32_t mode = 2;
++        PE_parse_boot_argn("asoft-hid-crown", &mode, sizeof(mode));
++        wanted = mode == 0 ? 0 : mode == 1 ? 1 : 0;
++        if (mode > 1) {
++            DTEntry root;
++            const void *value;
++            unsigned int size;
++            if (SecureDTLookupEntry(NULL, "/", &root) == kSuccess && SecureDTGetProperty(root, "model", &value, &size) == kSuccess &&
++                size >= 5 && !memcmp(value, "Watch", 5))
++                wanted = 1;
++        }
++    }
++    return wanted != 0;
++}
++
++// Whether the transport started a pointer device: the HID side publishes its device (the crown) only then.
++bool asoft_pointer_present(void) {
++    for (unsigned k = 0; k < droidvm_input_count; ++k)
++        if (droidvm_inputs[k].kind == ASOFT_KIND_POINTER_HOVER) return true;
++    return false;
++}
++
++static bool asoft_is_pointer(struct droidvm_input *d, const uint8_t *abs, unsigned nabs, const uint8_t *keys,
++                              unsigned nkeys) {
++    uint8_t rel[4] = {0};
++    if (!asoft_crown_wanted()) return false;
++    unsigned nrel = input_config(d, CFG_EV_BITS, ASOFT_EV_REL, rel, sizeof(rel));
++    if (input_bit(abs, nabs, ABS_X) || !input_bit(abs, nabs, ASOFT_ABS_RX) || !input_bit(abs, nabs, ASOFT_ABS_RY) ||
++        !input_bit(keys, nkeys, BTN_LEFT) || !input_bit(rel, nrel, ASOFT_REL_WHEEL))
++        return false;
++    if (!input_axis(d, ASOFT_ABS_RX, &asoft_pointers[d->index].min_x, &asoft_pointers[d->index].span_x) ||
++        !input_axis(d, ASOFT_ABS_RY, &asoft_pointers[d->index].min_y, &asoft_pointers[d->index].span_y))
++        return false;
++    asoft_pointers[d->index].relative = input_bit(rel, nrel, ASOFT_REL_X) && input_bit(rel, nrel, ASOFT_REL_Y);
++    if (asoft_pointers[d->index].relative) asoft_pointer_has_relative = 1;
++    return true;
++}
++
++static bool asoft_pointer_event(struct droidvm_input *d, const struct droidvm_input_event *e) {
++    if (e->type == EV_ABS && e->code == ASOFT_ABS_RX) asoft_pointers[d->index].x = e->value;
++    else if (e->type == EV_ABS && e->code == ASOFT_ABS_RY) asoft_pointers[d->index].y = e->value;
++    else if (e->type == EV_KEY && e->code >= BTN_LEFT && e->code < BTN_LEFT + 3) {
++        uint8_t bit = (uint8_t)(1u << (e->code - BTN_LEFT));
++        uint8_t held = asoft_pointers[d->index].buttons;
++        asoft_pointers[d->index].buttons = e->value ? (uint8_t)(held | bit) : (uint8_t)(held & ~bit);
++    } else if (e->type == ASOFT_EV_REL && e->code == ASOFT_REL_WHEEL) {
++        asoft_pointers[d->index].wheel += e->value;
++    } else if (e->type == ASOFT_EV_REL && e->code == ASOFT_REL_X) {
++        asoft_pointers[d->index].dx += e->value;
++    } else if (e->type == ASOFT_EV_REL && e->code == ASOFT_REL_Y) {
++        asoft_pointers[d->index].dy += e->value;
++    }
++    return false;
++}
++
++// A device's value on 0..ASOFT_POINTER_RANGE (span is the count of its values).
++static int32_t asoft_pointer_scale(int32_t value, int32_t min, int32_t span) {
++    if (span <= 1) return 0;
++    int64_t scaled = ((int64_t)value - min) * ASOFT_POINTER_RANGE / (span - 1);
++    return scaled < 0 ? 0 : scaled > ASOFT_POINTER_RANGE ? ASOFT_POINTER_RANGE : (int32_t)scaled;
++}
++
++static void asoft_pointer_publish(struct droidvm_input *d) {
++    void (*sink)(void *, int32_t, int32_t, uint8_t, int8_t) = __atomic_load_n(&asoft_pointer_sink, __ATOMIC_ACQUIRE);
++    void (*relative)(void *, int32_t, int32_t, uint8_t, int8_t) = __atomic_load_n(&asoft_relative_sink, __ATOMIC_ACQUIRE);
++    int32_t wheel = asoft_pointers[d->index].wheel, dx = asoft_pointers[d->index].dx, dy = asoft_pointers[d->index].dy;
++    asoft_pointers[d->index].wheel = asoft_pointers[d->index].dx = asoft_pointers[d->index].dy = 0;
++    wheel = wheel < -127 ? -127 : wheel > 127 ? 127 : wheel;
++    if (relative && asoft_pointers[d->index].relative) {
++        relative(asoft_relative_sink_context, dx, dy, asoft_pointers[d->index].buttons, (int8_t)wheel);
++        asoft_pointer_relative_reports = asoft_pointer_relative_reports + 1;
++        return;
++    }
++    if (!sink) return;
++    sink(asoft_pointer_sink_context,
++         asoft_pointer_scale(asoft_pointers[d->index].x, asoft_pointers[d->index].min_x, asoft_pointers[d->index].span_x),
++         asoft_pointer_scale(asoft_pointers[d->index].y, asoft_pointers[d->index].min_y, asoft_pointers[d->index].span_y),
++         asoft_pointers[d->index].buttons, (int8_t)wheel);
++    asoft_pointer_reports = asoft_pointer_reports + 1;
++}
+diff --git a/kernel/hosted-patches/hid/OneiOSHidInput.cpp b/kernel/hosted-patches/hid/OneiOSHidInput.cpp
+index cce85b6..4aeccf8 100644
+--- a/kernel/hosted-patches/hid/OneiOSHidInput.cpp
++++ b/kernel/hosted-patches/hid/OneiOSHidInput.cpp
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// OneiOS, hosted kernel: the touch screen and the buttons of the iOS 27 guest, and the light sensor's HID device.
++// OneiOS, hosted kernel: the touch screen and the buttons of the iOS 27 guest, the watch's crown, and the light sensor's HID device.
+ // After UniXNU-droidvm's package/HidInputProbe.cpp (BSD-2-Clause-Patent), which publishes NativeHidInput's devices
+ // on the iPadOS 27 board; this is that start for a collection that runs slid, without the board's other devices
+ // (pen, trackpad, motion sensors) and without boot arguments to ask for it.
+@@ -9,8 +9,14 @@
+ //                                         the service backboardd takes touches from
+ //   NativeHidInput "OneiOS buttons"       Consumer Menu (Home), Power, Volume Increment and Decrement, Telephony
+ //                                         Ring Enable, and a boot keyboard
++//   NativeHidInput "OneiOS crown"         Generic Desktop / Mouse, a mouse report's wheel: the watch's Digital Crown (0132). Published
++//                                         only where the transport took a pointer device (xnuhost's mouse=1; ASoftwarePointer.inc: on a
++//                                         watch, asoft-hid-crown), so no other guest has it. Only the wheel reaches watchOS: the pointer's
++//                                         position and buttons would steal the touch screen's clicks
+ //   OneiOSALSDevice                       drivers/brightness: Sensor / Ambient Light, under IOResources
+-// The first two are fed by the staged DroidVMVirtioInput.c from xnuhost's virtio-input device (/arm-io/input-N).
++// The first three are fed by the staged DroidVMVirtioInput.c from xnuhost's virtio-input devices (/arm-io/input-N: the touch
++// screen is input-0, then the keyboard if keyboard=1, then the pointer if mouse=1; the transport tells them apart by what each
++// says it has, not by number).
+ //
+ // NativeHidInput and OneiOSALSDevice subclass the original IOHIDDevice of com.apple.iokit.IOHIDFamily
+ // (OriginalHidDeviceABI.h). Its functions are reached through the generated stubs (build-oneios-hid.py), its
+@@ -18,7 +24,7 @@
+ // IOAESAccelerator, the bound metaclass is compared with the live one after adding the slide, and each owned
+ // metaclass gets the live one as its superclass before the module load is finished.
+ //
+-// Boot arguments: oneios-hid-driverkit=1 adds no personalities (oneios_hid_personalities); oneios-hid=0 starts nothing; oneios-hid-log=0 keeps the once-a-second state line quiet
++// Boot arguments: asoft-hid-crown=0|1 (ASoftwarePointer.inc), oneios-hid-driverkit=1 adds no personalities (oneios_hid_personalities); oneios-hid=0 starts nothing; oneios-hid-log=0 keeps the once-a-second state line quiet
+ // (default 1: it is how a boot shows that backboardd opened the digitizer and that events arrive).
+ #include <IOKit/IOCatalogue.h>
+ #include <IOKit/IOLib.h>
+@@ -47,6 +53,10 @@ extern const uint32_t oneios_hid_parent_size;
+ 
+ IOService *native_hid_input_allocate(void);
+ IOService *native_hid_touch_allocate(void);
++IOService *native_hid_crown_allocate(void);
++// ASoftwarePointer.inc's: whether this guest takes a pointer device (a watch, or asoft-hid-crown=1), and whether the transport has one.
++bool asoft_crown_wanted(void);
++bool asoft_pointer_present(void);
+ void droidvm_input_start(void);
+ void oneios_als_device_start(void);
+ void oneios_hid_input_start(void);
+@@ -67,6 +77,8 @@ extern volatile uint32_t oneios_touch_period_us;
+ // interrupt that never came, [4] devices attached.
+ extern volatile uint64_t droidvm_input_irq_counts[5];
+ extern volatile uint64_t oneios_hid_key_events, oneios_hid_button_reports;
++// The crown (NativeHidInput's crownNotify): pointer frames with a wheel step, and the HID reports made of them.
++volatile uint64_t oneios_crown_wheel_events, oneios_crown_reports;
+ // NativeHidInput's: the wrapper of the event driver's dispatch ([0] 3 = installed), contacts begun and at an edge.
+ extern volatile uint32_t native_touch_edge_install[3], native_touch_edge_stats[4];
+ // Where the last contact began ([0] x, [1] y) and where the last one lifted ([2], [3]), as the event driver's
+@@ -150,7 +162,7 @@ eventDriver(IORegistryEntry *parent, unsigned depth)
+ 	return found;
+ }
+ 
+-// One record per device (two here): what was last said about it, so that each change is logged once.
++// One record per device (three here): what was last said about it, so that each change is logged once.
+ struct DeviceState {
+ 	IOService *device;
+ 	IORegistryEntry *driver;
+@@ -265,7 +277,8 @@ native_hid_live_checkpoint(IOService *device)
+ 		return;
+ 	}
+ 	const bool touch = device->getProperty("Built-In") != nullptr;
+-	const char *what = touch ? "touch screen" : "buttons";
++	const bool crown = device->getProperty("OneiOSCrown") != nullptr;
++	const char *what = touch ? "touch screen" : crown ? "crown" : "buttons";
+ 	IORegistryEntry *driver = eventDriver(device, 4);
+ 	if (driver && driver != state->driver) {
+ 		state->driver = driver;
+@@ -293,7 +306,7 @@ native_hid_live_checkpoint(IOService *device)
+ 		    "edge wrapper %u\n", native_touch_edge_install[0]);
+ 	}
+ 	// The buttons' variant 2: Built-In on the event service and its interface, once per driver (the touch screen's way).
+-	if (!touch && oneios_hid_buttons_variant == 2 && !state->published) {
++	if (!touch && !crown && oneios_hid_buttons_variant == 2 && !state->published) {
+ 		state->published = true;
+ 		driver->setProperty("Built-In", kOSBooleanTrue);
+ 		if (IORegistryEntry *interface = driver->getParentEntry(gIOServicePlane)) {
+@@ -310,7 +323,7 @@ native_hid_live_checkpoint(IOService *device)
+ 		state->clients = count;
+ 		IOLog("oneios-hid: %s: %u user client(s) on the event service: %s\n", what, count, count ? clients : "none");
+ 	}
+-	const uint64_t reports = touch ? native_hid_input_events[6] : native_hid_input_events[4];
++	const uint64_t reports = touch ? native_hid_input_events[6] : crown ? native_hid_input_events[7] : native_hid_input_events[4];
+ 	if (reports != state->reports) {
+ 		state->reports = reports;
+ 		unsigned long long queued = 0, dropped = 0;
+@@ -360,6 +373,9 @@ native_hid_live_checkpoint(IOService *device)
+ 				IOLog("oneios-hid: touch latency: %llu frames without a usable scan time (an xnuhost that sends none, or a guest "
+ 				    "clock unlike the host's): their reports carry the time they were made\n", l[1]);
+ 			}
++		} else if (crown) {
++			IOLog("oneios-hid: crown: %llu wheel events, %llu HID reports (last result 0x%x)\n", oneios_crown_wheel_events,
++			    oneios_crown_reports, native_hid_input_results[7]);
+ 		} else {
+ 			IOLog("oneios-hid: buttons: %llu key events, %llu button states, %llu HID reports (last result 0x%x)\n",
+ 			    oneios_hid_key_events, oneios_hid_button_reports, reports, native_hid_input_results[4]);
+@@ -468,16 +484,19 @@ oneios_hid_personalities(void)
+ 	const struct { const char *transport; uint32_t page, usage; } devices[] = {
+ 		{"SPI", 0x0d, 0},       // the touch screen (NativeHidInput::newTransportString): Digitizer, any usage
+ 		{"Virtual", buttonsPage, buttonsUsage}, // the buttons: Consumer Control (12, 1), or Generic Desktop / Keyboard (1, 6)
++		{"Virtual", 0x01, 0x02}, // the crown (0132): Generic Desktop / Mouse; only where a pointer device is taken (below)
+ 	};
++	const unsigned count = asoft_crown_wanted() ? 3 : 2;
+ 	uint32_t driverkit = 0;
+ 	PE_parse_boot_argn("oneios-hid-driverkit", &driverkit, sizeof(driverkit));
+-	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(2);
++	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(count);
+ 	if (!drivers) {
+ 		IOLog("oneios-hid: no personalities added: the collection's own order (DriverKit first) decides the event driver\n");
+ 		return;
+ 	}
+ 	bool made = true;
+-	for (const auto &device : devices) {
++	for (unsigned n = 0; n < count; n++) {
++		const auto &device = devices[n];
+ 		OSDictionary *personality = OSDictionary::withCapacity(8), *pair = OSDictionary::withCapacity(1);
+ 		OSArray *pairs = OSArray::withCapacity(1);
+ 		OSString *bundle = OSString::withCString("com.apple.iokit.IOHIDEventDriver"), *driver = OSString::withCString("IOHIDEventDriver");
+@@ -514,10 +533,13 @@ oneios_hid_personalities(void)
+ 	// No nub matching: no HID device of ours exists yet.
+ 	const bool added = made && gIOCatalogue && gIOCatalogue->addDrivers(drivers, false);
+ 	drivers->release();
+-	IOLog(added ? "oneios-hid: IOHIDEventDriver personalities added for the touch screen and the buttons: the kernel's "
+-	    "event driver takes them when they start, the DriverKit one is not waited for\n"
+-	    : "oneios-hid: the IOHIDEventDriver personalities were not added: the DriverKit event driver is tried first "
+-	    "(the kernel's takes over after its 120 s)\n");
++	if (added) {
++		IOLog("oneios-hid: IOHIDEventDriver personalities added for the touch screen and the buttons%s: the kernel's "
++		    "event driver takes them when they start, the DriverKit one is not waited for\n", count > 2 ? " and the crown" : "");
++	} else {
++		IOLog("oneios-hid: the IOHIDEventDriver personalities were not added: the DriverKit event driver is tried first "
++		    "(the kernel's takes over after its 120 s)\n");
++	}
+ }
+ 
+ // The kexts and the classes. On the caller's thread (the board's late start, bsd_init's), not on a thread of its
+@@ -607,9 +629,16 @@ oneios_hid_thread(void *, wait_result_t)
+ 	IOLog("oneios-hid: virtio-input: %u device(s) in the device tree, %u started\n", droidvm_input_found, droidvm_input_started);
+ 	const bool buttons = publish(native_hid_input_allocate(), resource, "buttons");
+ 	const bool touch = publish(native_hid_touch_allocate(), resource, "touch screen");
++	// The crown (0132): where the transport took a pointer device. A guest that wants one (a watch) and has none says so once.
++	bool crown = true;
++	if (asoft_pointer_present()) {
++		crown = publish(native_hid_crown_allocate(), resource, "crown");
++	} else if (asoft_crown_wanted()) {
++		IOLog("oneios-hid: crown: no pointer device (xnuhost's mouse=1 is not set, or the device was not taken): no crown\n");
++	}
+ 	resource->release();
+ 	oneios_als_device_start();
+-	oneios_hid_stage = buttons && touch ? 5 : 0x84;
++	oneios_hid_stage = buttons && touch && crown ? 5 : 0x84;
+ 	watchLightSensor();
+ }
+ 
+diff --git a/kernel/hosted-patches/hid/README.md b/kernel/hosted-patches/hid/README.md
+index 825d294..658ca0c 100644
+--- a/kernel/hosted-patches/hid/README.md
++++ b/kernel/hosted-patches/hid/README.md
+@@ -28,6 +28,8 @@ start is called from `oneios_drivers_start` (`drivers/bridge/OneiOSBridge.c`, a
+ | `OneiOSHidInput.cpp` | `oneios_hid_input_start`: loads IOHIDFamily and IOHIDEventDriver, registers the classes below the live `IOHIDDevice`, starts the transport, publishes the two devices under `IOHIDResource`, starts the light sensor's device; the log lines |
+ | `OneiOSSideKeys.inc` | The side keys of the transport: evdev key codes to the buttons device's report bits |
+ | `OneiOSTouchTime.inc` | Each touch frame's scan time (xnuhost's `EV_MSC` / `MSC_TIMESTAMP`): kept while the frame is reported, so the touch report goes to the family with `handleReportWithTime(scan time)`; the latency counts of the log line; the panel's frame period and the held-finger reports on the scan clock (`oneios_touch_still`, "Held finger") |
++| `ASoftwarePointer.inc` | The pointer device of the transport (xnuhost's `mouse=1`), appended to the staged `DroidVMVirtioInput.c` (the macOS line's file, plus the gate): identification, frames, the sink the crown registers (see "Crown") |
++| `test_crown.c` | Host test of `ASoftwarePointer.inc` with the transport's parts stubbed: the gate, the identification, the frames (`kernel/tests/host.sh`) |
+ | `test_touch_time.c` | Host test of `OneiOSTouchTime.inc` with the transport's parts stubbed and its worker simulated (`kernel/tests/host.sh`) |
+ 
+ Sources taken unchanged and staged with anchored edits by the build (a changed anchor stops the build):
+@@ -37,6 +39,43 @@ ringer bit and takes Home and the ringer from the button sink; the edge band is
+ the axes), not of the iPad's; the edge wrapper follows a change of event driver; product names; the transport reads the side keys from any device, and takes a device with side
+ keys and no touch screen; the transport keeps each touch frame's scan time and the touch report carries it (see "Latency").
+ 
++## Crown (0132, the watch)
++
++The watch's Digital Crown is a third device of the class, **"OneiOS crown"**: Generic Desktop / Mouse, QEMU's usb-crown report
++descriptor byte for byte (`hw/usb/dev-hid.c`, `qemu_mouse_hid_report_descriptor`; 52 bytes: five buttons and three bits of padding,
++then X, Y and Wheel as relative signed bytes, no report id, a report of four bytes). watchOS takes a mouse's Wheel as the crown (the
++app grid zooms, lists scroll, about 1.7 guest pixels a step, a positive step scrolls a list down); a Wheel inside a Consumer
++collection it ignores, and a full mouse steals the touch screen's clicks, so the device sends the Wheel only.
++
++```
++ xnuhost mouse=1 -> /arm-io/input-N  "OneiOS mouse"  (REL_WHEEL, BTN_LEFT/RIGHT/MIDDLE, ABS_RX/ABS_RY; REL_X/REL_Y with display2= or asoft-trackpad=)
++   -> the transport's input_identify: ASoftwarePointer.inc, ASOFT_KIND_POINTER_HOVER -> asoft_pointer_publish -> native_pointer_set_sink
++   -> NativeHidInput (crownOnly): crownNotify (a frame with a wheel step) -> one report [0, 0, 0, wheel] -> IOHIDEventDriver
++      (personality Virtual, Generic Desktop / Mouse, probe score 100000, as the other two) -> backboardd / Carousel
++```
++
++How the guest tells the virtio-input devices apart: by what each says it has (the config space), never by its number. A device with
++`ABS_MT_POSITION_X/Y` and `INPUT_PROP_DIRECT` is the touch screen (`KIND_TOUCH`); the pointer has `REL_WHEEL`, `BTN_LEFT`, `ABS_RX`
++and `ABS_RY` and no `ABS_X` (`asoft_is_pointer`); a keyboard has `KEY_A` and `KEY_ENTER`. `/arm-io/input-N` counts the input devices
++only, in the order the engine makes them: the touch screen is input-0, then the keyboard (`keyboard=1`), then the pointer (`mouse=1`);
++the disks and the GPU have other names, so `ndev` (the engine's device index, which sets the MMIO window and the interrupt) is not
++the N.
++
++Where it is taken: the pointer is claimed only where this kernel has a HID device for it, so the iOS 27 and iOS 16 kernels built from
++these sources leave a `mouse=1` device as they always did (a pointer the guest took and nothing read would be a mouse that no longer
++clicks as a touch: once the guest posts buffers the engine writes `<session>/mouse` and the app sends a mouse as a pointer). Boot
++argument `asoft-hid-crown`: 0 never, 1 whenever the host has a pointer device, not given: on a watch only (`asoft_crown_wanted`: the
++device tree's root `model` starts with "Watch"; the set's `identity.adt` says "Watch7,1"). Without a pointer device nothing is
++published and nothing is logged on a guest that did not ask for one; a watch without `mouse=1` says so once.
++
++Log lines (the once-a-second state line of the other devices): `oneios-hid: crown: HID device started under IOHIDResource`,
++`oneios-hid: crown: event driver IOHIDEventDriver attached`, `oneios-hid: crown: N wheel events, M HID reports (last result 0x..)`,
++and the `HID events queued for the service's client(s)` line. N counts pointer frames with a wheel step, M the reports made of them
++(a step that arrives before the event driver is attached is counted in N and dropped).
++
++Not run: a watch with a mouse or wheel (the PC's qemu-user host could not run the arm64e kernel when this was written, and the phone
++was not touched). Checked: the transport part and the gate by `test_crown.c`, the descriptor against QEMU's, the build, the audit.
++
+ ## The layout header: evidence
+ 
+ A kext in the kernelcache has no symbols. `oneios-tool kernel layout hid` reads, for `IOHIDDevice` in `com.apple.iokit.IOHIDFamily`:
+diff --git a/kernel/hosted-patches/hid/test_crown.c b/kernel/hosted-patches/hid/test_crown.c
+new file mode 100755
+index 0000000..ad8498c
+--- /dev/null
++++ b/kernel/hosted-patches/hid/test_crown.c
+@@ -0,0 +1,187 @@
++// SPDX-License-Identifier: MIT
++// Host test of ASoftwarePointer.inc as the watch's crown uses it, with the transport's parts the file uses stubbed
++// (DroidVMVirtioInput.c: the device records, input_config and input_bit over a made-up configuration space, the
++// device tree and the boot arguments). The device configurations are xnuhost's (runtime/xnuhost/src/virtio_input.c):
++//   "OneiOS touchscreen"  INPUT_PROP_DIRECT, ABS_MT_POSITION_X/Y, the side keys and BTN_TOUCH
++//   "OneiOS mouse"        no properties, ABS_RX/ABS_RY 0..32767, BTN_LEFT/RIGHT/MIDDLE, REL_WHEEL (and REL_X/REL_Y when a
++//                         second display or the trackpad asks for relative motion)
++// What is checked:
++//   - the gate: the pointer is taken on a watch (the device tree's model starts with "Watch"), with asoft-hid-crown=1, and
++//     never on an iPhone or with asoft-hid-crown=0, whatever the host's devices are (so the iOS 27 and iOS 16 kernels
++//     leave a mouse=1 device as it was);
++//   - the identification by what a device says it has (REL_WHEEL, BTN_LEFT, ABS_RX/RY), not by its number: the touch
++//     screen is never taken, the mouse is, whichever input-N it is;
++//   - the frames: the wheel's steps are summed up to the frame's end and clamped to a signed byte, the buttons and the
++//     position are the sink's to ignore (the crown does), and the pointer's own present test.
++//   cc -std=c11 -Wall -Wextra -Werror test_crown.c -o /tmp/t && /tmp/t
++#define _GNU_SOURCE
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#define DROIDVM_INPUT_DEVICES 8
++enum { EV_SYN = 0, EV_KEY = 1, EV_ABS = 3 };
++enum { ABS_X = 0, ABS_MT_POSITION_X = 0x35, ABS_MT_POSITION_Y = 0x36, BTN_LEFT = 0x110, BTN_TOUCH = 0x14a };
++enum { CFG_EV_BITS = 0x11 };
++enum { kSuccess = 0 };
++typedef int DTEntry;
++
++struct droidvm_input { unsigned kind, index; };
++struct droidvm_input_event { uint16_t type, code; int32_t value; };
++static struct droidvm_input droidvm_inputs[DROIDVM_INPUT_DEVICES];
++static unsigned droidvm_input_count;
++#define ASOFT_KIND_POINTER_HOVER 7
++
++// ---- the boot arguments and the device tree ---------------------------------------------------------------------
++static int arg_crown = -1;          // -1: not given
++static const char *tree_model;
++static bool PE_parse_boot_argn(const char *name, void *value, size_t size) {
++    if (strcmp(name, "asoft-hid-crown") || arg_crown < 0 || size != sizeof(uint32_t)) return false;
++    *(uint32_t *)value = (uint32_t)arg_crown;
++    return true;
++}
++static int SecureDTLookupEntry(void *from, const char *path, DTEntry *entry) { (void)from; (void)entry; return strcmp(path, "/") ? 1 : kSuccess; }
++static int SecureDTGetProperty(DTEntry entry, const char *name, const void **value, unsigned int *size) {
++    (void)entry;
++    if (strcmp(name, "model") || !tree_model) return 1;
++    *value = tree_model;
++    *size = (unsigned)strlen(tree_model) + 1;
++    return kSuccess;
++}
++
++// ---- the configuration space of the two devices -----------------------------------------------------------------
++static bool relative_pointer;
++static bool input_bit(const uint8_t *bits, unsigned size, unsigned bit) { return bit / 8 < size && (bits[bit / 8] >> (bit % 8) & 1); }
++static unsigned input_config(const struct droidvm_input *d, uint8_t select, uint8_t subsel, uint8_t *out, unsigned max) {
++    (void)select;
++    memset(out, 0, max);
++    const bool mouse = d->index != 0;      // device 0 is the touch screen, the others the pointer: any order would do
++    if (mouse && subsel == EV_KEY) { out[0x110 / 8] = 0x07; return 0x110 / 8 + 1; }
++    if (mouse && subsel == 2) { out[0] = relative_pointer ? 0x03 : 0; out[1] = 1; return 2; }
++    if (mouse && subsel == EV_ABS) { out[0] = 0x18; return 1; }                     // ABS_RX, ABS_RY
++    if (!mouse && subsel == EV_ABS) { out[0x35 / 8] |= 1 << (0x35 % 8); out[0x36 / 8] |= 1 << (0x36 % 8); return 0x36 / 8 + 1; }
++    if (!mouse && subsel == EV_KEY) { out[0x14a / 8] |= 1 << (0x14a % 8); return 0x14a / 8 + 1; }
++    return 0;
++}
++static bool input_axis(const struct droidvm_input *d, uint8_t axis, int32_t *min, int32_t *span) {
++    (void)d; (void)axis;
++    *min = 0;
++    *span = 32768;
++    return true;
++}
++
++#include "ASoftwarePointer.inc"
++
++// ---- the sink -----------------------------------------------------------------------------------------------------
++struct seen { unsigned calls; int32_t x, y; uint8_t buttons; int8_t wheel; };
++static struct seen seen;
++static void sink(void *context, int32_t x, int32_t y, uint8_t buttons, int8_t wheel) {
++    if (context != &seen) { puts("FAIL: the sink's context"); exit(1); }
++    seen = (struct seen){ seen.calls + 1, x, y, buttons, wheel };
++}
++static void ev(struct droidvm_input *d, uint16_t type, uint16_t code, int32_t value) {
++    struct droidvm_input_event e = { type, code, value };
++    if (asoft_pointer_event(d, &e)) { puts("FAIL: a pointer event ends a frame"); exit(1); }
++}
++
++static int failures;
++#define CHECK(cond, what) do { if (!(cond)) { printf("FAIL: %s\n", what); failures++; } } while (0)
++
++// One guest, in a process of its own: the gate is read once.
++static int guest(const char *model, int crown_arg, bool relative, bool pointer_first) {
++    tree_model = model;
++    arg_crown = crown_arg;
++    relative_pointer = relative;
++    const bool wanted = asoft_crown_wanted();
++    // The two devices, in either order (/arm-io/input-0 is the touch screen's today; the test does not rely on it).
++    struct droidvm_input *touch = &droidvm_inputs[pointer_first ? 1 : 0], *mouse = &droidvm_inputs[pointer_first ? 0 : 1];
++    touch->index = 0;
++    mouse->index = 1;
++    uint8_t abs[16] = {0}, keys[64] = {0};
++    unsigned nabs = input_config(mouse, 0, EV_ABS, abs, sizeof(abs)), nkeys = input_config(mouse, 0, EV_KEY, keys, sizeof(keys));
++    const bool took_mouse = asoft_is_pointer(mouse, abs, nabs, keys, nkeys);
++    nabs = input_config(touch, 0, EV_ABS, abs, sizeof(abs));
++    nkeys = input_config(touch, 0, EV_KEY, keys, sizeof(keys));
++    const bool took_touch = asoft_is_pointer(touch, abs, nabs, keys, nkeys);
++    CHECK(!took_touch, "the touch screen is never taken as the pointer");
++    CHECK(took_mouse == wanted, "the mouse is taken exactly where the crown is wanted");
++    if (!wanted) {
++        droidvm_input_count = 2;
++        CHECK(!asoft_pointer_present(), "no pointer where none is wanted");
++        return failures ? 1 : (took_mouse ? 1 : 10);       // 10: not wanted, as it should be
++    }
++    mouse->kind = ASOFT_KIND_POINTER_HOVER;
++    droidvm_input_count = 2;
++    CHECK(asoft_pointer_present(), "a taken pointer is present");
++    CHECK(native_pointer_relative() == relative, "relative motion is what the device says");
++
++    native_pointer_set_sink(sink, &seen);
++    // A frame: the wheel's steps add up, the pointer's position and buttons are in the frame, the sink gets one call.
++    ev(mouse, EV_ABS, ASOFT_ABS_RX, 16384);
++    ev(mouse, EV_ABS, ASOFT_ABS_RY, 0);
++    ev(mouse, EV_KEY, BTN_LEFT, 1);
++    ev(mouse, 2, ASOFT_REL_WHEEL, 3);
++    ev(mouse, 2, ASOFT_REL_WHEEL, -1);
++    asoft_pointer_publish(mouse);
++    CHECK(seen.calls == 1 && seen.wheel == 2, "a frame's wheel steps are summed (3 - 1)");
++    CHECK(seen.buttons == 1, "the buttons are HID's (1 left)");
++    CHECK(seen.x == 16384 && seen.y == 0, "the position is 0..32767");
++    // The wheel is taken once: the next frame has none.
++    ev(mouse, EV_KEY, BTN_LEFT, 0);
++    asoft_pointer_publish(mouse);
++    CHECK(seen.calls == 2 && seen.wheel == 0 && seen.buttons == 0, "the wheel is not repeated by the next frame");
++    // A burst past a signed byte is clamped, both ways.
++    ev(mouse, 2, ASOFT_REL_WHEEL, 1000);
++    asoft_pointer_publish(mouse);
++    CHECK(seen.wheel == 127, "a wheel burst is clamped to +127");
++    ev(mouse, 2, ASOFT_REL_WHEEL, -1000);
++    asoft_pointer_publish(mouse);
++    CHECK(seen.wheel == -127, "a wheel burst is clamped to -127");
++    // Motion on a relative device goes to the relative sink when one is registered, and else to the plain one.
++    if (relative) {
++        ev(mouse, 2, ASOFT_REL_X, 5);
++        ev(mouse, 2, ASOFT_REL_WHEEL, 4);
++        const unsigned before = seen.calls;
++        asoft_pointer_publish(mouse);
++        CHECK(seen.calls == before + 1 && seen.wheel == 4, "without a relative sink the wheel still reaches the plain one");
++    }
++    // The sink removed: frames are dropped without a call (the device's stop).
++    native_pointer_set_sink(NULL, NULL);
++    const unsigned before = seen.calls;
++    ev(mouse, 2, ASOFT_REL_WHEEL, 1);
++    asoft_pointer_publish(mouse);
++    CHECK(seen.calls == before, "no sink, no call");
++    return failures ? 1 : 0;
++}
++
++static int run(const char *model, int crown_arg, bool relative, bool pointer_first, int expect) {
++    fflush(stdout);
++    pid_t pid = fork();
++    if (pid == 0) exit(guest(model, crown_arg, relative, pointer_first));
++    int status = 0;
++    waitpid(pid, &status, 0);
++    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 99;
++    if (code != expect) { printf("FAIL: guest '%s' asoft-hid-crown=%d relative=%d: exit %d, expected %d\n", model ? model : "(no model)", crown_arg, relative, code, expect); return 1; }
++    return 0;
++}
++
++int main(void) {
++    int bad = 0;
++    //        model          arg  relative first  expect (0 = taken and right, 10 = left alone as it should be)
++    bad += run("Watch7,1",    -1, false, false, 0);     // the watch: the crown
++    bad += run("Watch7,1",    -1, false, true,  0);     // the pointer at input-0 and the touch screen after it
++    bad += run("Watch7,1",    -1, true,  false, 0);     // a second display or the trackpad asked for relative motion
++    bad += run("Watch7,1",     0, false, false, 10);    // asoft-hid-crown=0: never
++    bad += run("iPhone18,2",  -1, false, false, 10);    // iOS 27: the pointer device is left alone, as before
++    bad += run("iPad16,3",    -1, false, false, 10);
++    bad += run(NULL,          -1, false, false, 10);    // no model in the tree
++    bad += run("iPhone18,2",   1, false, false, 0);     // asoft-hid-crown=1: whenever there is one
++    bad += run("iPhone18,2",   2, false, false, 10);    // anything else is "not given"
++    if (bad) { printf("%d of the crown's guests FAILED\n", bad); return 1; }
++    puts("crown: gate, identification and frames ok");
++    return 0;
++}
+diff --git a/kernel/tests/host.sh b/kernel/tests/host.sh
+index 623b28d..b7dfe9d 100755
+--- a/kernel/tests/host.sh
++++ b/kernel/tests/host.sh
+@@ -36,11 +36,30 @@ ok "pins are full commits"
+ 
+ # The touch frames' times and the held-finger reports (hid/OneiOSTouchTime.inc) with the transport's parts stubbed.
+ t=$(mktemp -d)
+-${CC:-cc} -std=c11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/hid/test_touch_time.c -o "$t/touch-time" || fail "hid touch time: build"
++${CC:-cc} -std=c11 -Wall -Wextra -Werror kernel/hosted-patches/hid/test_touch_time.c -o "$t/touch-time" || fail "hid touch time: build"
+ "$t/touch-time" > "$t/out" || { cat "$t/out"; fail "hid touch time"; }
+ rm -rf "$t"
+ ok "hid touch time and held finger"
+ 
++# The watch's crown (hid/ASoftwarePointer.inc): the gate, the identification of the pointer device and its frames, with the
++# transport's parts stubbed; and the report descriptor of the crown device against QEMU's usb-crown (hw/usb/dev-hid.c,
++# qemu_mouse_hid_report_descriptor), byte for byte.
++t=$(mktemp -d)
++${CC:-cc} -std=c11 -Wall -Wextra -Werror kernel/hosted-patches/hid/test_crown.c -o "$t/crown" || fail "hid crown: build"
++"$t/crown" > "$t/out" || { cat "$t/out"; fail "hid crown"; }
++python3 -I - kernel/tool/crates/oneios-kernel/src/staged/hid.rs <<'PY' || fail "hid crown: descriptor"
++import re, sys
++text = open(sys.argv[1]).read()
++body = text[text.index("descriptorCrown[]={"):]
++body = body[:body.index("};")]
++got = [int(b, 16) for b in re.findall(r"0x([0-9a-f]{2})", body)]
++want = [0x05,0x01,0x09,0x02,0xa1,0x01,0x09,0x01,0xa1,0x00, 0x05,0x09,0x19,0x01,0x29,0x05,0x15,0x00,0x25,0x01,0x95,0x05,0x75,0x01,0x81,0x02,
++        0x95,0x01,0x75,0x03,0x81,0x01, 0x05,0x01,0x09,0x30,0x09,0x31,0x09,0x38,0x15,0x81,0x25,0x7f,0x75,0x08,0x95,0x03,0x81,0x06, 0xc0,0xc0]
++sys.exit(0 if got == want and len(got) == 52 else "crown descriptor: %d bytes, not QEMU's 52" % len(got))
++PY
++rm -rf "$t"
++ok "hid crown: gate, pointer frames, descriptor"
++
+ # The series and profile checks are `oneios-tool kernel series-check` (kernel/tests/series-check.py until 2026-11-13),
+ # and the build record writer is `oneios-tool kernel build-record` (kernel/build-record.py until then). Both run
+ # here when the tool is built (CI builds it first); `cargo test` in tools/oneios-tool runs the record's checks and
+diff --git a/kernel/tool/crates/oneios-kernel/src/build_oneios_hid.rs b/kernel/tool/crates/oneios-kernel/src/build_oneios_hid.rs
+index fa85c82..47d7d6b 100644
+--- a/kernel/tool/crates/oneios-kernel/src/build_oneios_hid.rs
++++ b/kernel/tool/crates/oneios-kernel/src/build_oneios_hid.rs
+@@ -53,9 +53,10 @@ const CONSTRUCTOR: &str = "__ZN11IOHIDDeviceC2EPK11OSMetaClass";
+ const DESTRUCTOR: &str = "__ZN11IOHIDDeviceD2Ev";
+ const META: &str = "__ZN11IOHIDDevice10gMetaClassE";
+ const VTABLE: &str = "__ZTV11IOHIDDevice";
+-const REQUIRED: [&str; 9] = ["_oneios_hid_input_start", "_droidvm_input_start", "_native_hid_touch_allocate", "_native_hid_input_allocate",
+-                             "_oneios_als_device_start", "__GLOBAL__sub_I_NativeHidInput.cpp", "__GLOBAL__sub_I_OneiOSALSDevice.cpp",
+-                             "_oneios_hid_parent_meta_link", CONSTRUCTOR];
++const REQUIRED: [&str; 12] = ["_oneios_hid_input_start", "_droidvm_input_start", "_native_hid_touch_allocate", "_native_hid_input_allocate",
++                              "_native_hid_crown_allocate", "_asoft_crown_wanted", "_asoft_pointer_present",
++                              "_oneios_als_device_start", "__GLOBAL__sub_I_NativeHidInput.cpp", "__GLOBAL__sub_I_OneiOSALSDevice.cpp",
++                              "_oneios_hid_parent_meta_link", CONSTRUCTOR];
+ const NOT_AN_OBJECT: &str = "build-oneios-hid: not an arm64 Mach-O object";
+ 
+ // ---- The header against the kernelcache's record ----
+@@ -186,9 +187,10 @@ pub fn staged_hid(text: String) -> Result<String> {
+ /// DroidVMVirtioInput.c with the phone's side keys (OneiOSSideKeys.inc): xnuhost's one input device carries the
+ /// touch screen and the keys, and the source reads keys from a keyboard only. Each touch frame's scan time, which
+ /// xnuhost sends as EV_MSC / MSC_TIMESTAMP before the frame's SYN_REPORT, is kept while the frame is reported and
+-/// counted (OneiOSTouchTime.inc).
+-pub fn staged_transport(text: String, side_keys: &str, touch_time: &str) -> Result<String> {
+-    Ok(gen::replace_once(text, HID_TRANSPORT, gone("DroidVMVirtioInput.c"))? + "\n" + side_keys + "\n" + touch_time)
++/// counted (OneiOSTouchTime.inc). A pointer device (xnuhost's mouse=1) goes to a HID device's sink, where the kernel
++/// wants one (ASoftwarePointer.inc: the watch's crown).
++pub fn staged_transport(text: String, side_keys: &str, touch_time: &str, pointer: &str) -> Result<String> {
++    Ok(gen::replace_once(text, HID_TRANSPORT, gone("DroidVMVirtioInput.c"))? + "\n" + side_keys + "\n" + touch_time + "\n" + pointer)
+ }
+ 
+ /// The assembly of the original functions' stubs and of their targets, for the IOHIDDevice names the objects import;
+@@ -282,7 +284,7 @@ pub fn main() -> Result<()> {
+     let (layout_path, header_path) = (here.join("IOHIDDevice-24A446-v54.json"), here.join("OriginalHidDeviceABI.h"));
+     gen::need_files(&[ctx.repo.join("drivers/sources.txt"), hid_source.clone(), transport_source.clone(), als_source.clone(), layout_path.clone(),
+                       header_path.clone(), here.join("OneiOSHidInput.cpp"), here.join("OneiOSSideKeys.inc"), here.join("OneiOSTouchTime.inc"),
+-                      ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")],
++                      here.join("ASoftwarePointer.inc"), ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")],
+                     |path| format!("build-oneios-hid: {} missing (scripts/setup/get-references.sh NativeHidInput; kernel/fetch.sh)", path.display()))?;
+     let hid_text = gen::read_text(&hid_source)?;
+     if !hid_text.contains("NATIVE_HID_SOURCE_API") {
+@@ -318,7 +320,8 @@ pub fn main() -> Result<()> {
+     // Its queue and event pages come from the kernel map (DROIDVM_INPUT_DYNAMIC), as on the iPadOS 27 board.
+     let staged = out.join("DroidVMVirtioInput.c");
+     gen::write_text(&staged, &staged_transport(gen::read_text(&transport_source)?, &gen::read_text(&here.join("OneiOSSideKeys.inc"))?,
+-                                               &gen::read_text(&here.join("OneiOSTouchTime.inc"))?)?)?;
++                                               &gen::read_text(&here.join("OneiOSTouchTime.inc"))?,
++                                               &gen::read_text(&here.join("ASoftwarePointer.inc"))?)?)?;
+     let transport = compile_source("mach", &staged, out.join("DroidVMVirtioInput.o"), &["-DDROIDVM_INPUT_DYNAMIC=1", "-mgeneral-regs-only"])?;
+     let objcopy = gen::which("llvm-objcopy", "objcopy");
+     let mut objects = vec![start, transport];
+@@ -354,7 +357,7 @@ pub fn main() -> Result<()> {
+     let archive = out.join("liboneioshid.a");
+     gen::archive(&archive, &objects)?;
+     gen::require_definitions(&ctx, &archive, &REQUIRED)?;
+-    gen::write_objects(&ctx, &out, None, &[hid_source, transport_source, here.join("OneiOSSideKeys.inc"), here.join("OneiOSHidInput.cpp"), als_source,
++    gen::write_objects(&ctx, &out, None, &[hid_source, transport_source, here.join("OneiOSSideKeys.inc"), here.join("ASoftwarePointer.inc"), here.join("OneiOSHidInput.cpp"), als_source,
+                                            header_path, layout_path])?;
+     write_report(&out, &layout, &functions, &owned)?;
+     let owns: Vec<String> = owned.iter().map(|(name, slots)| format!("{} owns {} slots", &name[5..], slots.len())).collect();
+diff --git a/kernel/tool/crates/oneios-kernel/src/staged/hid.rs b/kernel/tool/crates/oneios-kernel/src/staged/hid.rs
+index bcfb9f4..54999a0 100644
+--- a/kernel/tool/crates/oneios-kernel/src/staged/hid.rs
++++ b/kernel/tool/crates/oneios-kernel/src/staged/hid.rs
+@@ -48,9 +48,15 @@ pub const HID: &[(&str, &str)] = &[
+     ("extern \"C\" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));\n",
+      concat!("extern \"C\" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));\n",
+              "// OneiOS: the scan time of the touch frame being reported (OneiOSTouchTime.inc), 0 = none.\n",
+-             "extern \"C\" {extern volatile uint64_t oneios_touch_frame_time; uint64_t mach_absolute_time(void);}\n")),
++             "extern \"C\" {extern volatile uint64_t oneios_touch_frame_time; uint64_t mach_absolute_time(void);}\n",
++             "// OneiOS: the crown. The pointer device's sink (ASoftwarePointer.inc: x, y, buttons, wheel steps), and the counts of\n",
++             "// the log line (OneiOSHidInput.cpp): frames with a wheel step, HID reports made of them.\n",
++             "extern \"C\" {\n",
++             "void native_pointer_set_sink(void (*)(void *,int32_t,int32_t,uint8_t,int8_t),void *) __attribute__((weak_import));\n",
++             "extern volatile uint64_t oneios_crown_wheel_events,oneios_crown_reports;\n",
++             "}\n")),
+     ("return OSString::withCString(touchOnly?\"Offline touch digitizer\":\"Offline HID input probe\");",
+-     "return OSString::withCString(touchOnly?\"OneiOS touch screen\":\"OneiOS buttons\");"),
++     "return OSString::withCString(touchOnly?\"OneiOS touch screen\":crownOnly?\"OneiOS crown\":\"OneiOS buttons\");"),
+     // The event driver can change under a device: the collection tries the DriverKit driver first
+     // (AppleUserHIDEventService) and, when its process does not come up, gives the device to the kernel's
+     // IOHIDEventDriver two minutes later. The source looks the driver up once and wraps the first one only.
+@@ -86,9 +92,68 @@ pub const HID: &[(&str, &str)] = &[
+              "    0x75,0x03,0x95,0x01,0x81,0x03,0xc0\n",
+              "};\n",
+              "static_assert(sizeof(descriptorConsumer)<=sizeof(descriptor),\"newReportDescriptor's buffer holds the keyboard descriptor\");\n",
++             "// OneiOS: the crown, a mouse whose wheel is the Digital Crown: QEMU's usb-crown (hw/usb/dev-hid.c, qemu_mouse_hid_report_descriptor) byte\n",
++             "// for byte. One application collection, Generic Desktop / Mouse, no report id: five buttons and three padding bits, then X, Y and\n",
++             "// Wheel as relative signed bytes (-127..127), a report of four bytes. watchOS takes the Wheel as the crown; a Wheel inside a\n",
++             "// Consumer collection it ignores.\n",
++             "static const unsigned char descriptorCrown[]={\n",
++             "    0x05,0x01,0x09,0x02,0xa1,0x01,0x09,0x01,0xa1,0x00,\n",
++             "    0x05,0x09,0x19,0x01,0x29,0x05,0x15,0x00,0x25,0x01,0x95,0x05,0x75,0x01,0x81,0x02,\n",
++             "    0x95,0x01,0x75,0x03,0x81,0x01,\n",
++             "    0x05,0x01,0x09,0x30,0x09,0x31,0x09,0x38,0x15,0x81,0x25,0x7f,0x75,0x08,0x95,0x03,0x81,0x06,\n",
++             "    0xc0,0xc0\n",
++             "};\n",
++             "static_assert(sizeof(descriptorCrown)<=sizeof(descriptor),\"newReportDescriptor's buffer holds the keyboard descriptor\");\n",
+              "// Report 3: ten-finger Touch Screen collection")),
+     ("            size=sizeof(descriptor);memcpy(combined,descriptor,size);\n",
+      concat!("            // OneiOS: variant 0 is the source's boot keyboard collection, 1 and 2 the Consumer Control one\n",
+              "            if(oneios_hid_buttons_variant==0){size=sizeof(descriptor);memcpy(combined,descriptor,size);}\n",
+              "            else{size=sizeof(descriptorConsumer);memcpy(combined,descriptorConsumer,size);}\n")),
++
++    // The crown: a third device of the class, "OneiOS crown" (a mouse whose wheel is the watch's Digital Crown). Fed by the transport's
++    // pointer device (xnuhost's mouse=1, ASoftwarePointer.inc); only the wheel counts: the position and the buttons never reach the
++    // event driver, as a mouse's would steal the touch screen's clicks (QEMU's usb-mouse did).
++    ("    bool touchOnly=false;\n",
++     concat!("    bool touchOnly=false;\n",
++             "    bool crownOnly=false;   // OneiOS: the crown (descriptorCrown), fed by the pointer sink\n")),
++    ("    // The button driver's thread calls buttonsNotify on every change of the pressed set.\n",
++     concat!("    // OneiOS: the crown. The pointer sink calls crownNotify from the transport's thread for every pointer frame; a frame with\n",
++             "    // a wheel step becomes one mouse report with that wheel byte and nothing else (no motion, no button).\n",
++             "    static void crownNotify(void *context,int32_t,int32_t,uint8_t,int8_t wheel) {\n",
++             "        NativeHidInput *self=static_cast<NativeHidInput *>(context);\n",
++             "        if(!wheel)return;\n",
++             "        oneios_crown_wheel_events=oneios_crown_wheel_events+1;\n",
++             "        if(self && self->inputLoop)self->inputLoop->runAction(&NativeHidInput::crownAction,self,reinterpret_cast<void *>(intptr_t(wheel)));\n",
++             "    }\n",
++             "    static IOReturn crownAction(OSObject *owner,void *wheel,void *,void *,void *) {\n",
++             "        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self || !self->hasEventDriverCached())return kIOReturnSuccess;\n",
++             "        unsigned char report[]={0,0,0,static_cast<unsigned char>(static_cast<int8_t>(intptr_t(wheel)))};\n",
++             "        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);\n",
++             "        IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;\n",
++             "        OSSafeReleaseNULL(buffer);\n",
++             "        oneios_crown_reports=oneios_crown_reports+1;\n",
++             "        native_hid_input_observed(7,result);\n",
++             "        return kIOReturnSuccess;\n",
++             "    }\n",
++             "    // The button driver's thread calls buttonsNotify on every change of the pressed set.\n")),
++    ("        if(self->touchOnly){source->setTimeoutMS(1000);return;}\n",
++     "        if(self->touchOnly || self->crownOnly){source->setTimeoutMS(1000);return;}   // OneiOS: the crown has no test report either\n"),
++    ("    void setTouchOnly() {touchOnly=true;}\n",
++     concat!("    void setTouchOnly() {touchOnly=true;}\n",
++             "    void setCrownOnly() {crownOnly=true;}   // OneiOS\n")),
++    ("        if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}\n",
++     concat!("        if(crownOnly){size=sizeof(descriptorCrown);memcpy(combined,descriptorCrown,size);}   // OneiOS\n",
++             "        else if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}\n")),
++    ("        if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);\n",
++     concat!("        if(!touchOnly && !crownOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);   // OneiOS: not the crown\n",
++             "        if(crownOnly && &native_pointer_set_sink)native_pointer_set_sink(&NativeHidInput::crownNotify,this);   // OneiOS\n")),
++    ("        if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);\n",
++     concat!("        if(!touchOnly && !crownOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);   // OneiOS\n",
++             "        if(crownOnly && &native_pointer_set_sink)native_pointer_set_sink(nullptr,nullptr);   // OneiOS\n")),
++    ("        setProperty(\"OfflineInputProbe\",true);\n",
++     concat!("        if(crownOnly)setProperty(\"OneiOSCrown\",true);   // OneiOS: what native_hid_live_checkpoint tells the crown by\n",
++             "        setProperty(\"OfflineInputProbe\",true);\n")),
++    ("extern \"C\" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}\n",
++     concat!("extern \"C\" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}\n",
++             "extern \"C\" IOService *native_hid_crown_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setCrownOnly();return device;}   // OneiOS\n")),
+ ];
+diff --git a/kernel/tool/crates/oneios-kernel/src/staged/hid_transport.rs b/kernel/tool/crates/oneios-kernel/src/staged/hid_transport.rs
+index 0655db9..fa08b5d 100644
+--- a/kernel/tool/crates/oneios-kernel/src/staged/hid_transport.rs
++++ b/kernel/tool/crates/oneios-kernel/src/staged/hid_transport.rs
+@@ -9,6 +9,14 @@ pub const HID_TRANSPORT: &[(&str, &str)] = &[
+              "static void oneios_touch_frame_begin(void);\n",
+              "static void oneios_touch_frame_end(void);\n",
+              "static void oneios_touch_still(void);\n",
++             "// a pointer device (xnuhost's mouse=1), ASoftwarePointer.inc at the end of this file\n",
++             "#define ASOFT_KIND_POINTER_HOVER 7\n",
++             "struct droidvm_input;\n",
++             "struct droidvm_input_event;\n",
++             "static bool asoft_is_pointer(struct droidvm_input *d, const uint8_t *abs, unsigned nabs, const uint8_t *keys,\n",
++             "                              unsigned nkeys);\n",
++             "static bool asoft_pointer_event(struct droidvm_input *d, const struct droidvm_input_event *e);\n",
++             "static void asoft_pointer_publish(struct droidvm_input *d);\n",
+              "struct droidvm_input_desc { uint64_t address;")),
+     // backboardd drops every touch whose HID Contact Identifier is 30 or more ("NN >= MAX_PATH_COUNT", iOS's own
+     // log, 2026-11-12: 8,711 drops in one session). The source gives 1 + tracking id % 120, and Linux's tracking
+@@ -31,9 +39,11 @@ pub const HID_TRANSPORT: &[(&str, &str)] = &[
+     ("    if (e->type == EV_SYN) return e->code == SYN_REPORT;\n",
+      concat!("    if (e->type == EV_SYN) return e->code == SYN_REPORT;\n",
+              "    if (e->type == EV_KEY && oneios_side_key(e->code, e->value)) return false;   // OneiOS: any device's side keys\n",
+-             "    if (e->type == 4 && e->code == 5) { oneios_touch_scan(e->value); return false; }   // OneiOS: EV_MSC / MSC_TIMESTAMP\n")),
++             "    if (e->type == 4 && e->code == 5) { oneios_touch_scan(e->value); return false; }   // OneiOS: EV_MSC / MSC_TIMESTAMP\n",
++             "    if (d->kind == ASOFT_KIND_POINTER_HOVER) return asoft_pointer_event(d, e);   // OneiOS\n")),
+     ("                else touch_frame();\n",
+-     "                else { oneios_touch_frame_begin(); touch_frame(); oneios_touch_frame_end(); }   // OneiOS: the scan time\n"),
++     concat!("                else if (d->kind == ASOFT_KIND_POINTER_HOVER) asoft_pointer_publish(d);   // OneiOS\n",
++             "                else { oneios_touch_frame_begin(); touch_frame(); oneios_touch_frame_end(); }   // OneiOS: the scan time\n")),
+     // The held-finger resend fired 8 ms after the last frame was handled, stamped "now"; the S25's panel scans every
+     // 8.3 ms, so it fell between the frames of a moving finger (a stop and a jump in 23-24 % of the quick swipes of
+     // two phone sessions). OneiOSTouchTime.inc reports a held finger on the panel's own cadence and clock instead.
+@@ -45,9 +55,13 @@ pub const HID_TRANSPORT: &[(&str, &str)] = &[
+              "    return KIND_NONE;\n"),
+      concat!("        input_bit(abs, nabs, ABS_Z))\n",
+              "        return KIND_MOTION;\n",
++             "    if (asoft_is_pointer(d, abs, nabs, keys, nkeys)) return ASOFT_KIND_POINTER_HOVER;   // OneiOS\n",
+              "    if (oneios_has_side_keys(keys, nkeys)) return KIND_KEYBOARD;   // OneiOS\n",
+              "    return KIND_NONE;\n")),
+     ("static bool input_bit(const uint8_t *bits, unsigned size, unsigned bit) {\n",
+      concat!("static bool oneios_has_side_keys(const uint8_t *keys, unsigned size);\n",
+              "static bool input_bit(const uint8_t *bits, unsigned size, unsigned bit) {\n")),
++    ("               d->kind == KIND_TRACKPAD ? \"trackpad\" : \"keyboard\");\n",
++     concat!("               d->kind == KIND_TRACKPAD ? \"trackpad\" :\n",
++             "               d->kind == ASOFT_KIND_POINTER_HOVER ? \"pointer with hover\" : \"keyboard\");   // OneiOS\n")),
+ ];
+diff --git a/kernel/tool/crates/oneios-kernel/tests/golden.rs b/kernel/tool/crates/oneios-kernel/tests/golden.rs
+index 94a8ed9..e5aba2d 100644
+--- a/kernel/tool/crates/oneios-kernel/tests/golden.rs
++++ b/kernel/tool/crates/oneios-kernel/tests/golden.rs
+@@ -83,7 +83,7 @@ fn the_edit_lists_write_what_the_python_functions_wrote() {
+     assert_eq!(build_oneios_audio::staged_text(made_up("audio")).unwrap(), expected("audio"));
+     assert_eq!(build_oneios_audio::staged_transport_text(made_up("audio_transport")).unwrap(), expected("audio_transport"));   // no Python original
+     assert_eq!(build_oneios_hid::staged_hid(made_up("hid")).unwrap(), expected("hid"));
+-    assert_eq!(build_oneios_hid::staged_transport(made_up("hid_transport"), "// made-up side keys\n", "// made-up touch time\n").unwrap(),
++    assert_eq!(build_oneios_hid::staged_transport(made_up("hid_transport"), "// made-up side keys\n", "// made-up touch time\n", "// made-up pointer\n").unwrap(),
+                expected("hid_transport"));
+     assert_eq!(build_oneios_net::staged_text(made_up("net_transport")).unwrap(), expected("net_transport"));
+     assert_eq!(build_oneios_gpu::staged_text(made_up("gpu")).unwrap(), expected("gpu"));

@@ -1,0 +1,47 @@
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -186,7 +186,8 @@
+ 
+ /*
+  * ASoftware hosted (0161): boot argument asoft-memlimit=NAME:MB[,NAME:MB...] (at most 8 entries, 191 characters). A process whose
+- * name is exactly NAME gets, whenever its memory limits are set (posix_spawn attributes, set_memlimit_properties, the jetsam
++ * name is exactly NAME gets, and with the name "*" (asoft-memlimit=*:96) every process gets (a GPU client may be any process; of a named
++ * entry and "*" the larger MB applies; only the named processes' footprint is printed), whenever its memory limits are set (posix_spawn attributes, set_memlimit_properties, the jetsam
+  * properties of a managed process) or applied (the active/inactive switch, priority changes), an active or inactive limit that is
+  * positive and below MB raised to MB: never lowered, never touched for another name, the fatal flags as they were, -1 (no limit)
+  * as it was. Without the argument nothing here does anything. One line when a limit changes:
+@@ -434,14 +435,28 @@
+ 		return;
+ 	}
+ 	const char *name = proc_best_name(p);
++	int32_t floor_mb = 0;
++	bool named = false;
+ 	for (unsigned i = 0; i < asoft_memlimit_count; i++) {
+-		if (strncmp(name, asoft_memlimit_list[i].name, MAXCOMLEN + 1) == 0) {
+-			asoft_memlimit_raise(p, name, "active", &p->p_memstat_memlimit_active, asoft_memlimit_list[i].mb);
+-			asoft_memlimit_raise(p, name, "inactive", &p->p_memstat_memlimit_inactive, asoft_memlimit_list[i].mb);
+-			asoft_memtrack_add_locked(p, name);
+-			return;
++		if (asoft_memlimit_list[i].name[0] == '*' && asoft_memlimit_list[i].name[1] == '\0') {
++			/* "*": every process (a GPU client may be any of them) */
++			if (asoft_memlimit_list[i].mb > floor_mb) {
++				floor_mb = asoft_memlimit_list[i].mb;
++			}
++		} else if (strncmp(name, asoft_memlimit_list[i].name, MAXCOMLEN + 1) == 0) {
++			named = true;
++			if (asoft_memlimit_list[i].mb > floor_mb) {
++				floor_mb = asoft_memlimit_list[i].mb;
++			}
+ 		}
+ 	}
++	if (floor_mb > 0) {
++		asoft_memlimit_raise(p, name, "active", &p->p_memstat_memlimit_active, floor_mb);
++		asoft_memlimit_raise(p, name, "inactive", &p->p_memstat_memlimit_inactive, floor_mb);
++	}
++	if (named) {
++		asoft_memtrack_add_locked(p, name);               /* the footprint steps are for named processes only */
++	}
+ }
+ 
+ /*

@@ -1,0 +1,15 @@
+# upstream OneiOS 6d82440 userland/metal Turnip patches, in the order of build_metal.rs MESA_PATCHES + EXTRA_MESA_PATCHES
+# (the order of the commits of branch oneios-sync-metal, 0ab361f..d2b0a2d)
+trace-turnip-init.patch
+turnip-idle-bo-cache.patch
+turnip-submit-split.patch
+turnip-clear-unused-sp-xs-bases.patch
+turnip-a8xx-no-fs-tex-prefetch.patch
+turnip-a8xx-bindless-invalidate.patch
+turnip-a830-double-pvtmem.patch
+turnip-gmem-mutable-swap.patch
+turnip-darwin-lazy-mappable-and-ro.patch
+turnip-descriptor-set-align.patch
+turnip-dynamic-feedback-gmem.patch
+turnip-a750-sysmem-clear-coherency.patch
+turnip-a750-sysmem-prim-mode.patch
