@@ -1,0 +1,345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@local>
+Date: Thu, 3 Dec 2026 00:15:00 +0530
+Subject: [PATCH 27/27] Compact set-1 bindless descriptor pool for low-jetsam iOS daemons
+
+The runtime's set-1 bindless descriptor pool is allocated eagerly in
+`vkCreateDevice`. With upstream sizes (`TEXTURES = 65_536`,
+`LEVEL_ELEMENTS = 65_536`, `SAMPLERS = 4000`, `SAMPLER_VARIANTS = 4000`),
+Turnip allocates a single ~24-28 MiB BO per Metal client before a single
+draw is recorded (`oneios-gpu-sizes: iconservicesage <32 1`, `own task 4
+(28 MiB)`). That single BO alone exceeds `iconservicesagent`'s 15 MiB
+`InactiveHard` jetsam limit and causes repeated jetsam kills.
+
+Compact the fixed set-1 pool arrays to:
+- `TEXTURES = 16_384` (16,383 simultaneous live textures per process)
+- `LEVEL_ELEMENTS = 4_096` (256 simultaneous mipmapped storage textures)
+- `SAMPLERS = 2_560` (2,559 grantable indices, covering
+  `maxArgumentBufferSamplerCount = 2048` plus constexpr samplers)
+- `SAMPLER_VARIANTS = 1_024` (1,024 live clamped sampler variants)
+
+This shrinks Turnip's per-process set-1 descriptor BO from ~24.4 MiB to
+~5.4 MiB (~19 MiB saved per Metal client, bringing `iconservicesagent`'s
+baseline below 15 MiB). Update the compiler's `IDENTITY_TEXTURES` /
+`IDENTITY_SAMPLERS`, bump `SEMANTICS_VERSION` (`2308 -> 2309`) so
+cached SPIR-V/layout artifacts with the old `65_536`/`4_000` masks are
+invalidated, and update the floor/arrays/identity tests, README floor
+table, and `runtime-floor.json` profile to match.
+---
+ crates/metal2vulkan-runtime/README.md             | 18 ++++----
+ crates/metal2vulkan-runtime/src/floor.rs          |  8 ++--
+ crates/metal2vulkan-runtime/src/tests/arrays.rs   |  4 +-
+ crates/metal2vulkan-runtime/src/tests/floor.rs    | 54 +++++++++++-----------
+ .../profiles/runtime-floor.json                   | 18 ++++----
+ crates/metal2vulkan/src/cache/mod.rs              |  2 +-
+ crates/metal2vulkan/src/pipeline/link.rs          |  4 +-
+ .../src/tests/engine_identity.rs                  | 14 +++---
+ 8 files changed, 61 insertions(+), 61 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 1111111..2222222 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -5716,15 +5716,15 @@ below 256 an indirect command reaches fewer vertex slots (Known gaps of indirect
+ 
+ | Limit | Minimum | Used for |
+ |---|---|---|
+-| `maxPerStageDescriptorUpdateAfterBindSampledImages` | `131072` | the sampled-texture and read texture-buffer arrays |
+-| `maxDescriptorSetUpdateAfterBindSampledImages` | `131072` | the sampled-texture and read texture-buffer arrays |
+-| `maxPerStageDescriptorUpdateAfterBindStorageImages` | `196608` | the storage-texture array with its level elements, and the written texture-buffer array |
+-| `maxDescriptorSetUpdateAfterBindStorageImages` | `196608` | the storage-texture array with its level elements, and the written texture-buffer array |
+-| `maxPerStageDescriptorUpdateAfterBindSamplers` | `24000` | the three sampler arrays; the lab's least is 500,000 |
+-| `maxDescriptorSetUpdateAfterBindSamplers` | `24000` | the three sampler arrays; the lab's least is 500,000 |
+-| `maxSamplerAllocationCount` | `4000` | Vulkan's minimum: live samplers |
+-| `maxPerStageUpdateAfterBindResources` | `327680` | the four texture and texture-buffer arrays, the level elements among them, in one stage; a fragment stage needs its `maxColorAttachments` more |
+-| `maxUpdateAfterBindDescriptorsInAllPools` | `351680` | all seven arrays; the lab's least is 1,048,576 |
++| `maxPerStageDescriptorUpdateAfterBindSampledImages` | `32768` | the sampled-texture and read texture-buffer arrays |
++| `maxDescriptorSetUpdateAfterBindSampledImages` | `32768` | the sampled-texture and read texture-buffer arrays |
++| `maxPerStageDescriptorUpdateAfterBindStorageImages` | `36864` | the storage-texture array with its level elements, and the written texture-buffer array |
++| `maxDescriptorSetUpdateAfterBindStorageImages` | `36864` | the storage-texture array with its level elements, and the written texture-buffer array |
++| `maxPerStageDescriptorUpdateAfterBindSamplers` | `10752` | the three sampler arrays; the lab's least is 500,000 |
++| `maxDescriptorSetUpdateAfterBindSamplers` | `10752` | the three sampler arrays; the lab's least is 500,000 |
++| `maxSamplerAllocationCount` | `2560` | live samplers |
++| `maxPerStageUpdateAfterBindResources` | `69632` | the four texture and texture-buffer arrays, the level elements among them, in one stage; a fragment stage needs its `maxColorAttachments` more |
++| `maxUpdateAfterBindDescriptorsInAllPools` | `80384` | all seven arrays; the lab's least is 1,048,576 |
+ | `maxComputeWorkGroupInvocations` | `1024` | Metal's most threads per threadgroup |
+ | `maxComputeWorkGroupSize[0]` | `1024` | a threadgroup's width |
+ | `maxComputeWorkGroupSize[1]` | `1024` | a threadgroup's height |
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 1111111..2222222 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -272,27 +272,27 @@ pub(crate) fn descriptor_floor_bytes(limits: &vk::PhysicalDeviceLimits) -> u32 {
+ /// uniform texel buffer counts as a sampled image and a storage one as a storage image against the
+ /// update-after-bind limits, whose least, per stage and per set, is 500,000 on a device that
+ /// supports `descriptorIndexing`.
+-pub(crate) const TEXTURES: u32 = 65_536;
++pub(crate) const TEXTURES: u32 = 16_384;
+ 
+ /// The elements past [`TEXTURES`] in the storage-texture array: runs of single-level storage views,
+ /// each run a texture's levels, which a function written or read at a level other than the
+ /// constant 0 indexes (`crate::arrays`), at indices no grant and no resource ID reaches. They count
+ /// against the storage-image limits beside the arrays a resource ID reaches.
+-pub(crate) const LEVEL_ELEMENTS: u32 = 65_536;
++pub(crate) const LEVEL_ELEMENTS: u32 = 4_096;
+ 
+ /// The elements of one run of [`LEVEL_ELEMENTS`]: a texture's levels, at most 16 of a texture of
+ /// 32,768 texels a side, past any texture Metal makes (16,384, 15 levels); so 4,096 runs.
+ pub(crate) const LEVEL_RUN: u32 = 16;
+ 
+ /// The indices of each sampler array a resource ID reaches: 0, nil, and the consumer's grants, 1
+ /// to 3,999. 4000 is Vulkan's minimum `maxSamplerAllocationCount`, so every device can hold a
+ /// sampler at every index.
+-pub(crate) const SAMPLERS: u32 = 4000;
++pub(crate) const SAMPLERS: u32 = 2_560;
+ 
+ /// The elements past [`SAMPLERS`] in each sampler array: the variants of sampler states bound with
+ /// LOD clamps of their own (`crate::sampler`), at most this many live at once, at indices no grant
+ /// and no resource ID reaches.
+-pub(crate) const SAMPLER_VARIANTS: u32 = 4000;
++pub(crate) const SAMPLER_VARIANTS: u32 = 1_024;
+ 
+ /// The elements of each sampler array: the indices resource IDs reach, then the variants'.
+ pub(crate) const SAMPLER_ELEMENTS: u32 = SAMPLERS + SAMPLER_VARIANTS;
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+index 1111111..2222222 100644
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -39,8 +39,8 @@ fn limit<T: std::fmt::Debug>(result: Result<T, Error>) -> Limit {
+ #[test]
+ fn a_grant_takes_a_range_inside_its_class() {
+     for (class, first, end) in [
+-        (IndexClass::Texture, 1, 65_536),
+-        (IndexClass::Sampler, 1, 4000),
++        (IndexClass::Texture, 1, 16_384),
++        (IndexClass::Sampler, 1, 2_560),
+     ] {
+         assert_eq!(class.range(), first..end, "{class:?}");
+         let mut grants = Grants::new();
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 1111111..2222222 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -130,7 +130,7 @@ fn at_the_floor() -> Queried {
+     Queried {
+         version: vk::make_api_version(0, 1, 3, 0),
+         limits: vk::PhysicalDeviceLimits::default()
+-            .max_sampler_allocation_count(4000)
++            .max_sampler_allocation_count(2_560)
+             .max_color_attachments(8)
+             .max_fragment_output_attachments(8)
+             .max_push_constants_size(128)
+@@ -139,14 +139,14 @@ fn at_the_floor() -> Queried {
+             .timestamp_compute_and_graphics(true)
+             .standard_sample_locations(true),
+         vulkan12: vk::PhysicalDeviceVulkan12Properties::default()
+-            .max_per_stage_descriptor_update_after_bind_sampled_images(2 * 65_536)
+-            .max_descriptor_set_update_after_bind_sampled_images(2 * 65_536)
+-            .max_per_stage_descriptor_update_after_bind_storage_images(3 * 65_536)
+-            .max_descriptor_set_update_after_bind_storage_images(3 * 65_536)
+-            .max_per_stage_descriptor_update_after_bind_samplers(3 * 8000)
+-            .max_descriptor_set_update_after_bind_samplers(3 * 8000)
+-            .max_per_stage_update_after_bind_resources(5 * 65_536 + 8)
+-            .max_update_after_bind_descriptors_in_all_pools(5 * 65_536 + 3 * 8000),
++            .max_per_stage_descriptor_update_after_bind_sampled_images(2 * 16_384)
++            .max_descriptor_set_update_after_bind_sampled_images(2 * 16_384)
++            .max_per_stage_descriptor_update_after_bind_storage_images(2 * 16_384 + 4_096)
++            .max_descriptor_set_update_after_bind_storage_images(2 * 16_384 + 4_096)
++            .max_per_stage_descriptor_update_after_bind_samplers(3 * 3_584)
++            .max_descriptor_set_update_after_bind_samplers(3 * 3_584)
++            .max_per_stage_update_after_bind_resources(4 * 16_384 + 4_096 + 8)
++            .max_update_after_bind_descriptors_in_all_pools(4 * 16_384 + 4_096 + 3 * 3_584),
+         features,
+         extensions: DEVICE_EXTENSIONS
+             .iter()
+@@ -785,62 +785,62 @@ fn each_low_limit_is_named() {
+         (
+             |d| {
+                 d.vulkan12
+-                    .max_per_stage_descriptor_update_after_bind_sampled_images = 2 * 65_536 - 1
++                    .max_per_stage_descriptor_update_after_bind_sampled_images = 2 * 16_384 - 1
+             },
+             "maxPerStageDescriptorUpdateAfterBindSampledImages",
+-            2 * 65_536,
++            2 * 16_384,
+         ),
+         (
+             |d| {
+                 d.vulkan12
+-                    .max_descriptor_set_update_after_bind_sampled_images = 2 * 65_536 - 1
++                    .max_descriptor_set_update_after_bind_sampled_images = 2 * 16_384 - 1
+             },
+             "maxDescriptorSetUpdateAfterBindSampledImages",
+-            2 * 65_536,
++            2 * 16_384,
+         ),
+         (
+             |d| {
+                 d.vulkan12
+-                    .max_per_stage_descriptor_update_after_bind_storage_images = 3 * 65_536 - 1
++                    .max_per_stage_descriptor_update_after_bind_storage_images = 2 * 16_384 + 4_096 - 1
+             },
+             "maxPerStageDescriptorUpdateAfterBindStorageImages",
+-            3 * 65_536,
++            2 * 16_384 + 4_096,
+         ),
+         (
+             |d| {
+                 d.vulkan12
+-                    .max_descriptor_set_update_after_bind_storage_images = 3 * 65_536 - 1
++                    .max_descriptor_set_update_after_bind_storage_images = 2 * 16_384 + 4_096 - 1
+             },
+             "maxDescriptorSetUpdateAfterBindStorageImages",
+-            3 * 65_536,
++            2 * 16_384 + 4_096,
+         ),
+         (
+             |d| {
+                 d.vulkan12
+-                    .max_per_stage_descriptor_update_after_bind_samplers = 23_999
++                    .max_per_stage_descriptor_update_after_bind_samplers = 10_751
+             },
+             "maxPerStageDescriptorUpdateAfterBindSamplers",
+-            24_000,
++            10_752,
+         ),
+         (
+-            |d| d.vulkan12.max_descriptor_set_update_after_bind_samplers = 23_999,
++            |d| d.vulkan12.max_descriptor_set_update_after_bind_samplers = 10_751,
+             "maxDescriptorSetUpdateAfterBindSamplers",
+-            24_000,
++            10_752,
+         ),
+         (
+-            |d| d.limits.max_sampler_allocation_count = 3999,
++            |d| d.limits.max_sampler_allocation_count = 2_559,
+             "maxSamplerAllocationCount",
+-            4000,
++            2_560,
+         ),
+         (
+-            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 5 * 65_536 + 7,
++            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 4 * 16_384 + 4_096 + 7,
+             "maxPerStageUpdateAfterBindResources",
+-            5 * 65_536 + 8,
++            4 * 16_384 + 4_096 + 8,
+         ),
+         (
+-            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 5 * 65_536 + 23_999,
++            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 4 * 16_384 + 4_096 + 10_751,
+             "maxUpdateAfterBindDescriptorsInAllPools",
+-            5 * 65_536 + 24_000,
++            4 * 16_384 + 4_096 + 10_752,
+         ),
+         (
+             |d| d.limits.max_compute_work_group_invocations = 1023,
+@@ -1841,10 +1841,10 @@ fn each_low_limit_is_named() {
+ fn the_attachment_reads_take_the_feedback_loop_where_reported_and_a_copy_elsewhere() {
+     let roomy = |device: &mut Queried| {
+         let descriptors = &mut device.vulkan12;
+-        descriptors.max_per_stage_descriptor_update_after_bind_sampled_images = 3 * 65_536;
+-        descriptors.max_descriptor_set_update_after_bind_sampled_images = 3 * 65_536;
+-        descriptors.max_per_stage_update_after_bind_resources = 6 * 65_536 + 8;
+-        descriptors.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 3 * 8000;
++        descriptors.max_per_stage_descriptor_update_after_bind_sampled_images = 3 * 16_384;
++        descriptors.max_descriptor_set_update_after_bind_sampled_images = 3 * 16_384;
++        descriptors.max_per_stage_update_after_bind_resources = 5 * 16_384 + 4_096 + 8;
++        descriptors.max_update_after_bind_descriptors_in_all_pools = 5 * 16_384 + 4_096 + 3 * 3_584;
+     };
+     let looped = |device: &mut Queried| {
+         (device.extensions).push(ash::ext::attachment_feedback_loop_layout::NAME.to_owned());
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 1111111..2222222 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1204,7 +1204,7 @@
+       "properties": {
+         "VkPhysicalDeviceProperties": {
+           "limits": {
+-            "maxSamplerAllocationCount": 4000,
++            "maxSamplerAllocationCount": 2560,
+             "maxComputeWorkGroupInvocations": 1024,
+             "maxComputeWorkGroupSize": [
+               1024,
+@@ -1218,14 +1218,14 @@
+           }
+         },
+         "VkPhysicalDeviceVulkan12Properties": {
+-          "maxPerStageDescriptorUpdateAfterBindSampledImages": 131072,
+-          "maxDescriptorSetUpdateAfterBindSampledImages": 131072,
+-          "maxPerStageDescriptorUpdateAfterBindStorageImages": 196608,
+-          "maxDescriptorSetUpdateAfterBindStorageImages": 196608,
+-          "maxPerStageDescriptorUpdateAfterBindSamplers": 24000,
+-          "maxDescriptorSetUpdateAfterBindSamplers": 24000,
+-          "maxPerStageUpdateAfterBindResources": 327688,
+-          "maxUpdateAfterBindDescriptorsInAllPools": 351680
++          "maxPerStageDescriptorUpdateAfterBindSampledImages": 32768,
++          "maxDescriptorSetUpdateAfterBindSampledImages": 32768,
++          "maxPerStageDescriptorUpdateAfterBindStorageImages": 36864,
++          "maxDescriptorSetUpdateAfterBindStorageImages": 36864,
++          "maxPerStageDescriptorUpdateAfterBindSamplers": 10752,
++          "maxDescriptorSetUpdateAfterBindSamplers": 10752,
++          "maxPerStageUpdateAfterBindResources": 69640,
++          "maxUpdateAfterBindDescriptorsInAllPools": 80384
+         }
+       }
+     },
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 1111111..2222222 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2308;
++pub const SEMANTICS_VERSION: u32 = 2309;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 1111111..2222222 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -1034,12 +1034,12 @@
+ /// same index in each (`docs/RESOURCE-ID.md`). A power of two, so an argument buffer's texture
+ /// index masked below it (`lower::access::handle`) is an element of each.
+-pub(crate) const IDENTITY_TEXTURES: u32 = 65_536;
++pub(crate) const IDENTITY_TEXTURES: u32 = 16_384;
+ const _: () = assert!(IDENTITY_TEXTURES.is_power_of_two());
+ 
+ /// Each sampler array of the identity domains' set 1: bindings 2, 3 and 4, one element per index a
+ /// sampler's resource ID may hold (`docs/RESOURCE-ID.md`). An argument buffer's sampler index not
+ /// below it reads element 0 (`lower::access::handle`).
+-pub(crate) const IDENTITY_SAMPLERS: u32 = 4_000;
++pub(crate) const IDENTITY_SAMPLERS: u32 = 2_560;
+ 
+ /// Set 1 under the identity domains: the same layout for every pipeline, so the consumer binds one
+ /// set for every command. Binding 0 is the sampled-image array and binding 1 the storage-image
+diff --git a/crates/metal2vulkan/src/tests/engine_identity.rs b/crates/metal2vulkan/src/tests/engine_identity.rs
+index 1111111..2222222 100644
+--- a/crates/metal2vulkan/src/tests/engine_identity.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity.rs
+@@ -1059,13 +1059,13 @@
+ /// Set 1's fixed arrays under the identity domains: binding, descriptor type and count.
+ fn identity_arrays() -> Vec<(u32, vk::DescriptorType, u32)> {
+     vec![
+-        (0, vk::DescriptorType::SAMPLED_IMAGE, 65_536),
+-        (1, vk::DescriptorType::STORAGE_IMAGE, 65_536),
+-        (2, vk::DescriptorType::SAMPLER, 4_000),
+-        (3, vk::DescriptorType::SAMPLER, 4_000),
+-        (4, vk::DescriptorType::SAMPLER, 4_000),
+-        (5, vk::DescriptorType::UNIFORM_TEXEL_BUFFER, 65_536),
+-        (6, vk::DescriptorType::STORAGE_TEXEL_BUFFER, 65_536),
++        (0, vk::DescriptorType::SAMPLED_IMAGE, 16_384),
++        (1, vk::DescriptorType::STORAGE_IMAGE, 16_384),
++        (2, vk::DescriptorType::SAMPLER, 2_560),
++        (3, vk::DescriptorType::SAMPLER, 2_560),
++        (4, vk::DescriptorType::SAMPLER, 2_560),
++        (5, vk::DescriptorType::UNIFORM_TEXEL_BUFFER, 16_384),
++        (6, vk::DescriptorType::STORAGE_TEXEL_BUFFER, 16_384),
+     ]
+ }
+ 
+-- 
+2.43.0

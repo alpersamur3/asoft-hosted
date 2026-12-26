@@ -1,0 +1,338 @@
+# A swizzle with Metal's unknown usage, and on the converted (XR, YCbCr) textures. usage_taken() made
+# MTLTextureUsageUnknown (0) every usage, write and render target among them, so own_checks() refused every swizzled
+# texture of the unknown usage (TextureSwizzleWithWrites); new_xr_texture and new_ycbcr_texture add SHADER_WRITE for
+# their conversion's storage view before own_checks(), so every swizzled XR or YCbCr texture was refused too, though
+# the storage view's components are always the identity and the swizzle is the sampled view's alone.
+#   own_usage(): the unknown usage with a swizzle is SHADER_READ | PIXEL_FORMAT_VIEW (Metal applies a swizzle to reads
+#     alone); own_checks(), texture buffers and the views of such a texture take it.
+#   converted_usage(): the consumer's own_usage() checked as Metal checks it (an explicit write with a swizzle is still
+#     refused), plus the conversion's write; Device::prepare_converted() skips the swizzle rule for that write only.
+#   Also fixed: an XR or YCbCr texture of the unknown usage took SHADER_WRITE alone (the `|=` on an empty usage), so
+#     the XR image had no sampled view and the YCbCr texture's views none; now every usage (XR) or all but the render
+#     target (YCbCr, whose image is sampled and stored alone).
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 7617f93..fd87a27 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -149,6 +149,7 @@ mod subgroup_sizes;
+ mod submit_infos;
+ mod surface;
+ mod swizzle;
++mod swizzle_usage;
+ mod take_split;
+ mod texture;
+ mod texture_accesses;
+diff --git a/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs b/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
+new file mode 100644
+index 0000000..445a2f5
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
+@@ -0,0 +1,141 @@
++//! A swizzle and Metal's unknown usage (`MTLTextureUsageUnknown`, 0): the usage a texture's own
++//! descriptor takes, read usage alone where it is swizzled, so it takes no refusal of a swizzle
++//! with writes; the converted textures' usage (`crate::xr`, `crate::ycbcr`), the consumer's
++//! checked and the conversion's write beside it; and, under a device cfg on every device of the
++//! cfg's kind, that a swizzled texture of the unknown usage, a swizzled extended-range texture
++//! and a swizzled two-plane YCbCr texture are made, and each of an explicit write usage refused.
++
++use crate::texture::{converted_usage, own_usage, swizzle_check};
++use crate::{
++    Error, PixelFormat, Refusal, TextureDescriptor, TextureSwizzle, TextureSwizzleChannels,
++    TextureType, TextureUsage,
++};
++
++/// Red and blue exchanged.
++const SWAP: TextureSwizzleChannels = TextureSwizzleChannels {
++    red: TextureSwizzle::Blue,
++    green: TextureSwizzle::Green,
++    blue: TextureSwizzle::Red,
++    alpha: TextureSwizzle::Alpha,
++};
++
++fn descriptor(usage: TextureUsage, swizzle: TextureSwizzleChannels) -> TextureDescriptor {
++    let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 4, 4);
++    d.usage = usage;
++    d.swizzle = swizzle;
++    d
++}
++
++fn refused_with_writes<T>(result: Result<T, Error>) -> bool {
++    matches!(result, Err(Error::Refused(Refusal::TextureSwizzleWithWrites)))
++}
++
++const ALL: TextureUsage = TextureUsage::SHADER_READ
++    .union(TextureUsage::SHADER_WRITE)
++    .union(TextureUsage::RENDER_TARGET)
++    .union(TextureUsage::PIXEL_FORMAT_VIEW);
++const READ: TextureUsage = TextureUsage::SHADER_READ.union(TextureUsage::PIXEL_FORMAT_VIEW);
++
++#[test]
++fn the_unknown_usage_is_every_usage_unswizzled_and_read_alone_swizzled() {
++    let unknown = TextureUsage::empty();
++    assert_eq!(own_usage(&descriptor(unknown, TextureSwizzleChannels::DEFAULT)), ALL);
++    let swizzled = descriptor(unknown, SWAP);
++    assert_eq!(own_usage(&swizzled), READ);
++    assert!(swizzle_check(&swizzled, own_usage(&swizzled)).is_ok(), "not refused");
++    // An explicit usage stays the consumer's, and a swizzle with writes is refused as Metal does.
++    let read = descriptor(TextureUsage::SHADER_READ, SWAP);
++    assert_eq!(own_usage(&read), TextureUsage::SHADER_READ);
++    assert!(swizzle_check(&read, own_usage(&read)).is_ok());
++    for writes in [TextureUsage::SHADER_WRITE, TextureUsage::RENDER_TARGET] {
++        let d = descriptor(TextureUsage::SHADER_READ.union(writes), SWAP);
++        assert!(refused_with_writes(swizzle_check(&d, own_usage(&d))), "{writes:?}");
++    }
++    // No swizzle, no refusal, whatever the usage.
++    let plain = descriptor(ALL, TextureSwizzleChannels::DEFAULT);
++    assert!(swizzle_check(&plain, own_usage(&plain)).is_ok());
++}
++
++#[test]
++fn a_converted_texture_takes_the_swizzle_with_its_conversion_s_write() {
++    let write = TextureUsage::SHADER_WRITE;
++    // Swizzled, the unknown usage: read, and the conversion's write.
++    let swizzled = descriptor(TextureUsage::empty(), SWAP);
++    assert_eq!(converted_usage(&swizzled, true).ok(), Some(READ.union(write)));
++    assert_eq!(converted_usage(&swizzled, false).ok(), Some(READ.union(write)));
++    // An explicit read usage, swizzled: the same with its own usage.
++    let read = descriptor(TextureUsage::SHADER_READ, SWAP);
++    let want = TextureUsage::SHADER_READ.union(write);
++    assert_eq!(converted_usage(&read, false).ok(), Some(want));
++    // The consumer's own write is refused with a swizzle, as Metal refuses it.
++    let writes = descriptor(TextureUsage::SHADER_READ.union(write), SWAP);
++    assert!(refused_with_writes(converted_usage(&writes, true)));
++    // Unswizzled, the unknown usage: every usage where the image renders (extended range), all
++    // but the render target where it does not (YCbCr); before, the write alone, with no read.
++    let unknown = descriptor(TextureUsage::empty(), TextureSwizzleChannels::DEFAULT);
++    assert_eq!(converted_usage(&unknown, true).ok(), Some(ALL));
++    let ycbcr = converted_usage(&unknown, false).expect("no refusal");
++    assert!(ycbcr.contains(TextureUsage::SHADER_READ) && ycbcr.contains(write));
++    assert!(!ycbcr.contains(TextureUsage::RENDER_TARGET));
++    // An explicit render target stays the consumer's.
++    let target = descriptor(TextureUsage::RENDER_TARGET, TextureSwizzleChannels::DEFAULT);
++    let usage = converted_usage(&target, false).expect("no refusal");
++    assert!(usage.contains(TextureUsage::RENDER_TARGET) && usage.contains(write));
++}
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use super::{descriptor, refused_with_writes, SWAP};
++    use crate::tests::command::on_device::each_device;
++    use crate::ycbcr::YcbcrSpec;
++    use crate::{IndexClass, MemoryClass, PixelFormat, StorageMode, TextureUsage};
++
++    #[test]
++    fn every_device_makes_swizzled_textures_of_the_unknown_usage_and_converted_ones() {
++        each_device("swizzle_usage", |name, _, device| {
++            let _grant = (device.grant_indices(IndexClass::Texture, 1, 8))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            // A texture of its own.
++            let mut d = descriptor(TextureUsage::empty(), SWAP);
++            d.storage_mode = StorageMode::Private;
++            let texture = (device.new_texture(&d, Some(1)))
++                .unwrap_or_else(|error| panic!("{name}: a swizzled unknown-usage texture: {error}"));
++            // Its views take its read usage.
++            let view = texture.new_texture_view(
++                PixelFormat::RGBA8Unorm,
++                crate::TextureType::Type2D,
++                0..1,
++                0..1,
++                Some(2),
++            );
++            view.unwrap_or_else(|error| panic!("{name}: a view of it: {error}"));
++            let mut writes = d;
++            writes.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
++            assert!(refused_with_writes(device.new_texture(&writes, Some(3))), "{name}");
++            // Over a Shared buffer: an extended-range texture and a two-plane YCbCr one.
++            let len = 64 << 10;
++            let block = (device.take_block(MemoryClass::Shared, len))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let buffer = (device.new_buffer(block.id, 0, len, None))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let mut xr = descriptor(TextureUsage::empty(), SWAP);
++            xr.pixel_format = PixelFormat::BGRA10XR;
++            (buffer.new_xr_texture(&xr, Some(4), 0, 4 * 8, None))
++                .unwrap_or_else(|error| panic!("{name}: a swizzled XR texture: {error}"));
++            xr.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
++            assert!(refused_with_writes(buffer.new_xr_texture(&xr, Some(5), 0, 32, None)), "{name}");
++            let mut ycbcr = descriptor(TextureUsage::SHADER_READ, SWAP);
++            ycbcr.pixel_format = PixelFormat::YCBCR84202P;
++            let spec = YcbcrSpec {
++                luma_offset: 0,
++                luma_bytes_per_row: 64,
++                chroma_offset: 4096,
++                chroma_bytes_per_row: 64,
++                fourcc: 0x3432_3076,
++            };
++            (buffer.new_ycbcr_texture(&ycbcr, Some(6), spec))
++                .unwrap_or_else(|error| panic!("{name}: a swizzled YCbCr texture: {error}"));
++            println!("{name}: swizzled unknown-usage, XR and YCbCr textures made");
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 0cf5e1e..3777533 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1427,6 +1427,20 @@ impl Device {
+         Ok((shape, plan, usage))
+     }
+ 
++    /// [`prepare`](Self::prepare) of the image of a texture the runtime converts into, whose
++    /// usage [`converted_usage`] made: its Metal checks were the consumer's descriptor's, so the
++    /// write usage the conversion adds takes no swizzle check; the swizzle is the sampled view's
++    /// alone, the storage view's components the identity (`Made::views`).
++    fn prepare_converted(
++        &self,
++        descriptor: &TextureDescriptor,
++    ) -> Result<(Shape, Plan, TextureUsage), Error> {
++        let d = *descriptor;
++        let (shape, usage) = checked(&d)?;
++        let plan = plan(self.core(), &d, usage, &shape)?;
++        Ok((shape, plan, usage))
++    }
++
+     /// No Metal counterpart of its making: the texture a `CAMetalDrawable` answers (`texture`),
+     /// at `index`, over `image`, an image of the consumer's swapchain, made with `swapchain` on
+     /// this device. The runtime never destroys the image or frees its memory: the consumer does,
+@@ -1598,7 +1612,11 @@ impl Device {
+         source: Source<'_>,
+     ) -> Result<Texture, Error> {
+         let d = *descriptor;
+-        let (shape, mut plan, usage) = self.prepare(&d)?;
++        let (shape, mut plan, usage) = match source {
++            // `Buffer::new_xr_texture`, which checked the consumer's descriptor.
++            Source::Converted(..) => self.prepare_converted(&d)?,
++            _ => self.prepare(&d)?,
++        };
+         let index = match reach {
+             Reach::Index(index) if reached(d.pixel_format, usage) != index.is_some() => {
+                 return Err(Error::Refused(Refusal::TextureIndex { index }));
+@@ -2595,18 +2613,59 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
+     }
+ }
+ 
+-/// The checks a texture's own descriptor takes, Metal's: [`checked`]'s, and a swizzle only of
+-/// read usage. With the shape and the usage taken.
+-fn own_checks(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
+-    let (shape, usage) = checked(d)?;
++/// The usage a texture's own descriptor takes ([`usage_taken`]), but read usage alone for Metal's
++/// unknown usage with a swizzle: shaders read and sample it and its views take other formats,
++/// and nothing writes or renders into it, whose swizzle Metal applies to reads alone (a texture's
++/// own swizzle with writes is Metal's [`Refusal::TextureSwizzleWithWrites`]). Before, the unknown
++/// usage took every usage, the write usage among them, so every such texture was refused.
++pub(crate) fn own_usage(d: &TextureDescriptor) -> TextureUsage {
++    match d.usage.is_empty() && d.swizzle != TextureSwizzleChannels::DEFAULT {
++        true => TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW,
++        false => usage_taken(d),
++    }
++}
++
++/// Metal's check of a texture's own descriptor `d` of `usage` ([`own_usage`]): a swizzle only of
++/// read usage.
++///
++/// Err: [`Refusal::TextureSwizzleWithWrites`].
++pub(crate) fn swizzle_check(d: &TextureDescriptor, usage: TextureUsage) -> Result<(), Error> {
+     if d.swizzle != TextureSwizzleChannels::DEFAULT
+         && usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
+     {
+         return Err(Error::Refused(Refusal::TextureSwizzleWithWrites));
+     }
++    Ok(())
++}
++
++/// The checks a texture's own descriptor takes, Metal's: [`checked`]'s, and a swizzle only of
++/// read usage ([`swizzle_check`]). With the shape and the usage taken ([`own_usage`]).
++fn own_checks(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
++    let (shape, _) = checked(d)?;
++    let usage = own_usage(d);
++    swizzle_check(d, usage)?;
+     Ok((shape, usage))
+ }
+ 
++/// The usage of the image of a texture the runtime converts into ([`crate::xr`],
++/// [`crate::ycbcr`]): the consumer's ([`own_usage`]), which takes Metal's checks, and the write
++/// usage of the conversion's storage view; for Metal's unknown usage, not the render target's
++/// where the image renders nothing (`renders` false: a YCbCr image is sampled and stored alone).
++/// The storage view's components are the identity whatever the swizzle (Vulkan's storage
++/// descriptors take no other), and the swizzle is the sampled view's alone, so a converted texture
++/// takes the consumer's swizzle with that write.
++///
++/// Err: [`Refusal::TextureSwizzleWithWrites`] where the consumer's own usage writes.
++pub(crate) fn converted_usage(d: &TextureDescriptor, renders: bool) -> Result<TextureUsage, Error> {
++    let usage = own_usage(d);
++    swizzle_check(d, usage)?;
++    let usage = match d.usage.is_empty() && !renders {
++        true => usage.difference(TextureUsage::RENDER_TARGET),
++        false => usage,
++    };
++    Ok(usage | TextureUsage::SHADER_WRITE)
++}
++
+ /// `swizzle` over `parent`'s, as Metal combines a view's swizzle with its parent texture's: each
+ /// channel the view takes from red, green, blue or alpha is that channel of the parent as the
+ /// parent's swizzle reads it, and zero and one stay (Apple's example: `[R, G, A, B]` over
+@@ -4571,6 +4630,11 @@ impl Texture {
+             _ => return gap(TextureViewKind::TextureType),
+         }
+         let mut d = *p;
++        // A swizzled texture of Metal's unknown usage took read usage alone ([`own_usage`]): its
++        // views take the same, so none asks a storage or attachment view of its image.
++        if p.usage.is_empty() && p.swizzle != TextureSwizzleChannels::DEFAULT {
++            d.usage = own_usage(p);
++        }
+         d.texture_type = texture_type;
+         [d.width, d.height, d.depth] =
+             [p.width, p.height, p.depth].map(|extent| (extent >> levels.start).max(1));
+@@ -6413,12 +6477,16 @@ impl Buffer {
+                 len,
+             }));
+         }
++        // The consumer's usage, checked as Metal checks it (a swizzle of read usage alone), and the
++        // write of the decode's storage view, whose components are the identity: the swizzle is
++        // the sampled view's alone. Before, the write the runtime added refused every swizzle.
++        let usage = converted_usage(&d, false)?;
+         let mut backing_d = d;
+         backing_d.pixel_format = PixelFormat::RGBA16Float;
+         backing_d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
+         let device = self.device();
+         let core = device.core();
+-        let (shape, mut plan, _) = device.prepare(&backing_d)?;
++        let (shape, mut plan, _) = device.prepare_converted(&backing_d)?;
+         plan.home = vk::ImageLayout::GENERAL;
+         plan.attachment_reads = false;
+         plan.resolves = false;
+@@ -6486,7 +6554,9 @@ impl Buffer {
+         stored_desc.pixel_format = PixelFormat::RGBA16Float;
+         // Keep SHADER_WRITE so every view of this YCbCr texture also gets a storage descriptor in
+         // Set 1 binding 1 for `over::record_side` (`ycbcr.dispatch` writes through `storage_idx`).
+-        stored_desc.usage = d.usage | TextureUsage::SHADER_WRITE;
++        // Metal's unknown usage is the usages the image has: before, it became the write alone,
++        // and the texture's views then had no sampled view.
++        stored_desc.usage = usage;
+         let inner = TextureInner {
+             core: Arc::clone(core),
+             descriptor: stored_desc,
+@@ -6603,9 +6673,12 @@ impl Buffer {
+                 MemoryClass::Private => StorageMode::Private,
+             },
+         };
++        // The conversion reads and writes the image through its storage element: the consumer's
++        // usage, checked as Metal checks it (a swizzle of read usage alone), and the write. Before,
++        // Metal's unknown usage became the write alone, so such a texture had no sampled view,
++        // and a swizzle was refused for the write the runtime added.
++        d.usage = converted_usage(&d, true)?;
+         d.pixel_format = encoding.held();
+-        // The conversion reads and writes the image through its storage element.
+-        d.usage |= TextureUsage::SHADER_WRITE;
+         let place = crate::xr::XrPlace { encoding, planes };
+         device.texture(
+             &d,
+@@ -6798,7 +6871,7 @@ impl Device {
+                 max: 1,
+             });
+         }
+-        let usage = usage_taken(&d);
++        let usage = own_usage(&d);
+         if d.swizzle != TextureSwizzleChannels::DEFAULT {
+             if usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET) {
+                 return refused(Refusal::TextureSwizzleWithWrites);

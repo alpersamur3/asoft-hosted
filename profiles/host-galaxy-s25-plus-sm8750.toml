@@ -1,0 +1,59 @@
+# Host profile for OneiOS on the Galaxy S25+ (SM-S936B, pa2q, SM8750). Not Apple's IPSW profile.
+# A record for the port docs; no code reads it. What xnuhost does differently on this phone comes from its row in
+# runtime/bridges/hw/host_device.rs (galaxy-s25-plus, the source of truth: docs/hardware.md). The guest image stays
+# profiles/ios-27.0.1-iPhone18,2.toml.
+#
+# Facts marked [F] come from Clysmic590/OneIOS-s25plus (the S25+ fork: docs/s25-plus.md, its runtime 0.1.34 to 0.1.45
+# patches, and the OneOS app's S_PLUS_8750 profile: SM-S936* + pa2q + SM8750). [I] inferred from the base S25 and the
+# S25 Ultra (the same SM8750); [U] unknown until the probe (tools/probe/s25-probe.sh s25-plus) runs on this tree.
+# Not booted on this tree.
+
+[host]
+label = "Galaxy S25+"
+model_prefix = "SM-S936"          # [F]
+codename = "pa2q"                 # [F]
+soc = "SM8750"                    # [F]
+platform = "sun"                  # [I] (the S25 and S25 Ultra's)
+oneos_profile_id = "s-plus-8750"  # [I] the id form of the OneOS app's S_PLUS_8750 [F] (the base S25's S_8750 is "s-8750")
+form = "bar"
+
+[cpu]
+# Snapdragon 8 Elite for Galaxy: 8x Oryon (2 prime + 6 performance), no little cores [F]. The CPU bridge's Oryon rule
+# (runtime/bridges/cpu/topology.rs) lends the slowest cores as E vCPUs.
+nvcpu_default = 8
+note = "Capacities and frequency tables [U] until the probe's cpu.txt."
+
+[gpu]
+chip_name = "Adreno 830"
+kgsl_device = "/dev/kgsl-3d0"
+path = "virtio-gpu 3D -> drm2kgsl -> KGSL (same stack as S24 Ultra)"
+fence_path = "WAITTIMESTAMP_CTXTID by default (patch 0007); NCTX_NO_WAITTS=1 for the sync-file A/B path (patch 0013: no export table)"
+status = "unverified_on_s25_plus"
+
+[display]
+# [F] QHD+ 1440x3120, adaptive up to 120 Hz (the fork's docs/s25-plus.md). Not the base S25's 1080x2340.
+native_resolution = "1440x3120"
+refresh_hz = 120
+fallback = "1440x3120@120"
+oneios_display = "oneios-display + surfaceflinger layer"
+note = "The display helper's SurfaceFlinger mode report wins over the fallback; at scale 3 the guest has 480x1040 points."
+
+[input]
+buttons = "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 (as the base S25) [I]"
+touch = "[U]"
+haptics = "[U]"
+
+[thermal]
+# The SoC rule as the S25 Ultra's (ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3) [I]: thresholds from the
+# phone's own trips. The fork's skin and battery thresholds are one phone's tuning and are not taken.
+soc_trips = true
+soc_samples = 3
+
+[memory]
+# iOS's RAM is never swapped (fixed, locked RAM): the fork's ram-percent 56, its reaper and vm_compressor settings are
+# not taken. The share comes from xnuhost's ram=auto as on every phone.
+note = "no per-phone RAM override"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1

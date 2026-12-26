@@ -1,0 +1,25 @@
+Pipeline library selectors on iOS 16.7.16 (20H392), read from its own QuartzCore and Metal (dyld shared cache 8F970452-C9E3-3E88-B114-FEB1864BC9E0)
+
+setCompletionQueue: (MTLCommandQueueSPI): sent twice by QuartzCore (0x1884689c0, 0x1884882b4). NBQueue has the property completionQueue
+  (NativeBridgeMetalFrontend.mm: "@property completionQueue"), whose setter is setCompletionQueue:. Nothing to add: the first ranking listed it
+  because the static name match missed the synthesized setter.
+
+newPipelineLibraryWithFilePath:error: (QuartzCore 0x188488534, in the MetalContext init that follows pathForResource:ofType:):
+  lib = [device newPipelineLibraryWithFilePath:path error:&err]; context[0xc58] = lib; [lib setLabel:...];
+  lib != nil  -> [lib setDisableRunTimeCompilation:YES]           (0x188488660)
+  lib == nil  -> log localizedDescription of err; [nil setDisableRunTimeCompilation:YES] (a no-op)
+newRenderPipelineStateWithName:options:reflection:error: (QuartzCore 0x188375908, the pipeline fetch of the draw path):
+  returns at once when context[0xc58] == nil; else state = [lib newRenderPipelineStateWithName:name options:0 reflection:nil error:&err];
+  state == nil -> log localizedDescription, no pipeline from the library (QuartzCore's own pipeline creation goes on).
+
+Metal (20H392):
+  -[_MTLDevice newPipelineLibraryWithFilePath:error:] 0x181a405d4: tail call of a C builder with the device's _pipelineLibraryBuilder (ivar +0x180),
+     the device, the path and the error.
+  -[_MTLPipelineLibrary newRenderPipelineStateWithName:options:reflection:error:] 0x181a33c1c: descriptor = C(libraryData, UTF8String(name), cacheData, &error);
+     [descriptor setPipelineLibrary:self]; nil descriptor -> nil; else [device newRenderPipelineStateWithDescriptor:descriptor options:options reflection:reflection error:error].
+  -[_MTLPipelineLibrary setDisableRunTimeCompilation:] 0x181abccc8: byte ivar = flag; the same message to the library's two cache objects.
+  -[_MTLPipelineLibrary disableRunTimeCompilation] 0x181abce74: byte ivar & 1.
+
+Consequence: with the frontend's nil answer QuartzCore never sends the two selectors. They are Apple's methods of _MTLPipelineLibrary, not ours to
+re-implement; ASOFT_PIPELINE_LIBRARY=1 lets the device return Apple's library object (when _pipelineLibraryBuilder is set), after which they
+run as above and end in our newRenderPipelineStateWithDescriptor:. Not run in a guest.

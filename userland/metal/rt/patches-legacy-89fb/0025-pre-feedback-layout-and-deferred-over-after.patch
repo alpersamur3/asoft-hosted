@@ -1,0 +1,389 @@
+# Eliminate remaining non-barrier render-pass splits on feedback-reading passes and
+# in-flight over-buffer render attachments:
+#
+# Live S24 Ultra (24B156, after patches 0023+0024) dropped barrier splits to +0,
+# but backboardd still logged `RP enc +1966 inst +3530 split +1564 barrier +0` (~0.80/enc)
+# and iconservicesagent logged `RP enc +1187 inst +1775 split +588 barrier +0` (~0.50/enc).
+# Two root causes in metal2vulkan-runtime:
+#
+# 1. `feedback_moves()` mid-pass split on the first `[[color(n)]]` / feedback-reading draw:
+#    `begin()` started every colour attachment in `ATTACHMENT_OPTIMAL` or `GENERAL`, so the
+#    first feedback draw in a pass called `feedback_moves()` -> `vkCmdEndRendering` + global
+#    layout barrier + `vkCmdBeginRendering(LOAD)` (full GMEM store+reload). On Turnip
+#    (`tu_device.cc:1560`, `tu_cmd_buffer.cc:8631`), `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT`
+#    does not disable GMEM when `VK_EXT_attachment_feedback_loop_dynamic_state` sets aspect
+#    mask 0 on non-feedback draws. When both `feedback_loop_dynamic` and
+#    `dynamic_rendering_local_read` are enabled:
+#    - Looped `RenderTarget`-only textures (`home == ATTACHMENT_OPTIMAL`, no primary sampled
+#      or storage slot) use `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` directly as their home
+#      layout (zero start/home layout barriers, zero mid-pass splits).
+#    - Looped colour attachments unique in their pass with `home == SHADER_READ_ONLY_OPTIMAL`
+#      (which already pay start/home barriers) or single-subresource `home == GENERAL`
+#      (XR10 display IOSurfaces, `MTLTextureUsageUnknown` targets) transition directly to
+#      `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` in `begin()` and back in `end()`.
+#    - If any pre-moved attachment uses `LoadAction::Clear`, `clear_owed` triggers one
+#      in-pass `BY_REGION` `feedback_in_pass_barrier()` before the pass's first attachment
+#      read to guarantee `LOAD_OP_CLEAR` visibility without splitting the render pass.
+#
+# 2. Premature `building.overs_after(overs(), false)` in `begin()` instead of `end()`:
+#    Marking an active render pass's `copied_shared` attachments (e.g. XR10 / non-linear
+#    IOSurfaces) `buffer_stale` before `vkCmdBeginRendering` left `overs_ahead() == true`
+#    for the entire pass (disabling the draw fast path and causing any `reads_unbound` draw
+#    to split the pass mid-render to copy back the unfinished attachment, while clearing
+#    `buffer_stale` for subsequent draws). Moving `overs_after` to `end()` after
+#    `vkCmdEndRendering` keeps `overs_ahead` accurate and copies back the final attachment.
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 7b9640d2b..193a98230 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -538,6 +538,11 @@ impl Target {
+         self.layout != self.attachment.home
+     }
+ 
++    /// Whether the pass clears this attachment on its initial load (`VK_ATTACHMENT_LOAD_OP_CLEAR`).
++    pub(crate) fn cleared(&self) -> bool {
++        self.load == vk::AttachmentLoadOp::CLEAR
++    }
++
+     /// The colour the pass clears it to, as its rendering's load clears it: `None` for an
+     /// attachment the pass loads or does not care for, and for the stencil attachment.
+     pub(crate) fn clear_color(&self) -> Option<vk::ClearColorValue> {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index b575d39c3..b90a135e2 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -807,6 +807,11 @@ pub struct RenderCommandEncoder {
+     /// A memory barrier after draws that wrote no memory, which the next draw that reads an
+     /// attachment pays.
+     owed: bool,
++    /// A colour attachment pre-moved into the feedback layout was cleared at `vkCmdBeginRendering`
++    /// (`VK_ATTACHMENT_LOAD_OP_CLEAR`), so the pass's first attachment-reading draw must emit an
++    /// in-pass `BY_REGION` feedback barrier (`COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER`) to
++    /// guarantee the clear is visible before fragment reads without splitting the pass.
++    clear_owed: bool,
+     /// The images the pass moved to the feedback layout.
+     moved: Vec<Moved>,
+     /// The images the pass's draws read through their shadows, without the feedback loop.
+@@ -852,7 +857,7 @@ impl CommandBuffer {
+         // nothing uses the borrow after that, and a refused descriptor drops it with no use.
+         let core = unsafe { Uncounted::of(building.device.core()) };
+         match begin(&mut building, &core, descriptor) {
+-            Ok((pass, command, visibility)) => {
++            Ok((pass, command, visibility, moved, clear_owed)) => {
+                 let [width, height] = pass.area;
+                 Ok(RenderCommandEncoder {
+                     command_buffer: self.clone(),
+@@ -895,7 +900,8 @@ impl CommandBuffer {
+                     drew: false,
+                     pass_drew: false,
+                     owed: false,
+-                    moved: Vec::new(),
++                    clear_owed,
++                    moved,
+                     shadowed: Vec::new(),
+                     shadow_slots: Vec::new(),
+                     facts: Facts::default(),
+@@ -922,8 +928,8 @@ fn begin(
+     building: &mut Building,
+     core: &Arc<Core>,
+     descriptor: &RenderPassDescriptor,
+-) -> Result<(Pass, vk::CommandBuffer, Option<Visibility>), Error> {
+-    let pass = Pass::check(core, descriptor)?;
++) -> Result<(Pass, vk::CommandBuffer, Option<Visibility>, Vec<Moved>, bool), Error> {
++    let mut pass = Pass::check(core, descriptor)?;
+     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
+     // a pass that resolves nothing walks no resolve.
+     let resolves = || {
+@@ -982,12 +988,50 @@ fn begin(
+             held.wrote(texture.shared_range(held.atom));
+         }
+     }
+-    building.overs_after(overs(), false);
++    // Note: `overs_after` for the pass's attachments runs in `end()` after `vkCmdEndRendering`,
++    // not here: marking an in-flight render attachment `buffer_stale` while the pass is still open
++    // forces every draw off the fast path (`overs_ahead() == true`) and causes any draw with
++    // `reads_unbound` to split the pass mid-render to copy back the unfinished attachment.
+     building.count(Metric::Passes);
++    let looped_layout = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++    let mut moved = Vec::new();
++    let mut clear_owed = false;
++    if core.feedback_loop_dynamic.is_some() && core.dynamic_rendering_local_read {
++        let hazards: Vec<u32> = pass.targets().map(|t| t.texture.hazard_id()).collect();
++        for t in pass.colors.iter_mut().flatten() {
++            let hazard = t.texture.hazard_id();
++            let unique = hazards.iter().filter(|&&h| h == hazard).count() == 1;
++            let whole = t.texture.whole();
++            let single_subresource = whole.level_count == 1 && whole.layer_count == 1;
++            if pre_feedback_move(
++                true,
++                true,
++                t.texture.looped(),
++                unique,
++                t.attachment.home,
++                single_subresource,
++            ) {
++                t.layout = looped_layout;
++                clear_owed |= t.cleared();
++                moved.push(Moved {
++                    hazard,
++                    image: t.attachment.image,
++                    whole,
++                    home: t.attachment.home,
++                });
++            }
++        }
++    }
+     let earlier = [memory_barrier(Reach::Commands)];
+     let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
+-        .filter(|t| t.moves())
++        .filter(|t| t.moves() && !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
+         .map(|t| t.barrier(t.attachment.home, t.layout))
++        .chain(
++            moved
++                .iter()
++                .filter(|m| m.home != looped_layout)
++                .map(|m| layout_barrier(m.image, m.whole, m.home, looped_layout)),
++        )
+         .collect();
+     if pass.resolving {
+         away.extend(
+@@ -1017,7 +1061,7 @@ fn begin(
+     // SAFETY: the command buffer records outside any render pass and keeps each attachment's
+     // texture until it retires; each attachment is in the layout the pass names.
+     unsafe { pass.begin(device, command, false) };
+-    Ok((pass, command, visibility))
++    Ok((pass, command, visibility, moved, clear_owed))
+ }
+ 
+ impl RenderCommandEncoder {
+@@ -1889,7 +1933,7 @@ impl RenderCommandEncoder {
+     /// Ends the rendering, records one global memory barrier and begins the rendering again: the
+     /// encoder's draws so far are ordered before its later ones.
+     fn ordered(&mut self) -> Result<(), Error> {
+-        (self.drew, self.owed) = (false, false);
++        (self.drew, self.owed, self.clear_owed) = (false, false, false);
+         if let Some(building) = self.building.as_mut() {
+             building.count(Metric::RenderPassBarrierSplits);
+         }
+@@ -1905,7 +1949,7 @@ impl RenderCommandEncoder {
+     /// attachment, without ending or restarting dynamic rendering (no `RenderPassSplits` or
+     /// `RenderPassBarrierSplits`).
+     fn feedback_in_pass_barrier(&mut self) {
+-        (self.drew, self.owed) = (false, false);
++        (self.drew, self.owed, self.clear_owed) = (false, false, false);
+         let barrier = [vk::MemoryBarrier2::default()
+             .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+             .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+@@ -1955,7 +1999,7 @@ impl RenderCommandEncoder {
+         self.moved.extend(moves.into_iter().map(|m| m.moved));
+         self.push_filled = false;
+         self.feedback_enabled = None;
+-        (self.drew, self.owed) = (false, false);
++        (self.drew, self.owed, self.clear_owed) = (false, false, false);
+         self.interrupt(|building, core| {
+             let command = building.ordered_command()?;
+             let memory = [memory_barrier(Reach::Commands)];
+@@ -3495,7 +3539,7 @@ impl RenderCommandEncoder {
+                 } else {
+                     match feedback_barrier_plan(
+                         found.reads,
+-                        self.owed,
++                        self.owed || self.clear_owed,
+                         found.cross_pixel_reads,
+                         self.core.dynamic_rendering_local_read,
+                         self.wrote,
+@@ -3676,7 +3720,7 @@ impl RenderCommandEncoder {
+             let feedback_splits = matches!(
+                 feedback_barrier_plan(
+                     found.reads,
+-                    self.owed,
++                    self.owed || self.clear_owed,
+                     found.cross_pixel_reads,
+                     self.core.dynamic_rendering_local_read,
+                     self.wrote,
+@@ -3895,6 +3939,7 @@ impl RenderCommandEncoder {
+         // barriers of its own.
+         unsafe { self.pass.begin(&core.device, self.command, true) };
+         self.wrote = false;
++        self.clear_owed = false;
+         self.feedback_enabled = None;
+         recorded
+     }
+@@ -3919,6 +3964,7 @@ impl RenderCommandEncoder {
+             .chain(
+                 moved
+                     .iter()
++                    .filter(|m| m.home != looped)
+                     .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
+             )
+             .collect();
+@@ -3937,6 +3983,20 @@ impl RenderCommandEncoder {
+             device.cmd_end_rendering(self.command);
+         }
+         self.copy_results(&mut building);
++        // Mark the pass's attachments/resolves over buffers (`crate::over`) as ahead of their
++        // backing buffers now that rendering has ended, rather than at `begin()`.
++        let resolves = (self.pass.resolving.then(|| self.pass.resolves()))
++            .into_iter()
++            .flatten();
++        let pass_overs = (self.pass.targets().map(|t| &t.texture))
++            .chain(resolves.map(|r| &r.texture))
++            .map(|texture| {
++                (
++                    Reached::Texture(TextureObject::object(texture)),
++                    Access::ReadWrite,
++                )
++            });
++        building.overs_after(pass_overs, false);
+         if self.pass.resolving {
+             for _ in self.pass.resolves() {
+                 building.count(Metric::Resolves);
+@@ -4372,6 +4432,39 @@ pub(crate) fn feedback_aspect_mask(reads_attachment: bool) -> vk::ImageAspectFla
+     }
+ }
+ 
++/// Whether a colour attachment should start the render pass already in
++/// `VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` (pre-moved in `begin()`) instead of
++/// waiting for a mid-pass `feedback_moves()` split on the first attachment read.
++///
++/// Requires `VK_EXT_attachment_feedback_loop_dynamic_state`, `VK_KHR_dynamic_rendering_local_read`,
++/// a `looped` colour image, and a unique hazard id in the pass:
++/// - `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` home (RenderTarget-only): already in layout, zero
++///   start/home barriers.
++/// - `SHADER_READ_ONLY_OPTIMAL` home (`RenderTarget | ShaderRead`): already pays start/home
++///   layout barriers, so transitioning the whole image directly to feedback layout adds zero
++///   barriers and eliminates mid-pass splits on pass 1..N.
++/// - `GENERAL` home (`RenderTarget | ShaderWrite`, including XR10 surfaces and
++///   `MTLTextureUsageUnknown`) when the image has a single subresource (1 mip level, 1 layer): no
++///   other subresource exists to conflict with a storage write, and pre-moving eliminates mid-pass
++///   splits on single-use wide-color targets too.
++pub(crate) fn pre_feedback_move(
++    feedback_loop_dynamic: bool,
++    dynamic_rendering_local_read: bool,
++    looped: bool,
++    unique_in_pass: bool,
++    home: vk::ImageLayout,
++    single_subresource: bool,
++) -> bool {
++    if !(feedback_loop_dynamic && dynamic_rendering_local_read && looped && unique_in_pass) {
++        return false;
++    }
++    match home {
++        vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
++        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL => single_subresource,
++        _ => false,
++    }
++}
++
+ /// A store action an encoder sets for an attachment its pass left unknown, `target` where the
+ /// pass has that attachment: the pass stores it whatever the action, and resolves it where it
+ /// names a resolve texture, so only an action the rendering could not have begun with is
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index a77caf19d..d0c7fa97b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -106,6 +106,17 @@ mod on_device {
+         encoder.end_encoding();
+         run(name, &command_buffer);
+         let after = counters.metrics();
++        if drew.is_ok()
++            && color.looped()
++            && device.core().feedback_loop_dynamic.is_some()
++            && device.core().dynamic_rendering_local_read
++        {
++            assert_eq!(
++                after.render_pass_splits - before.render_pass_splits,
++                0,
++                "{name}: pre-moved feedback pass must record zero render-pass splits"
++            );
++        }
+         let counted = Counted {
+             barriers: after.barriers - before.barriers,
+             loop_reads: after.attachment_loop_reads - before.attachment_loop_reads,
+diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+index b505f16e5..cdb8340d3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
++++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+@@ -7,7 +7,8 @@
+ 
+ use crate::render::{feedback_pipeline_flags, pipeline_dynamic_states};
+ use crate::render_encoder::{
+-    barrier_plan, feedback_aspect_mask, feedback_barrier_plan, BarrierPlan, FeedbackBarrierPlan,
++    barrier_plan, feedback_aspect_mask, feedback_barrier_plan, pre_feedback_move, BarrierPlan,
++    FeedbackBarrierPlan,
+ };
+ use ash::vk;
+ 
+@@ -130,6 +131,47 @@ fn owed_feedback_barrier_stays_in_pass_with_local_read_when_no_storage_written()
+     }
+ }
+ 
++#[test]
++fn pre_feedback_move_starts_eligible_color_attachments_in_feedback_layout() {
++    let layouts = [
++        vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
++        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++        vk::ImageLayout::GENERAL,
++        vk::ImageLayout::ATTACHMENT_OPTIMAL,
++    ];
++    for dynamic in [false, true] {
++        for local_read in [false, true] {
++            for looped in [false, true] {
++                for unique in [false, true] {
++                    for single in [false, true] {
++                        for home in layouts {
++                            let got = pre_feedback_move(
++                                dynamic, local_read, looped, unique, home, single,
++                            );
++                            let expected = dynamic
++                                && local_read
++                                && looped
++                                && unique
++                                && match home {
++                                    vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
++                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
++                                    | vk::ImageLayout::GENERAL => single,
++                                    _ => false,
++                                };
++                            assert_eq!(
++                                got, expected,
++                                "dynamic={dynamic} local_read={local_read} looped={looped} \
++                                 unique={unique} single={single} home={}",
++                                home.as_raw()
++                            );
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::tests::command::on_device::each_device;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 377753330..5be46a73a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1802,6 +1802,19 @@ impl Device {
+                 shadow: Mutex::new(None),
+             })
+         });
++        // With dynamic feedback-loop state and dynamic rendering local read, a looped
++        // RenderTarget-only image (home == ATTACHMENT_OPTIMAL, no primary sampled or storage slot)
++        // stays in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT as its home layout: zero layout barriers
++        // at pass begin/end, zero mid-pass feedback_moves() splits, and tilers (Turnip) keep GMEM
++        // whenever vkCmdSetAttachmentFeedbackLoopEnableEXT(0) is set.
++        if attachment_reads
++            && shadowing.is_none()
++            && core.feedback_loop_dynamic.is_some()
++            && core.dynamic_rendering_local_read
++            && home == vk::ImageLayout::ATTACHMENT_OPTIMAL
++        {
++            home = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++        }
+         // In place in the runtime's own memory with no attachment usage, where the plan's optimal
+         // image takes it, a pass resolves into such an image and copies it into the bytes.
+         let own = laid_over && matches!(laid, Some(Laid::Own));

@@ -1,0 +1,404 @@
+# Order cross-pixel and unslotted (argument-buffer / ICB) feedback attachment reads
+#
+# Two gaps introduced by 0023/0025 vs legacy 624bab3 (which ended classic VkRenderPass on every
+# cross-pixel read and copied the attachment):
+#
+# 1. Cross-pixel feedback reads after `0025` pre-moved attachments:
+#    With `0025` pre-moving colour attachments into `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` at
+#    `begin()`, `found.moves` is empty on the first cross-pixel sampled read (Liquid Glass blur,
+#    refraction, vibrancy). If earlier draws rendered without an explicit `textureBarrier` (or if
+#    an intervening own-pixel `[[color(0)]]` draw paid only an in-pass `BY_REGION` barrier, which
+#    clears `owed`/`clear_owed` and only guarantees same-pixel visibility), `feedback_barrier_plan`
+#    returned `None` and left Adreno 750 CCU writes unflushed / UCHE stale across pixels.
+#    Track `cross_pixel_owed: bool` (set on non-cross-pixel draws, cleared ONLY on full global
+#    splits `ordered()`, `feedback_moves()`, `execution_counts()` — never in
+#    `feedback_in_pass_barrier()`) and include `cross_pixel_reads && cross_pixel_owed` in
+#    `feedback_barrier_owed()`.
+#
+# 2. Unslotted (argument-buffer / ICB) attachment reads:
+#    When a pass declares a colour attachment read via `useResource:`/`useHeap:` and a draw uses
+#    `reads_unbound` or an ICB (`commands`), `reads_attachment` stayed `false` so
+#    `vkCmdSetAttachmentFeedbackLoopEnableEXT(0)` left Turnip GMEM enabled (causing idle-to-GMEM
+#    blur/corruption when Turnip's autotuner switches that pass from SYSMEM to GMEM) and skipped
+#    any owed cross-pixel barrier. Track `Declarations::attachment_read` for colour attachments
+#    (preserving `Declarations::held` and `Metric::UnslottedAttachmentReads` / `TARGET_WALKS == 0`
+#    in `tests::held_loop_reads`), enable dynamic feedback loop (`COLOR`) for `unslotted_read`
+#    draws, and route owed barriers through `feedback_barrier_plan(..., cross_pixel_reads=true)`.
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index b90a135e2..b440ede7e 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -693,6 +693,12 @@ struct Declarations {
+     /// draw tests it alone; once set it holds for the pass, whose declarations and moves last
+     /// until its end.
+     held: bool,
++    /// A read declaration covers any colour attachment of the pass (in any layout, including
++    /// attachments pre-moved into the feedback layout at `begin()`): a draw that may read beyond
++    /// its slots (`reads_unbound` or an ICB execution) then enables the dynamic attachment
++    /// feedback loop and pays any owed cross-pixel barrier so Turnip disables GMEM and flushes
++    /// prior writes before sampling.
++    attachment_read: bool,
+ }
+ 
+ impl Declarations {
+@@ -812,6 +818,14 @@ pub struct RenderCommandEncoder {
+     /// in-pass `BY_REGION` feedback barrier (`COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER`) to
+     /// guarantee the clear is visible before fragment reads without splitting the pass.
+     clear_owed: bool,
++    /// A draw since the last full global render-pass split (`ordered`, `feedback_moves`,
++    /// `execution_counts`) rendered into the pass's attachments without being a cross-pixel
++    /// feedback read itself. When `0025` pre-moves attachments into the feedback layout at
++    /// `begin()`, a later cross-pixel feedback read has empty `found.moves` and may arrive
++    /// without a `textureBarrier` (or after an in-pass `BY_REGION` barrier, which only orders
++    /// same-pixel reads). Splitting on `cross_pixel_owed` guarantees a global CCU flush and UCHE
++    /// invalidate before cross-pixel sampling.
++    cross_pixel_owed: bool,
+     /// The images the pass moved to the feedback layout.
+     moved: Vec<Moved>,
+     /// The images the pass's draws read through their shadows, without the feedback loop.
+@@ -901,6 +915,7 @@ impl CommandBuffer {
+                     pass_drew: false,
+                     owed: false,
+                     clear_owed,
++                    cross_pixel_owed: false,
+                     moved,
+                     shadowed: Vec::new(),
+                     shadow_slots: Vec::new(),
+@@ -1933,7 +1948,8 @@ impl RenderCommandEncoder {
+     /// Ends the rendering, records one global memory barrier and begins the rendering again: the
+     /// encoder's draws so far are ordered before its later ones.
+     fn ordered(&mut self) -> Result<(), Error> {
+-        (self.drew, self.owed, self.clear_owed) = (false, false, false);
++        (self.drew, self.owed, self.clear_owed, self.cross_pixel_owed) =
++            (false, false, false, false);
+         if let Some(building) = self.building.as_mut() {
+             building.count(Metric::RenderPassBarrierSplits);
+         }
+@@ -1999,7 +2015,8 @@ impl RenderCommandEncoder {
+         self.moved.extend(moves.into_iter().map(|m| m.moved));
+         self.push_filled = false;
+         self.feedback_enabled = None;
+-        (self.drew, self.owed, self.clear_owed) = (false, false, false);
++        (self.drew, self.owed, self.clear_owed, self.cross_pixel_owed) =
++            (false, false, false, false);
+         self.interrupt(|building, core| {
+             let command = building.ordered_command()?;
+             let memory = [memory_barrier(Reach::Commands)];
+@@ -2261,8 +2278,12 @@ impl RenderCommandEncoder {
+         // image or of the buffer it lies over in place, all of which name its hazard id.
+         let held =
+             access.reads() && (self.pass.held()).any(|attachment| attachment.hazard_id() == id[0]);
++        let attachment_read = access.reads()
++            && (self.pass.colors.iter().flatten())
++                .any(|target| target.texture.hazard_id() == id[0]);
+         let declared = &mut self.declared;
+         declared.held |= held;
++        declared.attachment_read |= attachment_read;
+         declared.host_write |= access.writes() && host;
+         if access.writes() && declared.unstored_write.is_none() {
+             declared.unstored_write = unstored;
+@@ -2299,6 +2320,8 @@ impl RenderCommandEncoder {
+             // An attachment in the heap that the pass holds out of its home layout.
+             self.declared.held |= (self.pass.held())
+                 .any(|attachment| TextureObject::object(attachment).heap_block() == Some(heap));
++            self.declared.attachment_read |= (self.pass.colors.iter().flatten())
++                .any(|target| TextureObject::object(&target.texture).heap_block() == Some(heap));
+         }
+         Ok(())
+     }
+@@ -2729,7 +2752,6 @@ impl RenderCommandEncoder {
+             true => Some(self.attachment_reads(draws)?),
+             false => None,
+         };
+-        let reads_attachment = reads.as_ref().is_some_and(|r| r.reads);
+         if !self.facts.held {
+             // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
+             // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
+@@ -2859,6 +2881,18 @@ impl RenderCommandEncoder {
+             _ => None,
+         };
+         let commands = execution.is_some();
++        // A draw that may read beyond its slots (`reads_unbound` or an ICB execution) while a
++        // read declaration covers a pass attachment:
++        // - `unslotted_held`: counts in `Metrics::unslotted_attachment_reads` when the attachment
++        //   is held out of its home layout (`declared.held`).
++        // - `unslotted_read`: covers ANY colour attachment (including pre-moved feedback
++        //   attachments) so dynamic attachment feedback loop stays enabled (disabling Turnip GMEM)
++        //   and any owed cross-pixel barrier splits dynamic rendering before the draw.
++        let may_read_unbound = commands || draws.reads_unbound;
++        let unslotted_read = self.declared.attachment_read && may_read_unbound;
++        let reads_attachment = reads.as_ref().is_some_and(|r| r.reads) || unslotted_read;
++        let unslotted_owed = unslotted_read
++            && feedback_barrier_owed(self.owed, self.clear_owed, self.cross_pixel_owed, true);
+         // What a draw reaches that each draw looks at again: an attachment of its pass through a
+         // texture, a Managed buffer's device copy or a texture over one, or, while a texture over
+         // a buffer in an image of its own lives (`crate::over`), such a texture bound, memory
+@@ -2880,6 +2914,7 @@ impl RenderCommandEncoder {
+                 || self.declared.copied > 0
+                 || building.overs_ahead());
+         let each = reads.is_some()
++            || unslotted_owed
+             || self.facts.managed
+             || index_buffer.is_some_and(|buffer| buffer.managed_overs().is_some())
+             || arguments.is_some_and(|buffer| buffer.managed_overs().is_some())
+@@ -2887,7 +2922,13 @@ impl RenderCommandEncoder {
+             || overs;
+         self.draw_aliases()?;
+         match each {
+-            true => self.draw_reaches(reads, [index_buffer, arguments], overs, commands)?,
++            true => self.draw_reaches(
++                reads,
++                unslotted_read,
++                [index_buffer, arguments],
++                overs,
++                commands,
++            )?,
+             false => {
+                 if !self.shadow_slots.is_empty() {
+                     self.shadow_slots.clear();
+@@ -2896,23 +2937,12 @@ impl RenderCommandEncoder {
+                 self.overs_after(commands);
+             }
+         }
+-        // A draw that may read beyond its slots while a read declaration covers an attachment the
+-        // pass holds out of its home layout, the draw's own moves included: such a read names the
+-        // texture's own element, whose layout is the home one
+-        // (`Metrics::unslotted_attachment_reads`). The declarations settle the fact as they and
+-        // the moves are made, so a draw tests it alone.
+-        let unslotted = self.declared.held
+-            && (commands
+-                || self.facts.variant.as_deref().map_or_else(
+-                    || {
+-                        (self.pipeline.as_ref())
+-                            .is_some_and(|state| state.inner.compiled.draws.reads_unbound)
+-                    },
+-                    |v| v.draws.reads_unbound,
+-                ));
++        // Re-check `declared.held` after `draw_reaches` so the draw's own `feedback_moves` are
++        // included when counting `Metrics::unslotted_attachment_reads`.
++        let unslotted_held = self.declared.held && may_read_unbound;
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+-        if unslotted {
++        if unslotted_held {
+             building.count(Metric::UnslottedAttachmentReads);
+         }
+         if self.facts.host {
+@@ -2925,6 +2955,7 @@ impl RenderCommandEncoder {
+         }
+         self.wrote |= writes_memory;
+         (self.drew, self.pass_drew) = (true, true);
++        self.cross_pixel_owed = true;
+         let (bind, first) = building.bind_graphics(pipeline);
+         if !self.push_filled || commands {
+             if let Some(state) = &self.pipeline {
+@@ -3334,7 +3365,7 @@ impl RenderCommandEncoder {
+         block[at(ExecutionCounts::RANGE_AT)..][..8].copy_from_slice(&range.to_le_bytes());
+         block[at(ExecutionCounts::CAPACITY_AT)..][..4].copy_from_slice(&capacity.to_le_bytes());
+         block[at(ExecutionCounts::PART_AT)..][..4].copy_from_slice(&part.to_le_bytes());
+-        (self.drew, self.owed) = (false, false);
++        (self.drew, self.owed, self.cross_pixel_owed) = (false, false, false);
+         let mut counts = 0;
+         self.interrupt(|building, core| {
+             let placed = building.write_ring_placed(&block)?;
+@@ -3525,22 +3556,32 @@ impl RenderCommandEncoder {
+     fn draw_reaches(
+         &mut self,
+         reads: Option<AttachmentReads>,
++        unslotted_read: bool,
+         index: [Option<&Buffer>; 2],
+         overs: bool,
+         commands: bool,
+     ) -> Result<(), Error> {
+-        if self.results.counting() && self.ends_rendering(reads.as_ref(), index, overs) {
++        if self.results.counting()
++            && self.ends_rendering(reads.as_ref(), unslotted_read, index, overs)
++        {
+             return Err(self.interrupt_refused());
+         }
+         match reads {
+             Some(found) => {
++                let effective_reads = found.reads || unslotted_read;
++                let effective_cross_pixel = found.cross_pixel_reads || unslotted_read;
+                 if !found.moves.is_empty() {
+                     self.feedback_moves(found.moves)?;
+                 } else {
+                     match feedback_barrier_plan(
+-                        found.reads,
+-                        self.owed || self.clear_owed,
+-                        found.cross_pixel_reads,
++                        effective_reads,
++                        feedback_barrier_owed(
++                            self.owed,
++                            self.clear_owed,
++                            self.cross_pixel_owed,
++                            effective_cross_pixel,
++                        ),
++                        effective_cross_pixel,
+                         self.core.dynamic_rendering_local_read,
+                         self.wrote,
+                     ) {
+@@ -3561,6 +3602,24 @@ impl RenderCommandEncoder {
+                 }
+             }
+             None => {
++                if unslotted_read {
++                    match feedback_barrier_plan(
++                        true,
++                        feedback_barrier_owed(
++                            self.owed,
++                            self.clear_owed,
++                            self.cross_pixel_owed,
++                            true,
++                        ),
++                        true,
++                        self.core.dynamic_rendering_local_read,
++                        self.wrote,
++                    ) {
++                        FeedbackBarrierPlan::None => {}
++                        FeedbackBarrierPlan::InPass => self.feedback_in_pass_barrier(),
++                        FeedbackBarrierPlan::Split => self.ordered()?,
++                    }
++                }
+                 if !self.shadow_slots.is_empty() {
+                     self.shadow_slots.clear();
+                     self.push_filled = false;
+@@ -3704,6 +3763,7 @@ impl RenderCommandEncoder {
+     fn ends_rendering(
+         &self,
+         reads: Option<&AttachmentReads>,
++        unslotted_read: bool,
+         index: [Option<&Buffer>; 2],
+         overs: bool,
+     ) -> bool {
+@@ -3717,11 +3777,18 @@ impl RenderCommandEncoder {
+                     .find(|s| s.hazard == hazard)
+                     .map_or_else(|| Held::default().holds(areas), |s| s.held.holds(areas))
+             };
++            let effective_reads = found.reads || unslotted_read;
++            let effective_cross_pixel = found.cross_pixel_reads || unslotted_read;
+             let feedback_splits = matches!(
+                 feedback_barrier_plan(
+-                    found.reads,
+-                    self.owed || self.clear_owed,
+-                    found.cross_pixel_reads,
++                    effective_reads,
++                    feedback_barrier_owed(
++                        self.owed,
++                        self.clear_owed,
++                        self.cross_pixel_owed,
++                        effective_cross_pixel,
++                    ),
++                    effective_cross_pixel,
+                     self.core.dynamic_rendering_local_read,
+                     self.wrote,
+                 ),
+@@ -3733,6 +3800,24 @@ impl RenderCommandEncoder {
+             {
+                 return true;
+             }
++        } else if unslotted_read
++            && matches!(
++                feedback_barrier_plan(
++                    true,
++                    feedback_barrier_owed(
++                        self.owed,
++                        self.clear_owed,
++                        self.cross_pixel_owed,
++                        true,
++                    ),
++                    true,
++                    self.core.dynamic_rendering_local_read,
++                    self.wrote,
++                ),
++                FeedbackBarrierPlan::Split
++            )
++        {
++            return true;
+         }
+         let Some(state) = &self.pipeline else {
+             return false;
+@@ -4402,6 +4487,22 @@ pub(crate) enum FeedbackBarrierPlan {
+     Split,
+ }
+ 
++/// Whether a feedback-loop barrier is owed before a draw that reads an attachment:
++/// - `owed`: an explicit `textureBarrier` / `memoryBarrier` or `[[color(n)]]` fetch after draws;
++/// - `clear_owed`: a pre-moved attachment was cleared at `vkCmdBeginRendering`;
++/// - `cross_pixel_reads && cross_pixel_owed`: an earlier draw rendered to the pass since the last
++///   full global render-pass split, and this draw samples cross-pixel coordinates (not covered by
++///   an earlier in-pass `BY_REGION` barrier and no longer split by `feedback_moves` once `0025`
++///   pre-moves attachments).
++pub(crate) fn feedback_barrier_owed(
++    owed: bool,
++    clear_owed: bool,
++    cross_pixel_owed: bool,
++    cross_pixel_reads: bool,
++) -> bool {
++    owed || clear_owed || (cross_pixel_reads && cross_pixel_owed)
++}
++
+ /// Decides how a draw that may read an attachment (`reads`) pays an owed feedback-loop barrier
+ /// (`owed`): an in-pass `BY_REGION` barrier where `VK_KHR_dynamic_rendering_local_read` is enabled,
+ /// no draw since the rendering began wrote storage memory (`!wrote`), and every feedback-loop read
+diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+index cdb8340d3..778b867ee 100644
+--- a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
++++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+@@ -7,8 +7,8 @@
+ 
+ use crate::render::{feedback_pipeline_flags, pipeline_dynamic_states};
+ use crate::render_encoder::{
+-    barrier_plan, feedback_aspect_mask, feedback_barrier_plan, pre_feedback_move, BarrierPlan,
+-    FeedbackBarrierPlan,
++    barrier_plan, feedback_aspect_mask, feedback_barrier_owed, feedback_barrier_plan,
++    pre_feedback_move, BarrierPlan, FeedbackBarrierPlan,
+ };
+ use ash::vk;
+ 
+@@ -131,6 +131,45 @@ fn owed_feedback_barrier_stays_in_pass_with_local_read_when_no_storage_written()
+     }
+ }
+ 
++#[test]
++fn feedback_barrier_owed_triggers_split_for_cross_pixel_and_unslotted_reads() {
++    for owed in [false, true] {
++        for clear_owed in [false, true] {
++            for cross_pixel_owed in [false, true] {
++                for cross_pixel_reads in [false, true] {
++                    let got = feedback_barrier_owed(
++                        owed,
++                        clear_owed,
++                        cross_pixel_owed,
++                        cross_pixel_reads,
++                    );
++                    let expected = owed || clear_owed || (cross_pixel_reads && cross_pixel_owed);
++                    assert_eq!(
++                        got, expected,
++                        "owed={owed} clear_owed={clear_owed} \
++                         cross_pixel_owed={cross_pixel_owed} cross_pixel_reads={cross_pixel_reads}"
++                    );
++                    // Cross-pixel / unslotted reads after prior writes or clears must always take
++                    // a full render-pass split, never an in-pass BY_REGION barrier.
++                    let plan = feedback_barrier_plan(true, got, cross_pixel_reads, true, false);
++                    if !got {
++                        assert_eq!(plan, FeedbackBarrierPlan::None);
++                    } else if cross_pixel_reads {
++                        assert_eq!(plan, FeedbackBarrierPlan::Split);
++                    } else {
++                        assert_eq!(plan, FeedbackBarrierPlan::InPass);
++                    }
++                }
++            }
++        }
++    }
++    // Own-pixel reads after a non-cross-pixel draw without textureBarrier do not owe a barrier
++    // solely from `cross_pixel_owed`, whereas a subsequent cross-pixel read DOES split even after
++    // an in-pass BY_REGION barrier cleared `owed` and `clear_owed`.
++    assert!(!feedback_barrier_owed(false, false, true, false));
++    assert!(feedback_barrier_owed(false, false, true, true));
++}
++
+ #[test]
+ fn pre_feedback_move_starts_eligible_color_attachments_in_feedback_layout() {
+     let layouts = [
