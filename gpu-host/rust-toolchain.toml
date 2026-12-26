@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# The toolchain metal2vulkan and reims-vgpu pin (their rust-toolchain.toml), so one rustc builds all three.
+[toolchain]
+channel = "nightly-2026-11-03"

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+#
+# asoft-gpu-host: the GPU process of the hosted iOS 27 (design: MALI-IOS27-DESIGN.md, route A).
+# Phase M0: the floor report and a serve skeleton. It takes metal2vulkan's runtime (LGPL-3.0-or-later
+# arm) for the floor's decision and reims-vgpu's library (LGPL arm, dlopen'ed, serve only).
+#
+# `m2v` is a link to the patched metal2vulkan working copy (pin ea3ae5c + iDroid's gpu/patches at iDroid 6122521),
+# made by build.sh; the folder is not part of this tree.
+[package]
+name = "asoft-gpu-host"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+description = "GPU process of the hosted iOS 27: Vulkan floor report, reims-vgpu serve skeleton"
+publish = false
+
+[dependencies]
+metal2vulkan-runtime = { path = "m2v/crates/metal2vulkan-runtime" }
+ash = { version = "0.38", default-features = false, features = ["std", "loaded", "debug"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 2
+debug = 1
