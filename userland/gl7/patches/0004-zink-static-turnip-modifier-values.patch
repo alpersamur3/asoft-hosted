@@ -1,0 +1,13 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -53,7 +53,9 @@
+ #define ZINK_USE_DMABUF
+ #endif
+ 
+-#if defined(ZINK_USE_DMABUF) && !defined(_WIN32)
++/* A static Turnip (a7gl on iOS 7) has the modifier extension: the two values below must differ then, or a LINEAR image
++ * is asked for without its modifier. */
++#if (defined(ZINK_USE_DMABUF) && !defined(_WIN32)) || defined(ZINK_STATIC_VK)
+ #include "drm-uapi/drm_fourcc.h"
+ #else
+ /* these won't actually be used */

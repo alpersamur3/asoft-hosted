@@ -1,0 +1,254 @@
+diff --git a/src/gallium/drivers/zink/meson.build b/src/gallium/drivers/zink/meson.build
+index 073f0a4..e284582 100644
+--- a/src/gallium/drivers/zink/meson.build
++++ b/src/gallium/drivers/zink/meson.build
+@@ -55,6 +55,9 @@ zink_nir_algebraic_c = custom_target(
+ )
+ 
+ zink_c_args = []
++if get_option('zink-static-vk')
++  zink_c_args += ['-DZINK_STATIC_VK']
++endif
+ inc_zink_vk = []
+ zink_link_args = []
+ 
+@@ -76,12 +79,14 @@ if host_machine.system() == 'darwin'
+       endif
+     endif
+     inc_zink_vk += include_directories(moltenvk_includes)
+-  else
++  elif not get_option('zink-static-vk')
+     error('moltenvk-dir is required but not set.')
+   endif
+ 
+-  zink_c_args += ['-x','objective-c'] # Put compiler into objective-C mode to allow for MacOS types, like IOSurface and CAMetalLayer
+-  zink_c_args += ['-iframework' , 'Foundation']
++  if not get_option('zink-static-vk')
++    zink_c_args += ['-x','objective-c'] # Put compiler into objective-C mode to allow for MacOS types, like IOSurface and CAMetalLayer
++    zink_c_args += ['-iframework' , 'Foundation']
++  endif
+ 
+   # zink dlopen()s the Vulkan loader (libvulkan.1.dylib) via a bare
+   # "@rpath/..." path at runtime (see VK_LIBNAME in zink_screen.c).  This linker
+@@ -106,10 +111,11 @@ libzink = static_library(
+     idep_vulkan_wsi_defines, idep_vulkan_util, dep_libdrm, vulkan_wsi_deps, idep_ntv,
+   ],
+   c_args: zink_c_args,
++  cpp_args: get_option('zink-static-vk') ? ['-DZINK_STATIC_VK'] : [],
+ )
+ 
+ zink_deps = [libzink]
+-if not with_platform_windows
++if not with_platform_windows and dep_libdrm.found()
+   zink_deps += libzinkwinsys
+ endif
+ 
+diff --git a/src/gallium/drivers/zink/zink_instance.py b/src/gallium/drivers/zink/zink_instance.py
+index 234d0ec..c1272fb 100755
+--- a/src/gallium/drivers/zink/zink_instance.py
++++ b/src/gallium/drivers/zink/zink_instance.py
+@@ -80,7 +80,7 @@ header_code = """
+ 
+ #include <vulkan/vulkan_core.h>
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(ZINK_STATIC_VK)
+ #include "MoltenVK/mvk_vulkan.h"
+ // Source of MVK_VERSION
+ #include "MoltenVK/mvk_config.h"
+@@ -252,7 +252,7 @@ zink_create_instance(struct zink_screen *screen, struct zink_instance_info *inst
+ 
+    VkInstanceCreateInfo ici = {0};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(ZINK_STATIC_VK)
+    ici.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+ #endif
+    ici.pApplicationInfo = &ai;
+diff --git a/src/gallium/drivers/zink/zink_public.h b/src/gallium/drivers/zink/zink_public.h
+index c2fe873..3372427 100644
+--- a/src/gallium/drivers/zink/zink_public.h
++++ b/src/gallium/drivers/zink/zink_public.h
+@@ -32,6 +32,13 @@ struct pipe_screen_config;
+ struct pipe_screen *
+ zink_create_screen(struct sw_winsys *winsys, const struct pipe_screen_config *config);
+ 
++struct pipe_resource;
++
++/* A linear 2D image over the caller's memory, rows stride bytes apart. NULL when the driver cannot use it in place. */
++struct pipe_resource *
++zink_resource_from_user_memory_stride(struct pipe_screen *pscreen, const struct pipe_resource *templ,
++                                      void *user_memory, unsigned stride);
++
+ struct pipe_screen *
+ zink_drm_create_screen(int fd, const struct pipe_screen_config *config, struct renderonly *ro);
+ struct pipe_screen *
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index 83f28e2..ff89043 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "zink_resource.h"
++#include "zink_public.h"
+ 
+ #include "zink_batch.h"
+ #include "zink_clear.h"
+@@ -60,7 +61,7 @@
+ #define DRM_FORMAT_MOD_LINEAR 0
+ #endif
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(ZINK_STATIC_VK)
+ #include "MoltenVK/mvk_vulkan.h"
+ // Source of MVK_VERSION
+ #include "MoltenVK/mvk_config.h"
+@@ -1440,6 +1441,11 @@ filter_external_image_export_types(struct zink_screen *screen,
+       alloc_info->export_types &= dmabuf_supported ? dmabuf : opaque;
+ }
+  
++/* Set around resource_create() by zink_resource_from_user_memory_stride(): the layout the caller's memory has. */
++static _Thread_local const struct zink_user_layout {
++   uint32_t pitch, offset;
++} *zink_user_layout;
++
+ struct image_pnext_state {
+    VkExternalMemoryImageCreateInfo emici;
+    VkImageDrmFormatModifierExplicitCreateInfoEXT idfmeci;
+@@ -1479,8 +1485,12 @@ setup_image_pnext(struct zink_screen *screen, const struct pipe_resource *templ,
+       ici->pNext = &s->emici;
+ 
+       assert(ici->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT || mod != DRM_FORMAT_MOD_INVALID);
+-      if (alloc_info->whandle && ici->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+-         assert(mod == alloc_info->whandle->modifier || !winsys_modifier);
++      if ((alloc_info->whandle || zink_user_layout) && ici->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++         assert(!alloc_info->whandle || mod == alloc_info->whandle->modifier || !winsys_modifier);
++         if (zink_user_layout) {
++            plane_layout.offset = zink_user_layout->offset;
++            plane_layout.rowPitch = zink_user_layout->pitch;
++         }
+          s->idfmeci.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+          s->idfmeci.pNext = ici->pNext;
+          s->idfmeci.drmFormatModifier = mod;
+@@ -1695,6 +1705,21 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
+    }
+ 
+    alloc_info->need_dedicated = get_image_memory_requirement(screen, obj, num_planes, &reqs);
++   uint32_t user_bind_offset = 0;
++   if (zink_user_layout) {
++      if (ici.tiling == VK_IMAGE_TILING_LINEAR) {
++         /* no explicit layout without the modifier extension: the driver's own rows must be the caller's */
++         const VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
++         VkSubresourceLayout layout;
++         VKSCR(GetImageSubresourceLayout)(screen->dev, obj->image, &sub, &layout);
++         if (layout.rowPitch != zink_user_layout->pitch || layout.offset != 0 ||
++             (zink_user_layout->offset & (reqs.alignment - 1)))
++            return roc_fail_and_cleanup_object;
++         user_bind_offset = zink_user_layout->offset;
++         reqs.size += user_bind_offset;
++      }
++      reqs.size = align64(reqs.size, screen->info.ext_host_mem_props.minImportedHostPointerAlignment);
++   }
+    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
+       alloc_info->flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    else
+@@ -1707,6 +1732,7 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
+    assert(retval != roc_success_early_return);
+    if (retval != roc_success)
+       return retval;
++   obj->offset += user_bind_offset;
+ 
+    return bind_image_memory(screen, obj, templ, &ici, num_planes, alloc_info);
+ }
+@@ -2405,6 +2431,26 @@ zink_resource_from_user_memory(struct pipe_screen *pscreen,
+    return resource_create(pscreen, templ, NULL, 0, NULL, 0, NULL, user_memory);
+ }
+ 
++struct pipe_resource *
++zink_resource_from_user_memory_stride(struct pipe_screen *pscreen, const struct pipe_resource *templ,
++                                      void *user_memory, unsigned stride)
++{
++   struct zink_screen *screen = zink_screen(pscreen);
++   if (!screen->info.have_EXT_external_memory_host)
++      return NULL;
++   const uintptr_t mask = screen->info.ext_host_mem_props.minImportedHostPointerAlignment - 1;
++   const uintptr_t pointer = (uintptr_t)user_memory;
++   const struct zink_user_layout layout = { .pitch = stride, .offset = pointer & mask };
++   const uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
++   const bool explicit_layout = screen->info.have_EXT_image_drm_format_modifier;
++
++   zink_user_layout = &layout;
++   struct pipe_resource *res = resource_create(pscreen, templ, NULL, 0, explicit_layout ? &modifier : NULL,
++                                               explicit_layout ? 1 : 0, NULL, (void *)(pointer & ~mask));
++   zink_user_layout = NULL;
++   return res;
++}
++
+ struct zink_memory_object {
+    struct pipe_memory_object b;
+    struct winsys_handle whandle;
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 55e0a64..e071306 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -80,7 +80,7 @@ bool zink_tracing = false;
+ #endif
+ #endif
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(ZINK_STATIC_VK)
+ #include "MoltenVK/mvk_vulkan.h"
+ // Source of MVK_VERSION
+ #include "MoltenVK/mvk_config.h"
+@@ -1707,6 +1707,18 @@ zink_destroy_screen(struct pipe_screen *pscreen)
+    glsl_type_singleton_decref();
+ }
+ 
++#ifdef ZINK_STATIC_VK
++/* The Vulkan driver is linked into the same image: no loader, no dlopen. */
++extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *name);
++
++static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++zink_static_get_device_proc_addr(VkDevice device, const char *name)
++{
++   PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)vk_icdGetInstanceProcAddr(instance, "vkGetDeviceProcAddr");
++   return gdpa ? gdpa(device, name) : NULL;
++}
++#endif
++
+ static bool
+ zink_picks_device(int dev_major, uint64_t adapter_luid)
+ {
+@@ -3469,6 +3481,10 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+ 
+    u_trace_state_init();
+ 
++#ifdef ZINK_STATIC_VK
++   screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)vk_icdGetInstanceProcAddr;
++   screen->vk_GetDeviceProcAddr = zink_static_get_device_proc_addr;
++#else
+    screen->loader_lib = util_dl_open(VK_LIBNAME);
+    if (!screen->loader_lib) {
+       if (!screen->driver_name_is_inferred)
+@@ -3478,6 +3494,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+ 
+    screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
+    screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
++#endif
+    if (!screen->vk_GetInstanceProcAddr ||
+        !screen->vk_GetDeviceProcAddr) {
+       if (!screen->driver_name_is_inferred)
+diff --git a/src/gallium/meson.build b/src/gallium/meson.build
+index 67011f5..8cfc677 100644
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -197,7 +197,7 @@ else
+   driver_ethosu = declare_dependency()
+ endif
+ if with_gallium_zink
+-  if not with_platform_windows
++  if not with_platform_windows and dep_libdrm.found()
+     subdir('winsys/zink/drm')
+   endif
+   subdir('drivers/zink')

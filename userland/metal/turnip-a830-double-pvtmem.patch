@@ -1,0 +1,57 @@
+# Turnip on the Adreno 830 (a8xx gen1): double the per-SP size of a per-wave private memory layout.
+#
+# Ported from Mesa 791d6d0f ("freedreno/a8xx: Implement QCTDD10982019 for gen8", 2026-11-24), which the pinned
+# mesa-droidvm cecc0e9 (2026-09-01) predates: the hardware computes a per-wave private memory address as if every wave
+# were wave128, so without the doubling the waves of one SP overwrite each other's private memory (register spills,
+# local arrays). Upstream sets the quirk on a8xx_gen1 only (the 830), not on a8xx_gen2 (829/840/X2). The pin has no
+# FD_QUIRK table yet, so here it is a device property, has_double_pvtmem_size_quirk, read in tu_setup_pvtmem exactly
+# where upstream reads the quirk. Only Turnip's path is ported (the gallium driver and computerator are not built).
+#
+# Why here (docs/s25.md, 2026-11-29): on an SM-S938B the lock screen's glass clock digits showed block noise and the
+# Home Screen icons' foreground glyphs were missing or drawn as spikes from the centre, with no GPU fault logged, while
+# the same stack on the S24 Ultra's Adreno 750 does not; Turnip's GMEM path was ruled out (oneios-sysmem=1).
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index aa797e3..6dbfd4a 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -480,6 +480,12 @@ struct fd_dev_info {
+        */
+       bool has_salu_int_narrowing_quirk;
+ 
++      /* QCTDD10982019 (Mesa 791d6d0f, a8xx gen1 only): the hardware computes the
++       * per-wave private memory address as if every wave were wave128, so the
++       * driver must double the per-SP size of a per-wave layout.
++       */
++      bool has_double_pvtmem_size_quirk;
++
+       /* Whether the device supports the image processing opcode */
+       bool has_image_processing;
+ 
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 9ec0cd6..6458a33 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1355,7 +1355,9 @@ a8xx_gen1 = GPUProps(
+         gmem_ccu_depth_cache_fraction = CCUColorCacheFraction.FULL.value,
+         gmem_per_ccu_depth_cache_size = 256 * 1024,
+ 
+-        has_salu_int_narrowing_quirk = True
++        has_salu_int_narrowing_quirk = True,
++
++        has_double_pvtmem_size_quirk = True,
+ )
+ 
+ a8xx_gen2 = GPUProps(
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 492bf5b..9185d06 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2893,6 +2893,8 @@ tu_setup_pvtmem(struct tu_device *dev,
+          align(pvtmem_bo->per_fiber_size *
+                   dev->physical_device->info->fibers_per_sp,
+                1 << 12);
++      if (per_wave && dev->physical_device->info->props.has_double_pvtmem_size_quirk)
++         pvtmem_bo->per_sp_size *= 2;
+       uint32_t total_size =
+          dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;
+ 

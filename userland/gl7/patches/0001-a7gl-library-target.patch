@@ -1,0 +1,66 @@
+diff --git a/meson.options b/meson.options
+index eeee155..1da375e 100644
+--- a/meson.options
++++ b/meson.options
+@@ -933,3 +933,6 @@ option('offline-air-nir-llvm-config', type : 'string', value : '',
+ 
+ option('tu-builtin-source-id', type : 'string', value : '', description : 'Exact builtin compiler source and profile identity')
+ option('tu-builtin-pack-header', type : 'string', value : '', description : 'Explicit generated builtin pack header; empty retains compiler path')
++
++option('a7gl-src', type : 'string', value : '', description : 'a7gl: folder of a7gl.c and a7gl.h; builds liba7gl (a GL ES frontend without EGL)')
++option('zink-static-vk', type : 'boolean', value : false, description : 'a7gl: zink calls the statically linked Vulkan driver (vk_icdGetInstanceProcAddr), no loader')
+diff --git a/src/a7gl/meson.build b/src/a7gl/meson.build
+new file mode 100644
+index 0000000..5ffebb2
+--- /dev/null
++++ b/src/a7gl/meson.build
+@@ -0,0 +1,37 @@
++# a7gl: the GL state tracker and drivers behind userland/gl7's a7gl.h, in one library.
++a7gl_src = get_option('a7gl-src')
++a7gl_objects = []
++a7gl_link = [libmesa, libgallium, libglapi]
++a7gl_deps = [dep_thread, dep_m, dep_dl, idep_mesautil, idep_xmlconfig, idep_nir, driver_softpipe, driver_zink]
++a7gl_args = ['-DA7GL_A7GL_BUILD']
++a7gl_link_args = []
++if with_gallium_zink
++  a7gl_args += '-DA7GL_ZINK'
++endif
++if get_option('zink-static-vk')
++  a7gl_objects += libvulkan_freedreno.extract_all_objects(recursive : true)
++  a7gl_link += [libfreedreno_ir3, libfreedreno_layout, libfreedreno_perfcntrs, tu_link_with]
++  a7gl_deps += [idep_libfreedreno_common, dep_elf, dep_valgrind, tu_deps, idep_vulkan_util,
++                idep_vulkan_runtime, idep_vulkan_wsi]
++endif
++if host_machine.system() == 'darwin'
++  a7gl_link_args += ['-Wl,-exported_symbol,_a7gl_*', '-Wl,-dead_strip',
++                     '-Wl,-map,' + meson.current_build_dir() / 'liba7gl.dylib.map']
++else
++  a7gl_link_args += ['-Wl,--version-script=' + a7gl_src / 'a7gl.map', '-Wl,--gc-sections', '-Wl,--no-undefined']
++endif
++
++a7gl_lib = shared_library(
++  'a7gl',
++  [files(a7gl_src / 'a7gl.c'), sha1_h],
++  objects : a7gl_objects,
++  include_directories : [
++    inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_gallium_winsys,
++    inc_gallium_winsys_sw, include_directories('../gallium/drivers/softpipe', '../gallium/drivers/zink'),
++  ],
++  c_args : a7gl_args,
++  gnu_symbol_visibility : 'hidden',
++  link_args : [ld_args_build_id, a7gl_link_args],
++  link_with : a7gl_link,
++  dependencies : a7gl_deps,
++)
+diff --git a/src/meson.build b/src/meson.build
+index c36f44b..845b446 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -191,3 +191,7 @@ devenv.prepend(
+ )
+ 
+ subdir('tool')
++if get_option('a7gl-src') != ''
++  subdir('a7gl')
++endif
++

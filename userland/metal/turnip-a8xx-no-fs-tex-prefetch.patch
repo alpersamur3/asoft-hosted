@@ -1,0 +1,37 @@
+# OneiOS (issue #100, Galaxy S25+ / SM8750 / Adreno 830):
+# Move `has_fs_tex_prefetch = False` to `a8xx_base` in `freedreno_devices.py`.
+# On the pinned Mesa tree (`cecc0e9`), `a8xx_gen2` (Adreno 829/840/X2) and Adreno 810 already disable
+# fragment-shader texture prefetching (with a TODO to move it to `a8xx_base` for a830), leaving Adreno 830
+# (`0xffff44050000` / `0x44050001`) as the only A8XX GPU still inheriting `has_fs_tex_prefetch = True` from
+# `a7xx_base` and emitting A6XX/A7XX `SP_PS_INITIAL_TEX_LOAD_CNTL` prefetches.
+# Affects CHIP.A8XX only: zero behavior change on S24 Ultra (Adreno 750 / A7XX).
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 0000000..1111111 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1303,6 +1303,7 @@ a8xx_base = GPUProps(
+         max_texel_buffer_range_elements = (1 << 29) - 1,
+         max_storage_buffer_range_bytes = (1 << 31) - 1,
+         alias_mova_quirk = False,
++        has_fs_tex_prefetch = False,
+     )
+ 
+ # For a8xx, the chicken bit and most other non-ctx reg
+@@ -1373,7 +1374,6 @@ a8xx_gen2 = GPUProps(
+         gmem_per_ccu_color_cache_size = 16 * 1024,
+         gmem_ccu_depth_cache_fraction = CCUColorCacheFraction.FULL.value,
+         gmem_per_ccu_depth_cache_size = 256 * 1024,
+-        has_fs_tex_prefetch = False,
+ 
+         has_salu_int_narrowing_quirk = True
+ )
+@@ -1386,9 +1386,6 @@ add_gpus([
+             gmem_vpc_attr_buf_size = 16384,
+             gmem_vpc_pos_buf_size = 12288,
+             gmem_vpc_bv_pos_buf_size = 20480,
+-            # This is possibly also needed for a830 (and all of a8xx),
+-            # move to a8xx_base if confirmed needed for a830.
+-            has_fs_tex_prefetch = False,
+         )],
+         num_ccu = 1,
+         num_slices = 1,

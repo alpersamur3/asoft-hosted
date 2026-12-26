@@ -1,0 +1,43 @@
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index c0dcab1..fc92cbc 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -145,9 +145,15 @@ if freedreno_kmds.contains('darwin')
+     tu_flags += '-DTU_BUILTIN_PACK_HEADER="' + get_option('tu-builtin-pack-header') + '"'
+   endif
+   libtu_includes += include_directories(get_option('tu-darwin-abi-dir'), is_system : false)
+-  tu_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreGraphics', 'Foundation', 'QuartzCore'])
+-  # The wsi layer's device entrypoint table references weak symbols that nothing defines; ld64 needs them allowed.
+-  tu_link_args += ['-Wl,-undefined,dynamic_lookup']
++  if get_option('zink-static-vk') and not with_platform_macos
++    # a7gl (iOS 7): no window system, so only the kernel interface and no flat-namespace lookups
++    tu_deps += dependency('appleframeworks', modules : ['IOKit'])
++    tu_flags += '-DTU_A7GL_NO_MEMORYPRESSURE'
++  else
++    tu_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreGraphics', 'Foundation', 'QuartzCore'])
++    # The wsi layer's device entrypoint table references weak symbols that nothing defines; ld64 needs them allowed.
++    tu_link_args += ['-Wl,-undefined,dynamic_lookup']
++  endif
+ endif
+ 
+ if freedreno_kmds.contains('msm')
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 6fb17d6..8eff2e0 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -947,6 +947,7 @@ tu_darwin_bo_cache_trim_idle(uint64_t age_ms)
+ static void
+ darwin_watch_memory_pressure(void)
+ {
++#ifndef TU_A7GL_NO_MEMORYPRESSURE   /* iOS 7 has no DISPATCH_SOURCE_TYPE_MEMORYPRESSURE: the BO cache is flushed on failed allocations only */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] {
+       /* Also the process's own limit (libdispatch's DISPATCH_MEMORYPRESSURE_PROC_LIMIT_WARN 0x10 and _CRITICAL 0x20, source_private.h):
+@@ -965,6 +966,7 @@ darwin_watch_memory_pressure(void)
+       dispatch_source_set_event_handler_f(source, [](void *) { p_atomic_inc(&darwin_memory_pressure); });
+       dispatch_activate(source);
+    });
++#endif
+ }
+ 
+ /* Called under retire->lock. All fence polls are nonblocking. Failed/uncertain

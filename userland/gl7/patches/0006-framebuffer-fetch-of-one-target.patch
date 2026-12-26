@@ -1,0 +1,14 @@
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1630,8 +1630,9 @@
+       extensions->KHR_blend_equation_advanced = true;
+       extensions->KHR_blend_equation_advanced_coherent = coherent_fb_fetch;
+ 
+-      if (max_fb_fetch_rts >=
+-          screen->caps.max_render_targets) {
++      /* a7gl: the first target is enough for QuartzCore, which blends by reading gl_LastFragData[0]
++       * (it has no other tested way: every device of iOS 7 has this extension) */
++      if (max_fb_fetch_rts > 0) {
+          extensions->EXT_shader_framebuffer_fetch_non_coherent = true;
+          extensions->EXT_shader_framebuffer_fetch = coherent_fb_fetch;
+       }

@@ -1,0 +1,43 @@
+[package]
+name = "oneios-gui"
+version = "0.2.0"
+edition = "2024"
+description = "OneiOS Studio: a Rune desktop companion for OneiOS (Samsung/OneOS and Project Treble / Android One)"
+license = "MIT"
+publish = false
+
+# A standalone package: its own lockfile and target, never part of tools/oneios-tool.
+[workspace]
+
+[dependencies]
+# Rune, Anomaly's GPU UI toolkit, with OpenCode's theme, at the rev opencode-rune pins. The
+# features are opencode-rune's (accessibility, dbus, metal-backend on macOS, svg) plus Wayland
+# client-side title bars for Linux.
+rune = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91", default-features = false, features = ["accessibility", "dbus", "metal-backend", "svg", "wayland-csd-title"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# Cargo does not inherit a dependency's patches: Rune's patched crates, at the same rev
+# (rune README "Add it"; opencode-rune Cargo.toml).
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+
+# opencode-rune's dev profile: dependencies at opt-level 1 cut cold builds and keep the
+# renderer smooth in debug runs.
+[profile.dev.package."*"]
+debug = false
+opt-level = 1

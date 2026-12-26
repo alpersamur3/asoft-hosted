@@ -1,0 +1,16 @@
+last known state:
+  Phone Id=0
+    mCallState=0
+    mCallIncomingNumber=
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE), mChannelNumber=1650, duplexMode()=1, mCellBandwidths=[20000], mOperatorAlphaLong=Example Mobile, mOperatorAlphaShort=ExMo, isManualNetworkSelection=false(automatic), getRilVoiceRadioTechnology=14(LTE), getRilDataRadioTechnology=14(LTE), ...}
+    mUserMobileDataState= true
+    mDataConnectionState=2
+  Phone Id=1
+    mCallState=0
+    mServiceState={mVoiceRegState=1(OUT_OF_SERVICE), mDataRegState=1(OUT_OF_SERVICE), mChannelNumber=-1, mOperatorAlphaLong=, mOperatorAlphaShort=, getRilVoiceRadioTechnology=0(Unknown), getRilDataRadioTechnology=0(Unknown), ...}
+    mUserMobileDataState= true
+    mDataConnectionState=0
+  mActiveDataSubId=3
+  mRadioPowerState=1
+local logs:
+  2026-12-05T00:00:00.000000 - notifyServiceStateForSubscriber: subId=3 phoneId=0 state={mVoiceRegState=1(OUT_OF_SERVICE), mDataRegState=1(OUT_OF_SERVICE)}

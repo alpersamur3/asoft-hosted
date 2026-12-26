@@ -1,0 +1,14 @@
+[package]
+name = "oneios-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# job: the process's nice value and scheduling class (setpriority, sched_getscheduler)
+libc.workspace = true

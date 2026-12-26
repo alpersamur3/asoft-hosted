@@ -1,0 +1,20 @@
+{
+  "target": "iPhone10,3 20H392",
+  "cache_uuid": "8F970452-C9E3-3E88-B114-FEB1864BC9E0",
+  "source": "external/NativeMetal 68316ba (the pin of userland/metal/hooks/iPhone18,2-24A446.json and Watch7,1-24S118.json). iOS 16.7.16 20H392 is plain arm64 (not arm64e): every QuartzCore address the plug-in reads or writes sits in code that userland/metal/ios16/stage-ios16.py leaves out of this build (the arm64e block of the device open, patchFramebufferBranch, reportDisplayState with the iPadOS 17.7 21H461 constants), so this file names no address of this target's QuartzCore except the anchor. Every item of \"replace\" has value == upstream: the build does not read it; the item is there so that `ios metal-stage-edit` (which requires every shared cache address of the arm64e code to be named) accepts the file.",
+  "how": "System/Library/Caches/com.apple.dyld of the iOS 16.7.16 root volume (ios16-root-20H392.qcow2, HFS+, read only): dyld_shared_cache_arm64 with its 42 subcaches, uuid 8F970452-C9E3-3E88-B114-FEB1864BC9E0 (the name of the matching file in private/var/db/uuidtext/dsc). QuartzCore's export trie (img16/QuartzCore, the same image of that cache) gives _CARenderServerStart.",
+  "anchor": {"symbol": "_CARenderServerStart", "upstream": "0x1846dce88", "value": "0x18847a810", "evidence": "QuartzCore's export trie of 20H392 (header 0x188284000): _CARenderServerStart at 0x18847a810. Not read by this build: the anchor's only users are the arm64e code and DisplayWide.inc / ScreenRecord.inc, both of which compile it out on arm64 (ScreenRecord.inc also needs the scaler addresses, which this file does not have)"},
+  "branch": {"address": "0x184461928", "word": "0x37000608", "what": "upstream's patchFramebufferBranch site; the function is not compiled for iOS 16 (ONEIOS_IOS16), so this is only the text the stage edit checks for"},
+  "replace": [
+    {"upstream": "0x1e7021014", "value": "0x1e7021014", "what": "CA_DISPLAY_EDR_HEADROOM float, arm64e block only; not compiled for iOS 16"},
+    {"upstream": "0x1e7021104", "value": "0x1e7021104", "what": "CA_FP16_MIN_HEADROOM float, arm64e block only; not compiled for iOS 16"},
+    {"upstream": "0x1e702116c", "value": "0x1e702116c", "what": "_ca_debug_options base, arm64e block only; not compiled for iOS 16"},
+    {"upstream": "0x1e701bdd9", "value": "0x1e701bdd9", "what": "CADeviceIsVirtualized byte, arm64e block only; not compiled for iOS 16"},
+    {"upstream": "0x1e7020780", "value": "0x1e7020780", "what": "CADeviceIsVirtualized dispatch_once token, arm64e block only; not compiled for iOS 16"},
+    {"upstream": "0x1e9021680", "value": "0x1e9021680", "what": "IsVirtualDevice CFString, arm64e block only; not compiled for iOS 16"},
+    {"upstream": "0x184461838", "value": "0x184461838", "what": "framebuffer_pixel_format, named in comments of the arm64e block; not compiled for iOS 16"},
+    {"upstream": "0x184461928", "value": "0x184461928", "what": "framebuffer_pixel_format's branch, patchFramebufferBranch; not compiled for iOS 16"}
+  ],
+  "same": [],
+  "no_address": "RenderBox, WebGPU and ANGLE are told a GPU family by the caller's image path (dladdr), no address. The frontend's quartzCoreCallers diagnostic holds offsets of the iOS 17 (21H461) QuartzCore; it only reads (vm_read_overwrite and a dladdr membership check) and reports ctx=? / dbg=? on another build; it is left as upstream has it."
+}

@@ -1,0 +1,149 @@
+# Distinguish YCbCr and extended-range texture views by conversion parameters in OverCopy,
+# Overs, and Batch. Views of a YCbCr or XR texture share their parent's texture id and
+# backing VkImage while changing sRGB / colour-conversion flags; matching by id or VkImage
+# alone skipped re-decoding between parent and view uses within a command buffer or batch.
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index be685a712..1c0f3199b 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -140,6 +140,10 @@ pub(crate) struct Overs {
+     /// The memory copies back wrote, each span with the texture whose copy it was: each pair
+     /// once.
+     backed: Vec<(Span, u32)>,
++    /// Textures whose shared image changed conversion mode mid-segment (e.g. a parent XR/YCbCr
++    /// texture and an `_sRGB` view of it): a later segment leaning on that texture must lead its
++    /// own batch so its leading conversion runs fresh.
++    switched: Vec<u32>,
+     /// A command of the segment wrote through an address outside its resources, or was recorded
+     /// while no such texture lived, its writes untracked.
+     unbound: bool,
+@@ -156,8 +160,11 @@ struct Used {
+     /// The texture's id, which its views share.
+     texture: u32,
+     /// The copy between its buffer and its image, with the memory its texels lie in
+-    /// ([`OverCopy::memory`]).
++    /// ([`OverCopy::memory`]), updated when a view with a different conversion uses the image.
+     copy: OverCopy,
++    /// The copy needed at the submission's leading upload (the first use's conversion, kept even
++    /// if a later command in the same segment switches the image to another view's conversion).
++    lead: OverCopy,
+     /// Its first use in the segment came before any write of the buffer in it: the image holds
+     /// the bytes of the submission's leading copy.
+     leans: bool,
+@@ -173,6 +180,7 @@ struct Used {
+ pub(crate) struct Leans {
+     wrote: Written,
+     backed: Vec<(Span, u32)>,
++    switched: Vec<u32>,
+     unbound: bool,
+     untracked: bool,
+ }
+@@ -185,6 +193,7 @@ impl Leans {
+             let memory = used.copy.memory;
+             self.unbound
+                 || self.wrote.meets(memory)
++                || self.switched.contains(&used.texture)
+                 || (self.backed.iter()).any(|&(span, by)| span.meets(memory) && by != used.texture)
+         })
+     }
+@@ -193,6 +202,11 @@ impl Leans {
+     pub(crate) fn join(&mut self, later: &Overs) {
+         self.wrote.extend(&later.wrote);
+         self.backed.extend_from_slice(&later.backed);
++        for &id in &later.switched {
++            if !self.switched.contains(&id) {
++                self.switched.push(id);
++            }
++        }
+         self.unbound |= later.unbound;
+         self.untracked |= later.untracked;
+     }
+@@ -275,6 +289,29 @@ impl Overs {
+             });
+         }
+         if let Some(at) = found {
++            let current = texture.copied_over().map(|(_, copy)| copy);
++            let conversion_changed =
++                current.is_some_and(|copy| !self.used[at].copy.same_conversion(&copy));
++            if conversion_changed {
++                let copy = current.expect("checked above");
++                if self.used[at].buffer_stale {
++                    let prev = self.used[at].copy;
++                    copies.back.push(prev);
++                    self.used[at].buffer_stale = false;
++                    self.ahead -= 1;
++                    let pair = (prev.memory, id);
++                    if !self.backed.contains(&pair) {
++                        self.backed.push(pair);
++                    }
++                }
++                self.used[at].copy = copy;
++                self.used[at].image_stale = false;
++                if !self.switched.contains(&id) {
++                    self.switched.push(id);
++                }
++                copies.into.push(copy);
++                return true;
++            }
+             let used = &mut self.used[at];
+             if used.image_stale {
+                 copies.into.push(used.copy);
+@@ -295,6 +332,7 @@ impl Overs {
+         self.used.push(Used {
+             texture: id,
+             copy,
++            lead: copy,
+             leans: !wrote,
+             image_stale: false,
+             buffer_stale: false,
+@@ -399,7 +437,7 @@ impl Overs {
+ 
+     /// Of an ended segment: the copies of the textures whose images the leading copy fills.
+     pub(crate) fn leaning(&self) -> impl Iterator<Item = OverCopy> + '_ {
+-        self.used.iter().map(|used| used.copy)
++        self.used.iter().map(|used| used.lead)
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 45f95ceb2..0905c34e1 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -1893,7 +1893,14 @@ impl WorkState {
+         // reaches a Managed buffer a texture over which an earlier segment of the group wrote, so
+         // its upload takes the copy back the write owes (`Batch::owes_over`).
+         if (fifo.group.as_ref()).is_some_and(|group| {
+-            group.leans.conflicts(&segment.overs) || group.owes_over(&segment.managed_reached)
++            group.leans.conflicts(&segment.overs)
++                || group.owes_over(&segment.managed_reached)
++                || segment.overs.leaning().any(|copy| {
++                    group
++                        .overs
++                        .iter()
++                        .any(|kept| kept.image == copy.image && !kept.same_conversion(&copy))
++                })
+         }) {
+             return Step::Goes(index);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index b3e0d45b7..0cf5e1e66 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6983,6 +6983,17 @@ pub(crate) struct OverCopy {
+     pub(crate) xr: Option<crate::xr::XrCopy>,
+ }
+ 
++impl OverCopy {
++    /// Whether two `OverCopy` records decode/encode the shared backing image with the same
++    /// conversion parameters. Views of a YCbCr or extended-range texture share their parent's
++    /// texture id and `VkImage` while changing sRGB / colour-conversion flags; treating them as
++    /// interchangeable skipped re-decoding between parent and view uses.
++    pub(crate) fn same_conversion(&self, other: &Self) -> bool {
++        self.ycbcr.map(|y| y.flags) == other.ycbcr.map(|y| y.flags)
++            && self.xr.map(|x| x.encoding) == other.xr.map(|x| x.encoding)
++    }
++}
++
+ impl crate::kept::Handle for Texture {
+     type Kept = Arc<TextureInner>;
+ 

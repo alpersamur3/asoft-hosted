@@ -1,0 +1,15 @@
+#!/bin/sh
+# Apple's ld64 with the iOS 7 stubs (A7_TBD, from tools/ios7-tbds.py) as the only syslibroot: whatever iOS 7.1.2 does
+# not export fails the link. LC_DYLD_INFO binding (no chained fixups): ld64's own default for iOS 7.
+tbd=${A7_TBD:-/root/ios7/gl/tbd}
+n=$#
+skip=
+while [ "$n" -gt 0 ]; do
+  a=$1; shift; n=$((n - 1))
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case "$a" in
+    -syslibroot) skip=1; continue ;;
+  esac
+  set -- "$@" "$a"
+done
+exec "${IOS_LD:-/root/asoft-macos/oneios/out/ios-toolchain/cctools/bin/ld}" -syslibroot "$tbd" "$@"

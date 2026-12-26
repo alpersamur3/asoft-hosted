@@ -1,0 +1,7 @@
+#!/bin/sh
+# clang-23 for arm64 iOS 7 without Xcode: headers from IOS_SDK, the link through a7-ld (stubs of the iOS 7 cache).
+# a7-clang++ is a link to this file. The caller passes -target arm64-apple-ios7.0 and -isysroot.
+dir=$(dirname "$(readlink -f "$0")")
+case "$(basename "$0")" in *++) cc=/usr/bin/clang++-23 ;; *) cc=/usr/bin/clang-23 ;; esac
+ver=$("${IOS_LD:-/root/asoft-macos/oneios/out/ios-toolchain/cctools/bin/ld}" -v 2>&1 | sed -n 's/.*PROJECT:ld64-\([0-9.]*\).*/\1/p' | head -1)
+exec "$cc" -Wno-incompatible-sysroot -Qunused-arguments --ld-path="$dir/a7-ld" ${ver:+-mlinker-version="$ver"} "$@"

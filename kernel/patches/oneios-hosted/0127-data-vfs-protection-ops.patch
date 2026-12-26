@@ -1,0 +1,294 @@
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+index 3cb4ec2..21a5089 100644
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -5398,9 +5398,19 @@ dropboth:
+ 				goto outdrop;
+ 			}
+ 
++#if XNU_HOSTED
++			if (oneios_data_volume_unencrypted(vp)) {
++				error = 0;
++			} else
++#endif /* XNU_HOSTED */
+ 			error = VNOP_IOCTL(vp, F_ASSERT_BG_ACCESS, (caddr_t)&args, 0, &context);
+ 		} else {
+ 			// cmd == F_RELEASE_BG_ACCESS
++#if XNU_HOSTED
++			if (oneios_data_volume_unencrypted(vp)) {
++				error = 0;
++			} else
++#endif /* XNU_HOSTED */
+ 			error = VNOP_IOCTL(vp, F_RELEASE_BG_ACCESS, (caddr_t)NULL, 0, &context);
+ 		}
+ 
+diff --git a/bsd/sys/vnode_internal.h b/bsd/sys/vnode_internal.h
+index cd061a6..061ce70 100644
+--- a/bsd/sys/vnode_internal.h
++++ b/bsd/sys/vnode_internal.h
+@@ -481,6 +481,10 @@ void    lock_vnode_and_post(vnode_t, int);
+ 
+ /* Authorization subroutines */
+ int     vn_authorize_open_existing(vnode_t vp, struct componentname *cnp, int fmode, vfs_context_t ctx, void *reserved);
++#if XNU_HOSTED
++/* OneiOS hosted (0127): true for vnodes on the writable unencrypted APFS Data volume when owner-dataprotect is on. */
++extern bool oneios_data_volume_unencrypted(vnode_t vp);
++#endif /* XNU_HOSTED */
+ int     vn_authorize_create(vnode_t, struct componentname *, struct vnode_attr *, vfs_context_t, void*);
+ int     vn_attribute_prepare(vnode_t dvp, struct vnode_attr *vap, uint32_t *defaulted_fieldsp, vfs_context_t ctx);
+ void    vn_attribute_cleanup(struct vnode_attr *vap, uint32_t defaulted_fields);
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 857a480..3f519b3 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3591,11 +3591,51 @@ struct vnop_lookup_args {
+  *		be returned by HFS from hfs_lookup, not including additional
+  *		error code which may be propagated from underlying routines.
+  */
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0127): clean-room predicate identifying the writable unencrypted APFS Data volume
++ * (MNT_CPROTECT clear, MNT_RDONLY clear, APFS) while owner-dataprotect (0022) is active.
++ * Volumes with APFS per-file encryption (MNT_CPROTECT) or read-only volumes are unaffected.
++ */
++static int
++oneios_dataprotect_enabled(void)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		uint32_t value = 1;
++		PE_parse_boot_argn("owner-dataprotect", &value, sizeof(value));
++		enabled = value == 1;
++	}
++	return enabled;
++}
++
++bool
++oneios_data_volume_unencrypted(vnode_t vp)
++{
++	if (vp == NULLVP || !oneios_dataprotect_enabled()) {
++		return false;
++	}
++	mount_t mp = vnode_mount(vp);
++	if (mp == NULL || (vfs_flags(mp) & MNT_CPROTECT) || vfs_isrdonly(mp)) {
++		return false;
++	}
++	const struct vfsstatfs *sfs = vfs_statfs(mp);
++	return sfs != NULL && strcmp(sfs->f_fstypename, "apfs") == 0;
++}
++#endif /* XNU_HOSTED */
++
+ errno_t
+ VNOP_LOOKUP(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, vfs_context_t ctx)
+ {
+ 	int _err;
+ 	struct vnop_lookup_args a;
++#if XNU_HOSTED
++	bool stripped_raw = false;
++	if ((cnp->cn_flags & CN_RAW_ENCRYPTED) && oneios_data_volume_unencrypted(dvp)) {
++		cnp->cn_flags &= ~CN_RAW_ENCRYPTED;
++		stripped_raw = true;
++	}
++#endif /* XNU_HOSTED */
+ 
+ 	a.a_desc = &vnop_lookup_desc;
+ 	a.a_dvp = dvp;
+@@ -3604,6 +3644,11 @@ VNOP_LOOKUP(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, vfs_context_t
+ 	a.a_context = ctx;
+ 
+ 	_err = (*dvp->v_op[vnop_lookup_desc.vdesc_offset])(&a);
++#if XNU_HOSTED
++	if (stripped_raw) {
++		cnp->cn_flags |= CN_RAW_ENCRYPTED;
++	}
++#endif /* XNU_HOSTED */
+ 	if (_err == 0 && *vpp) {
+ 		DTRACE_FSINFO(lookup, vnode_t, *vpp);
+ 	}
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index b6dd0e8..c4d17e6 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -1100,7 +1100,13 @@ lookup_handle_rsrc_fork(vnode_t dp, struct nameidata *ndp, struct componentname
+ 
+ 	nsflags = 0;
+ 	if (cnp->cn_flags & CN_RAW_ENCRYPTED) {
++#if XNU_HOSTED
++		if (!oneios_data_volume_unencrypted(dp)) {
++			nsflags |= NS_GETRAWENCRYPTED;
++		}
++#else
+ 		nsflags |= NS_GETRAWENCRYPTED;
++#endif /* XNU_HOSTED */
+ 	}
+ 
+ 	/* Ask the file system for the resource fork. */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 2f8d5d8..17aafb5 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -177,6 +177,20 @@
+ #define APFSIOC_REVERT_TO_SNAPSHOT  _IOW('J', 1, u_int64_t)
+ #endif
+ 
++#if XNU_HOSTED
++#ifndef APFSIOC_VOLUME_CLASSKB_OP
++struct oneios_apfs_classkb_op_req {
++	uint32_t op;
++	uint8_t  payload[36];
++};
++#define APFSIOC_VOLUME_CLASSKB_OP            _IOW('J', 90, struct oneios_apfs_classkb_op_req)
++#define ONEIOS_APFS_CLASSKB_OP_WAIT_LOCKED   4
++#define ONEIOS_APFS_CLASSKB_OP_WAIT_UNLOCKED 5
++_Static_assert(sizeof(struct oneios_apfs_classkb_op_req) == 40, "APFSIOC_VOLUME_CLASSKB_OP payload size");
++_Static_assert(APFSIOC_VOLUME_CLASSKB_OP == 0x80284a5aUL, "APFSIOC_VOLUME_CLASSKB_OP ioctl encoding");
++#endif
++#endif /* XNU_HOSTED */
++
+ extern void disk_conditioner_unmount(mount_t mp);
+ 
+ /* struct for checkdirs iteration */
+@@ -13743,6 +13757,22 @@ unlock:
+ 	break;
+ #endif
+ 
++#if XNU_HOSTED
++	case APFSIOC_VOLUME_CLASSKB_OP:
++		if (oneios_data_volume_unencrypted(vp)) {
++			uint32_t classkb_op = 0;
++			memcpy(&classkb_op, data, sizeof(classkb_op));
++			/*
++			 * Unencrypted Data volume has no per-file APFS hardware keys and is unlocked from boot:
++			 * WAIT_UNLOCKED (5) succeeds immediately; WAIT_LOCKED (4) and other ops return ENOTSUP.
++			 */
++			error = (classkb_op == ONEIOS_APFS_CLASSKB_OP_WAIT_UNLOCKED) ? 0 : ENOTSUP;
++			break;
++		}
++		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++		break;
++#endif /* XNU_HOSTED */
++
+ 	default: {
+ 		/*
+ 		 * Other, known commands shouldn't be passed down here.
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index 8ab165e..39e6f34 100644
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -500,6 +500,12 @@ continue_create_lookup:
+ 			 * find an existing file or create one; in either case, we will already
+ 			 * have the file open and no VNOP_OPEN() will be needed.
+ 			 */
++#if XNU_HOSTED
++			if ((fmode & FENCRYPTED) && oneios_data_volume_unencrypted(dvp)) {
++				fmode &= ~FENCRYPTED;
++				ndp->ni_cnd.cn_flags &= ~CN_RAW_ENCRYPTED;
++			}
++#endif /* XNU_HOSTED */
+ 			error = vn_open_auth_do_create(ndp, vap, fmode, &did_create, &did_open, ctx);
+ 
+ 			dvp = ndp->ni_dvp;
+@@ -544,12 +550,33 @@ continue_create_lookup:
+ 			 * to a different FS.
+ 			 */
+ 			if (error == 0 && batched && (vnode_mount(dvp) == vnode_mount(vp))) {
++#if XNU_HOSTED
++				int open_fmode = fmode;
++				bool stripped_raw = false;
++				if ((open_fmode & FENCRYPTED) && oneios_data_volume_unencrypted(vp)) {
++					open_fmode &= ~FENCRYPTED;
++					if (ndp->ni_cnd.cn_flags & CN_RAW_ENCRYPTED) {
++						ndp->ni_cnd.cn_flags &= ~CN_RAW_ENCRYPTED;
++						stripped_raw = true;
++					}
++				}
++				error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0, open_fmode, NULL, NULL, ctx);
++#else
+ 				error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0, fmode, NULL, NULL, ctx);
++#endif /* XNU_HOSTED */
+ 
+ 				if (error == 0) {
++#if XNU_HOSTED
++					fmode = open_fmode;
++#endif /* XNU_HOSTED */
+ 					vp = ndp->ni_vp;
+ 					need_vnop_open = FALSE;
+ 				} else if (error == EKEEPLOOKING) {
++#if XNU_HOSTED
++					if (stripped_raw) {
++						ndp->ni_cnd.cn_flags |= CN_RAW_ENCRYPTED;
++					}
++#endif /* XNU_HOSTED */
+ 					if ((ndp->ni_flag & NAMEI_CONTLOOKUP) == 0) {
+ 						panic("EKEEPLOOKING, but continue flag not set?");
+ 					}
+@@ -614,11 +641,33 @@ continue_create_lookup:
+ 			/* Check for batched lookup-open */
+ 			batched = vnode_compound_open_available(dvp);
+ 			if (batched && ((vp == NULLVP) || (vnode_mount(dvp) == vnode_mount(vp)))) {
++#if XNU_HOSTED
++				int open_fmode = fmode;
++				bool stripped_raw = false;
++				if ((open_fmode & FENCRYPTED) &&
++				    oneios_data_volume_unencrypted(vp != NULLVP ? vp : dvp)) {
++					open_fmode &= ~FENCRYPTED;
++					if (ndp->ni_cnd.cn_flags & CN_RAW_ENCRYPTED) {
++						ndp->ni_cnd.cn_flags &= ~CN_RAW_ENCRYPTED;
++						stripped_raw = true;
++					}
++				}
++				error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0, open_fmode, NULL, NULL, ctx);
++#else
+ 				error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0, fmode, NULL, NULL, ctx);
++#endif /* XNU_HOSTED */
+ 				vp = ndp->ni_vp;
+ 				if (error == 0) {
++#if XNU_HOSTED
++					fmode = open_fmode;
++#endif /* XNU_HOSTED */
+ 					need_vnop_open = FALSE;
+ 				} else if (error == EKEEPLOOKING) {
++#if XNU_HOSTED
++					if (stripped_raw) {
++						ndp->ni_cnd.cn_flags |= CN_RAW_ENCRYPTED;
++					}
++#endif /* XNU_HOSTED */
+ 					if ((ndp->ni_flag & NAMEI_CONTLOOKUP) == 0) {
+ 						panic("EKEEPLOOKING, but continue flag not set?");
+ 					}
+@@ -628,12 +677,22 @@ continue_create_lookup:
+ 					 * both FREAD and FWRITE access modes. Retry the vnop_open
+ 					 * call again with FREAD access mode added.
+ 					 */
++#if XNU_HOSTED
++					error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0,
++					    open_fmode | FREAD, NULL, NULL, ctx);
++					if (error == 0) {
++						fmode = open_fmode;
++						vp = ndp->ni_vp;
++						need_vnop_open = FALSE;
++					}
++#else
+ 					error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0,
+ 					    fmode | FREAD, NULL, NULL, ctx);
+ 					if (error == 0) {
+ 						vp = ndp->ni_vp;
+ 						need_vnop_open = FALSE;
+ 					}
++#endif /* XNU_HOSTED */
+ 				}
+ 			}
+ 		} while (error == EKEEPLOOKING);
+@@ -685,6 +744,12 @@ continue_create_lookup:
+ 			panic("Why am I trying to use VNOP_OPEN() on anything other than the root or a named stream?");
+ 		}
+ 
++#if XNU_HOSTED
++		if ((fmode & FENCRYPTED) && oneios_data_volume_unencrypted(vp)) {
++			fmode &= ~FENCRYPTED;
++			ndp->ni_cnd.cn_flags &= ~CN_RAW_ENCRYPTED;
++		}
++#endif /* XNU_HOSTED */
+ 		if (!did_create) {
+ 			error = vn_authorize_open_existing(vp, &ndp->ni_cnd, fmode, ctx, NULL);
+ 			if (error) {

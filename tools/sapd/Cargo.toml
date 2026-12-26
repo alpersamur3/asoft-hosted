@@ -1,0 +1,62 @@
+# sapd: the App Store's action signature, made on the phone (OneiOS Rust port).
+#
+# A small HTTP service around the SAP (Mescal) engine that ipatool v2.7.0
+# implements: it fetches the SAP setup certificate from s.mzstatic.com, does the
+# setup handshake with fpinit.itunes.apple.com once, and from then on signs
+# whatever it is given, so the App Store / Weather storefront chain can put a
+# real X-Apple-ActionSignature on its requests. The engine runs Apple's x86-64
+# CoreFP (from a macOS 10.9 update) in the Unicorn emulator.
+#
+# This is a clean Rust port of the protocol state machine of
+# github.com/majd/ipatool/v2@v2.7.0 internal/sap (MIT), written for OneiOS:
+# same phases (assets -> machine open -> initialize -> certificate ->
+# exchange -> sign), same numbers, no Apple code in this repository — Apple's
+# CoreFP/CommerceKit files and the Unicorn build output live only in
+# git-ignored out/ and inputs/ (docs/sapd.md).
+#
+# The crate builds for two targets from one source tree:
+#   - the host (Linux/macOS), for the build-time asset fetch and the host tests
+#     (oneios-tool build guest sapd --component host, scripts/sapd/host-test.sh);
+#   - aarch64-apple-ios, the phone binary (oneios-tool build guest sapd --component ios).
+# The Unicorn C library is prepared separately by the guest build (pinned
+# Unicorn 2.1.4 + ipatool's iOS patch, tools/sapd/patches/unicorn-ios.patch)
+# and linked here through build.rs.
+
+[package]
+name = "sapd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "App Store action-signature service for the OneiOS iOS boot (Rust port of ipatool's SAP engine)"
+build = "build.rs"
+
+[features]
+# debug_info()/binds_debug() dumps of a parsed image (host test offline checks)
+debug = []
+
+[workspace]
+
+[dependencies]
+# hashing / integrity of the pinned Apple assets
+sha2 = "0.10"
+hex = "0.4"
+# Apple plists (XML + binary) for the SAP setup envelope and certificate
+plist = "1"
+# the XAR container (Apple update package) TOC and the cpio payload
+quick-xml = "0.36"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+bzip2-rs = "0.1"
+# small HTTPS client for the SAP setup handshake and the asset fetch (direct
+# rustls: IPv4-preferred connect, no happy-eyeballs dependency)
+rustls = "0.20"
+webpki-roots = "0.21"
+# host-side primitives
+libc = "0.2"
+anyhow = "1"
+url = "2"
+
+[dev-dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"

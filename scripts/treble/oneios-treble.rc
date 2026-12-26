@@ -1,0 +1,82 @@
+# OneiOS Standalone Project Treble init definition (/system/etc/init/oneios-treble.rc).
+# Installed into slot _b's stripped system image by scripts/treble/build-gsi.sh.
+# Keeps adbd available for root debugging, prevents vendor HWC from holding /dev/dri/card0,
+# and launches /system/bin/oneios-treble-init directly over unmodified /vendor Treble HALs.
+
+on post-fs-data
+    mkdir /data/local/tmp/oneios 0755 root root
+    mkdir /data/local/tmp/oneios/logs 0755 root root
+    mkdir /data/local/tmp/oneios/session 0755 root root
+    mkdir /data/local/tmp/oneios/config 0755 root root
+
+on boot
+    setprop ro.oneios.treble.standalone 1
+    setprop persist.sys.usb.config adb
+    setprop service.adb.root 1
+    stop vendor.hwcomposer-2-4
+
+# Start USB ADB (`adb_root`, `adbd`, direct configfs binding) and OneiOS in place of Android's
+# `class main` / `late_start`, after `on zygote-start` (which mounts configfs + USB gadget in
+# vendor init.qcom.usb.rc), `class_start hal`, and `class_start core` have run.
+# Stop `vendor.usbgadget-hal` and use direct `sys.usb.configfs=1` binding because Gadget HAL
+# mode (`sys.usb.configfs=2`) expects `system_server`'s UsbDeviceManager to enable ADB.
+on nonencrypted
+    stop vendor.hwcomposer-2-4
+    stop vendor.usbgadget-hal
+    start adb_root
+    setprop persist.sys.usb.config adb
+    setprop service.adb.root 1
+    setprop sys.usb.configfs 1
+    setprop sys.usb.config none
+    setprop sys.usb.config adb
+    start adbd
+    start oneios_treble
+
+# Once adbd opens /dev/usb-ffs/adb/ep0 and sets sys.usb.ffs.ready=1, bind ffs.adb and UDC
+# directly in configfs so root ADB enumerates over USB with zero Android framework.
+on property:sys.usb.ffs.ready=1 && property:ro.oneios.treble.standalone=1
+    write /config/usb_gadget/g1/idVendor 0x18d1
+    write /config/usb_gadget/g1/idProduct 0x4e11
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "adb"
+    symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
+    symlink /config/usb_gadget/g1/configs/b.1 /config/usb_gadget/g1/os_desc/b.1
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    setprop sys.usb.state adb
+
+# Ensure vendor init.target.rc cannot keep a HWC composer alive on /dev/dri/card0.
+on property:init.svc.vendor.hwcomposer-2-4=running
+    stop vendor.hwcomposer-2-4
+
+on property:init.svc.vendor.hwcomposer-2-4=restarting
+    stop vendor.hwcomposer-2-4
+
+on property:init.svc.vendor.hwcomposer-2-3=running
+    stop vendor.hwcomposer-2-3
+
+on property:init.svc.vendor.hwcomposer-2-3=restarting
+    stop vendor.hwcomposer-2-3
+
+on property:init.svc.vendor.hwcomposer-2-2=running
+    stop vendor.hwcomposer-2-2
+
+on property:init.svc.vendor.hwcomposer-2-2=restarting
+    stop vendor.hwcomposer-2-2
+
+on property:init.svc.vendor.hwcomposer-2-1=running
+    stop vendor.hwcomposer-2-1
+
+on property:init.svc.vendor.hwcomposer-2-1=restarting
+    stop vendor.hwcomposer-2-1
+
+on property:init.svc.vendor.qti.hardware.display.composer=running
+    stop vendor.qti.hardware.display.composer
+
+on property:init.svc.vendor.qti.hardware.display.composer=restarting
+    stop vendor.qti.hardware.display.composer
+
+service oneios_treble /system/bin/sh /system/bin/oneios-treble-init
+    user root
+    group root
+    seclabel u:r:su:s0
+    disabled
+    oneshot

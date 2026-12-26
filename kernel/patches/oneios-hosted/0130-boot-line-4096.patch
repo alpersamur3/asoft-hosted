@@ -1,0 +1,40 @@
+# Hosted boot-args line of 4096 bytes (4x Apple's 1024): BOOT_LINE_LENGTH under XNU_HOSTED in pexpert/arm64/boot.h,
+# so struct boot_args (CommandLine, then bootFlags at 0x1070, memSizeActual at 0x1078; genassym's BA_BOOT_FLAGS),
+# kern.bootargs, stackshot and IONVRAM follow; plus the exported oneios_boot_line_length that xnuhost looks up before
+# it writes boot_args (absent in an older kernel: it keeps the 1024-byte layout). README.md, "0130".
+diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
+--- a/pexpert/arm/pe_bootargs.c
++++ b/pexpert/arm/pe_bootargs.c
+@@ -10,3 +10,12 @@ PE_boot_args(
+ {
+ 	return (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
+ }
++
++#if XNU_HOSTED && defined(__arm64__)
++/*
++ * OneiOS hosted (0130): the command line length of this kernel's boot_args. xnuhost looks this symbol up in the
++ * collection before it places boot_args: present, it writes the 4096-byte layout; absent (an older kernel), the
++ * 1024-byte one. Read by nothing in the kernel itself.
++ */
++__attribute__((used)) const uint32_t oneios_boot_line_length = BOOT_LINE_LENGTH;
++#endif
+diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
+--- a/pexpert/pexpert/arm64/boot.h
++++ b/pexpert/pexpert/arm64/boot.h
+@@ -15,7 +15,16 @@
+ #include <pexpert/arm/consistent_debug.h>
+ #include <pexpert/arm/protos.h>
+ 
++#if defined(XNU_HOSTED) && XNU_HOSTED
++/*
++ * OneiOS hosted (0130): a 4096-byte command line (4x Apple's 1024). xnuhost's loader writes this layout only
++ * when the kernel exports oneios_boot_line_length (pe_bootargs.c); bootFlags and memSizeActual move to 0x1070
++ * and 0x1078, which genassym (BA_BOOT_FLAGS) and every user of struct boot_args pick up from this header.
++ */
++#define BOOT_LINE_LENGTH 4096
++#else
+ #define BOOT_LINE_LENGTH 1024
++#endif
+ 
+ /*
+  * Video information..

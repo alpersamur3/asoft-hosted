@@ -1,0 +1,23 @@
+[package]
+name = "oneios-imagebuild"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# `oneios-tool image build` and `serve`'s `make-image`: scripts/image/build.sh's steps in one process (the image
+# tool's commands and `prelink build`, called in the process; nothing started).
+[dependencies]
+libc.workspace = true
+rayon.workspace = true
+oneios-common.workspace = true
+oneios-image.workspace = true
+oneios-corefp.workspace = true
+oneios-sapd.workspace = true
+oneios-prelink.workspace = true
+oneios-tweaks.workspace = true
+# the Galaxy A56's boot addon (a56gpu.rs: `ios gpuaddon`'s packing, the bundles' CDHashes)
+oneios-ios.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+oneios-testkit.workspace = true

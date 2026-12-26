@@ -1,0 +1,336 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -100,6 +100,10 @@
+ #include <sys/uio_internal.h>
+ #include <sys/acct.h>
+ #include <sys/exec.h>
++#if XNU_HOSTED
++#include <sys/fcntl.h>
++#include <sys/stdio.h> /* RENAME_EXCL */
++#endif
+ #include <sys/kdebug.h>
+ #include <sys/signal.h>
+ #include <sys/aio_kern.h>
+@@ -9973,6 +9977,19 @@
+ 	}
+ }
+ #endif /* XNU_HOSTED */
++#if XNU_HOSTED
++#define ONEIOS_APP_STAGE_UPGRADE 1
++#define ONEIOS_APP_STAGE_RESTORE 2
++
++static uint32_t
++oneios_app_stage_request(void)
++{
++	uint32_t request = 0;
++	(void)PE_parse_boot_argn("oneios-app-stage", &request, sizeof(request));
++	return request;
++}
++#endif
++
+ static void
+ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ {
+@@ -9990,10 +10007,20 @@
+ 	 * Status: removed * 1000 + data containers looked at. */
+ 	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
+ 		                              "/private/var/containers/Data/System"};
++#if XNU_HOSTED
++	const bool rebuild = oneios_app_stage_request() == ONEIOS_APP_STAGE_RESTORE;
++	if (rebuild) {
++		extern volatile int native_staged_union_stage;
++		if (native_staged_union_stage != 5) {
++			printf("oneios-apps: registration rebuild skipped: /Applications is missing staged apps\n");
++			return;
++		}
++	}
++#endif
+ 	static const char prefix[] = "com.apple.LaunchServices-";
+ 	vfs_context_t ctx = vfs_context_current();
+ 	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
+-	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
++	char (*files)[64] = kalloc_data(16 * 64, Z_WAITOK);
+ 	char *path = kalloc_data(256, Z_WAITOK);
+ 	int removed = 0, looked = 0;
+ 	if (!containers || !files || !path) {
+@@ -10016,6 +10043,13 @@
+ 			/* 0043: the container's database is kept when its largest file names every app of /Applications. */
+ 			uint32_t keep_mode = 2;
+ 			(void)PE_parse_boot_argn("oneios-ls-keep", &keep_mode, sizeof(keep_mode));
++			if (rebuild) {
++				/* The system content has its own cache, separate from the per-user cache. */
++				unsigned system = 0;
++				(void)native_ls_store_names(path, "SystemDataOnly-com.apple.LaunchServices-", files + n, 8, &system);
++				n += system;
++				keep_mode = 0;
++			}
+ 			bool keep = keep_mode == 1;
+ 			if (n != 0 && keep_mode != 0) {
+ 				off_t largest = -1, size = -1;
+@@ -10054,6 +10088,14 @@
+ 			}
+ #endif
+ 			for (unsigned j = 0; j < n; ++j) {
++#if XNU_HOSTED
++				if (rebuild) {
++					size_t length = strlen(files[j]);
++					if (length < 8 || strcmp(files[j] + length - 8, ".csstore")) {
++						continue;
++					}
++				}
++#endif
+ 				snprintf(path, 256, "%s/%s/Library/Caches/%s", parents[k], containers[i], files[j]);
+ 				struct unlink_args request = {.path = scratch + 0xc00};
+ 				int32_t result = 0;
+@@ -10064,12 +10106,17 @@
+ 		}
+ 	}
+ 	native_ls_store_status = removed * 1000 + looked;
++#if XNU_HOSTED
++	if (rebuild) {
++		printf("oneios-apps: registration rebuild removed %d LaunchServices caches\n", removed);
++	}
++#endif
+ done:
+ 	if (containers) {
+ 		kfree_data(containers, 128 * 64);
+ 	}
+ 	if (files) {
+-		kfree_data(files, 8 * 64);
++		kfree_data(files, 16 * 64);
+ 	}
+ 	if (path) {
+ 		kfree_data(path, 256);
+@@ -11340,20 +11387,168 @@
+ 		kfree_data(pending.pool, NATIVE_STAGED_APPS_POOL);
+ 	}
+ }
++static const char native_staged_apps_destination[] = "/private/var/staged_system_apps";
++
++#if XNU_HOSTED
++/* The source and version come from this boot's OS. Only the same version may resume an interrupted copy. */
++static int
++oneios_staged_apps_version(char version[17], vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int error = vnode_lookup("/System/Library/CoreServices/SystemVersion.plist", VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	off_t size = 0;
++	error = vnode_size(vp, &size, ctx);
++	if (!error && (vnode_vtype(vp) != VREG || size < 1 || size > 4096)) {
++		error = EINVAL;
++	}
++	uint8_t *data = error ? NULL : kalloc_data((size_t)size, Z_WAITOK);
++	if (!error && !data) {
++		error = ENOMEM;
++	}
++	if (!error) {
++		int resid = 0;
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)data, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!error && resid) {
++			error = EIO;
++		}
++	}
++	vnode_put(vp);
++	if (!error) {
++		SHA256_CTX digest;
++		uint8_t hash[32];
++		SHA256_Init(&digest);
++		SHA256_Update(&digest, data, (size_t)size);
++		SHA256_Final(hash, &digest);
++		snprintf(version, 17, "%02x%02x%02x%02x%02x%02x%02x%02x",
++		    hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]);
++	}
++	if (data) {
++		kfree_data(data, (size_t)size);
++	}
++	return error;
++}
++
++/* The unpublished app tree is mobile-owned, so keep it inside a private root-owned directory. */
++static int
++oneios_staged_apps_workdir(proc_t p, user_addr_t scratch, const char *work, vfs_context_t ctx)
++{
++	struct mkdir_args request = {.path = scratch + 0xa00, .mode = 0700};
++	int32_t result = 0;
++	int error = copyout(work, request.path, strlen(work) + 1);
++	if (!error) {
++		error = mkdir(p, &request, &result);
++	}
++	if (error && error != EEXIST) {
++		return error;
++	}
++	vnode_t vp = NULLVP;
++	error = vnode_lookup(work, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_mode);
++	error = vnode_getattr(vp, &va, ctx);
++	if (!error && (vnode_vtype(vp) != VDIR || !VATTR_IS_SUPPORTED(&va, va_uid) || va.va_uid != 0 ||
++	    !VATTR_IS_SUPPORTED(&va, va_mode) || (va.va_mode & 0777) != 0700)) {
++		error = EPERM;
++	}
++	vnode_put(vp);
++	return error;
++}
++
++static int
++oneios_staged_apps_publish(proc_t p, user_addr_t scratch, const char *workdir, const char *work)
++{
++	/* Publish the complete tree in one rename. The destination may belong to Apple's installer. */
++	struct renameatx_np_args args = {
++		.fromfd = AT_FDCWD, .from = scratch + 0xa00,
++		.tofd = AT_FDCWD, .to = scratch + 0xc00,
++		.flags = RENAME_EXCL,
++	};
++	int32_t result = 0;
++	int error = copyout(work, args.from, strlen(work) + 1);
++	if (!error) {
++		error = copyout(native_staged_apps_destination, args.to, sizeof(native_staged_apps_destination));
++	}
++	if (!error) {
++		error = renameatx_np(p, &args, &result);
++	}
++	if (!error) {
++		struct rmdir_args remove = {.path = scratch + 0xa00};
++		if (!copyout(workdir, remove.path, strlen(workdir) + 1)) {
++			(void)rmdir(p, &remove, &result);
++		}
++	}
++	return error;
++}
++#endif
++
+ static void
+ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+ {
+ 	uint32_t enabled = 0;
+-	if (!PE_parse_boot_argn("sheng-staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
++	const bool legacy = PE_parse_boot_argn("sheng-staged-apps", &enabled, sizeof(enabled)) && enabled == 1;
++#if XNU_HOSTED
++	const bool upgrade = oneios_app_stage_request() == ONEIOS_APP_STAGE_UPGRADE;
++	if (!legacy && !upgrade) {
+ 		return;
+ 	}
++#else
++	if (!legacy) {
++		return;
++	}
++#endif
+ 	vfs_context_t ctx = vfs_context_current();
+ 	vnode_t vp = NULLVP, covered = data_mount->mnt_vnodecovered;
+-	if (!vnode_lookup(native_staged_apps_marker, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++	const char *marker_path = native_staged_apps_marker;
++	const char *destination = native_staged_apps_destination;
++#if XNU_HOSTED
++	char marker[80], workdir[80], work[96];
++	if (upgrade) {
++		char version[17];
++		int error = oneios_staged_apps_version(version, ctx);
++		if (error) {
++			printf("oneios-apps: cannot identify the OS for upgrade staging (%d)\n", error);
++			return;
++		}
++		snprintf(marker, sizeof(marker), "/private/var/db/.oneios-staged-apps-%s", version);
++		snprintf(workdir, sizeof(workdir), "/private/var/db/.oneios-staged-apps-%s.pending", version);
++		snprintf(work, sizeof(work), "%s/apps", workdir);
++		marker_path = marker;
++		destination = work;
++	}
++#endif
++	int marker_error = vnode_lookup(marker_path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (!marker_error) {
+ 		vnode_put(vp);
+ 		native_staged_apps_stage = 3;
++#if XNU_HOSTED
++		if (upgrade) {
++			printf("oneios-apps: upgrade staging already published for this OS\n");
++		}
++#endif
+ 		return;
+ 	}
++#if XNU_HOSTED
++	if (upgrade) {
++		int present = vnode_lookup(native_staged_apps_destination, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++		if (marker_error != ENOENT || present != ENOENT) {
++			if (!present) {
++				vnode_put(vp);
++			}
++			printf("oneios-apps: upgrade staging left the existing installer state in place (marker %d, tree %d)\n",
++			    marker_error, present);
++			return;
++		}
++	}
++#endif
+ 	int error = covered ? vnode_getwithref(covered) : ENOENT;
+ 	if (!error) {
+ 		error = vnode_lookupat("staged_system_apps", VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &vp, ctx, covered);
+@@ -11366,6 +11561,11 @@
+ 	if (error) {
+ 		native_staged_apps_error = error;
+ 		native_staged_apps_stage = -1;
++#if XNU_HOSTED
++		if (upgrade) {
++			printf("oneios-apps: upgrade staging cannot read the OS app tree (%d)\n", error);
++		}
++#endif
+ 		return;
+ 	}
+ 	const uint32_t chunk = 1024 * 1024;
+@@ -11373,16 +11573,31 @@
+ 	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
+ 	if (buffer && path) {
+ 		native_staged_apps_stage = 1;
+-		strlcpy(path, "/private/var/staged_system_apps", MAXPATHLEN);
+-		error = native_staged_apps_mkdir(p, scratch, path);
++		strlcpy(path, destination, MAXPATHLEN);
++#if XNU_HOSTED
++		if (upgrade) {
++			error = oneios_staged_apps_workdir(p, scratch, workdir, ctx);
++		}
++#endif
++		if (!error) {
++			error = native_staged_apps_mkdir(p, scratch, path);
++		}
+ 		if (error) {
+ 			native_staged_apps_fail(error);
+ 		} else {
+ 			native_staged_apps_walk(p, scratch, vp, path, MAXPATHLEN, buffer, chunk, ctx);
+ 		}
++#if XNU_HOSTED
++		if (upgrade && !native_staged_apps_failed) {
++			error = oneios_staged_apps_publish(p, scratch, workdir, destination);
++			if (error) {
++				native_staged_apps_fail(error);
++			}
++		}
++#endif
+ 		if (!native_staged_apps_failed) {
+ 			vnode_t marker = NULLVP;
+-			error = vnode_open(native_staged_apps_marker, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &marker, ctx);
++			error = vnode_open(marker_path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &marker, ctx);
+ 			if (!error) {
+ 				error = vnode_close(marker, FWRITE, ctx);
+ 			}
+@@ -11401,6 +11616,13 @@
+ 	if (path) {
+ 		kfree_data(path, MAXPATHLEN);
+ 	}
++#if XNU_HOSTED
++	if (upgrade) {
++		printf("oneios-apps: upgrade staging: stage %d, %d files, %d MiB, %d failures (last %d)\n",
++		    native_staged_apps_stage, native_staged_apps_files, native_staged_apps_mib,
++		    native_staged_apps_failed, native_staged_apps_error);
++	}
++#endif
+ 	vnode_put(vp);
+ }
+
