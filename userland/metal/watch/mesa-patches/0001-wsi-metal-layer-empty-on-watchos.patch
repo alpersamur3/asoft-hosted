@@ -1,0 +1,58 @@
+Stub the Vulkan WSI's Metal layer on watchOS
+
+QuartzCore marks CAMetalLayer and CAEDRMetadata unavailable for watchOS (the 24S118 cache has
+no CAEDRMetadata class at all, a strong import of which stops libvulkan_freedreno.dylib from
+loading). The plug-in does not present through this WSI: this build lists neither VK_KHR_surface
+nor VK_KHR_swapchain and the frontend scans out by itself. Every entry point is empty where
+TARGET_OS_WATCH.
+
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -7,6 +7,40 @@
+ #include <TargetConditionals.h>
+ #include "wsi_common_metal_layer.h"
+ 
++#if TARGET_OS_WATCH
++/* watchOS: QuartzCore marks CAMetalLayer and CAEDRMetadata unavailable (and the 24S118 cache has no
++ * CAEDRMetadata). The plug-in's Turnip does not present through this WSI (no VK_KHR_surface or
++ * VK_KHR_swapchain on this build; the frontend scans out by itself), so every entry point is empty. */
++void wsi_metal_layer_size(const CAMetalLayer *metal_layer, uint32_t *width, uint32_t *height)
++{ (void)metal_layer; *width = 0; *height = 0; }
++void wsi_metal_layer_set_immediate(const CAMetalLayer *metal_layer, bool enable_immediate)
++{ (void)metal_layer; (void)enable_immediate; }
++VkResult wsi_metal_layer_configure(const CAMetalLayer *metal_layer, uint32_t width, uint32_t height,
++   uint32_t image_count, VkFormat format, VkColorSpaceKHR color_space, bool enable_opaque,
++   bool enable_immediate, bool framebuffer_only)
++{ (void)metal_layer; (void)width; (void)height; (void)image_count; (void)format; (void)color_space;
++  (void)enable_opaque; (void)enable_immediate; (void)framebuffer_only; return VK_ERROR_SURFACE_LOST_KHR; }
++void wsi_metal_layer_set_hdr_metadata(const CAMetalLayer *metal_layer, const VkHdrMetadataEXT *metadata)
++{ (void)metal_layer; (void)metadata; }
++CAMetalDrawable *wsi_metal_layer_acquire_drawable(const CAMetalLayer *metal_layer)
++{ (void)metal_layer; return NULL; }
++void wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr) { (void)drawable_ptr; }
++void wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
++   void (*presented_handler)(void *, uint64_t), void *present_info_ptr, uint64_t present_id)
++{ (void)drawable_ptr; (void)presented_handler; (void)present_info_ptr; (void)present_id; }
++struct wsi_metal_layer_blit_context *wsi_create_metal_layer_blit_context()
++{ return NULL; }
++void wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *context) { (void)context; }
++void wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
++   CAMetalDrawable **drawable_ptr, void *buffer, uint32_t width, uint32_t height, uint32_t row_pitch)
++{ (void)context; (void)drawable_ptr; (void)buffer; (void)width; (void)height; (void)row_pitch; }
++void wsi_metal_layer_present(CAMetalDrawable **drawable_ptr) { (void)drawable_ptr; }
++void wsi_metal_layer_make_queue_resident(const CAMetalLayer *metal_layer, void *mtl4_command_queue)
++{ (void)metal_layer; (void)mtl4_command_queue; }
++void wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer, void *mtl4_command_queue)
++{ (void)metal_layer; (void)mtl4_command_queue; }
++#else
++
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
+ 
+@@ -398,3 +432,5 @@
+    }
+ #endif
+ }
++
++#endif /* TARGET_OS_WATCH */

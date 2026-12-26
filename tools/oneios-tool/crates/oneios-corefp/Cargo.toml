@@ -1,0 +1,17 @@
+[package]
+name = "oneios-corefp"
+description = "Apple's libCoreFP.so (Apple Music for Android) on Linux: unpack, deps, run (load + JNI_OnLoad under qemu-aarch64)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+oneios-common.workspace = true
+ureq = "2"
+regex = "1"
+apk-info-zip = "1.1"
+
+[dev-dependencies]
+crc32fast = "1"

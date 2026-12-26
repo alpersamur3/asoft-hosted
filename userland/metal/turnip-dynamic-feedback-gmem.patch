@@ -1,0 +1,118 @@
+# Fix Turnip dynamic rendering + dynamic attachment feedback loop hazards on Adreno 7xx+
+# (`has_coherent_ubwc_flag_caches == true`):
+#
+# 1. `tu_renderpass_begin()` (UniXNU/UniXNU PR #332): `tu_cmd_render` resets
+#    `cmd->state.rp.disable_gmem` at renderpass end while
+#    `cmd->vk.dynamic_graphics_state.feedback_loops` persists across renderpasses in the
+#    same command buffer. When a feedback-loop renderpass splits (e.g. for cross-pixel
+#    sampling), Pass 2 would otherwise run in GMEM (`disable_gmem == false`) while
+#    sampling SYSMEM across the Adreno 750 vertical tile seam (~y=1536). Re-dirty
+#    `MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE` at `tu_renderpass_begin()` whenever
+#    `feedback_loops` is non-zero.
+#
+# 2. `tu_flush_dynamic_input_attachments()` / `tu6_draw_common()`: classic `VkRenderPass`
+#    sets `subpass->feedback_invalidate = true` so `TU_CMD_FLAG_CACHE_INVALIDATE |
+#    TU_CMD_FLAG_BLIT_CACHE_CLEAN | TU_CMD_FLAG_WAIT_FOR_IDLE` flushes 2D-blit `LOAD_OP_CLEAR`
+#    writes before feedback-loop reads. Dynamic rendering (`tu_setup_dynamic_render_pass`)
+#    clears `feedback_invalidate = false` and only flushed for `dynamic_input_attachments_used`,
+#    missing dynamic `feedback_loops != 0` draws. Flush once per dynamic renderpass
+#    (`!cmd->state.blit_cache_cleaned`) whenever `feedback_loops != 0` too.
+#
+# 3. `tu6_draw_common()` early exit + GMEM disable: on A750 (`freedreno_devices.py:817`),
+#    `has_coherent_ubwc_flag_caches == true` causes `tu_emit_draw_state()` to skip
+#    `TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM` (`tu_pipeline.cc:4325`), so
+#    `vkCmdSetAttachmentFeedbackLoopEnableEXT(COLOR)` marks
+#    `MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE` in
+#    `cmd->vk.dynamic_graphics_state.dirty` without setting `dynamic_draw_state_dirty` or
+#    `cmd->state.dirty`. When a subsequent draw reuses the pipeline, vertex buffers, and
+#    push constants (elided by rt 0024 `push_draw`), `tu6_draw_common()` returned early
+#    BEFORE updating LRZ, setting `cmd->state.rp.disable_gmem = true`, or clearing
+#    `cmd->vk.dynamic_graphics_state.dirty`. Guard the early exit with
+#    `BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty)` and disable GMEM whenever
+#    `feedback_loops && !cmd->state.rp.disable_gmem` regardless of the dirty bit.
+#
+# 4. `tu_CmdEndRendering2EXT()`: classic `tu_CmdEndRenderPass2` propagates
+#    `cmd_buffer->state.cache.pending_flush_bits |= cmd_buffer->state.renderpass_cache.pending_flush_bits`
+#    after `tu_cmd_render()` so deferred cache cleans/invalidates accumulated inside the
+#    render pass survive into subsequent transfers (`vkCmdCopyImageToBuffer` scanout) and
+#    passes. `tu_CmdEndRendering2EXT` omitted this line before `tu_reset_render_pass()`,
+#    dropping pending renderpass flushes on dynamic rendering (`metal2vulkan-rt`).
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -3145,6 +3145,10 @@ tu_renderpass_begin(struct tu_cmd_buffer *cmd)
+     */
+    BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
+               MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX);
++   if (cmd->vk.dynamic_graphics_state.feedback_loops) {
++      BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
++                 MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE);
++   }
+ 
+    cmd->state.fdm_enabled = cmd->state.pass->has_fdm;
+ 
+@@ -8431,7 +8435,8 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
+ {
+    struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+ 
+-   if (!fs->fs.dynamic_input_attachments_used)
++   if ((!fs || !fs->fs.dynamic_input_attachments_used) &&
++       !cmd->vk.dynamic_graphics_state.feedback_loops)
+       return;
+ 
+    /* Input attachments may read data from a load op, so we have to invalidate
+@@ -8500,7 +8505,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable)
+       rp->drawcall_bandwidth_per_sample_sum += stencil_bandwidth * 2;
+ 
+-   if (cmd->state.dirty & TU_CMD_DIRTY_FS)
++   if ((cmd->state.dirty & TU_CMD_DIRTY_FS) ||
++       cmd->vk.dynamic_graphics_state.feedback_loops)
+       tu_flush_dynamic_input_attachments(cmd);
+ 
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+@@ -8542,7 +8548,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+ 
+    /* Early exit if there is nothing to emit, saves CPU cycles */
+    uint32_t dirty = cmd->state.dirty;
+-   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS))
++   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS) &&
++       BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty))
+       return VK_SUCCESS;
+ 
+    struct tu_tess_params *tess_params = &cmd->state.tess_params;
+@@ -8621,17 +8628,14 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
+    }
+ 
+-   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE)) {
+-      if (cmd->vk.dynamic_graphics_state.feedback_loops &&
+-          !cmd->state.rp.disable_gmem) {
+-         perf_debug(
+-            cmd->device,
+-            "Disabling gmem due to VK_EXT_attachment_feedback_loop_layout");
+-         cmd->state.rp.disable_gmem = true;
+-         cmd->state.rp.gmem_disable_reason =
+-            "MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE";
+-      }
++   if (cmd->vk.dynamic_graphics_state.feedback_loops &&
++       !cmd->state.rp.disable_gmem) {
++      perf_debug(
++         cmd->device,
++         "Disabling gmem due to VK_EXT_attachment_feedback_loop_layout");
++      cmd->state.rp.disable_gmem = true;
++      cmd->state.rp.gmem_disable_reason =
++         "MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE";
+    }
+ 
+    if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
+@@ -9944,6 +9948,8 @@ tu_CmdEndRendering2EXT(VkCommandBuffer commandBuffer,
+          tu_disable_draw_states(cmd_buffer, &cmd_buffer->cs);
+       } else {
+          TU_CALLX(cmd_buffer->device, tu_cmd_render)(cmd_buffer, fdm_offsets);
++         cmd_buffer->state.cache.pending_flush_bits |=
++            cmd_buffer->state.renderpass_cache.pending_flush_bits;
+       }
+ 
+       tu_reset_render_pass(cmd_buffer);

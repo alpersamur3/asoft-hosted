@@ -1,0 +1,266 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -400,6 +400,9 @@ static int execargs_alloc(struct image_params *imgp);
+ static int execargs_free(struct image_params *imgp);
+ static int exec_check_permissions(struct image_params *imgp);
+ static int exec_extract_strings(struct image_params *imgp);
++#if XNU_HOSTED
++static int oneios_sapd_inject_target(struct image_params *imgp);
++#endif
+ static int exec_add_apple_strings(struct image_params *imgp, const load_result_t *load_result, task_t task);
+ static int exec_handle_sugid(struct image_params *imgp);
+ static int sugid_scripts = 0;
+@@ -2202,6 +2205,24 @@ grade:
+ 		}
+ 	}
+ 
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0124): the sapd Mescal hook, FairPlay companion, and opt-in Apple ID /
++	 * activation / location compat shims are loaded through DYLD_INSERT_LIBRARIES (added in
++	 * exec_extract_strings below). dyld honours an inserted library only for a debuggable
++	 * (get-task-allow) main executable; Apple's daemons and system apps are platform binaries
++	 * and dyld would prune the variable for them. For exactly the gated target list, mark the
++	 * image get-task-allow and clear CS_RESTRICT so dyld loads the hook. Signature checks are
++	 * untouched; this is a deliberate, named relaxation for a personal guest (same footing as
++	 * 0032/0047), scoped to those targets and inert when disabled or absent. The gate (boot-arg
++	 * + marker/dylib lookup) is evaluated inside oneios_sapd_inject_target before any field read.
++	 */
++	if (oneios_sapd_inject_target(imgp)) {
++		imgp->ip_csflags |= CS_GET_TASK_ALLOW;
++		imgp->ip_csflags &= ~CS_RESTRICT;
++	}
++#endif /* XNU_HOSTED */
++
+ #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
+ 	if ((imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E &&
+ 	    imgp->ip_origcputype == CPU_TYPE_ARM64 &&
+@@ -6876,6 +6897,195 @@ oneios_malloc_reclaim_env_add(struct image_params *imgp, int ptr_size)
+ }
+ #endif /* XNU_HOSTED */
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0124): load the storefront-signing (sapd) Mescal hook into the store/AMS/Weather/media
++ * daemons and apps, the FairPlay companion into fairplayd.H2, and (by default, unless
++ * oneios-appleid-compat=0 is set) the Apple ID / activation / location compat shims into akd, adid, accountsd, appstored, itunesstored,
++ * amsaccountsd, AppStore, mobileactivationd, and locationd without rewriting Apple's OS image or launchd
++ * cache (docs/sapd.md). All dylibs are staged into the addon's addons/ directory so hosted 0031
++ * union-mounts them at /System/Library/Extensions/, where Apple's Sandbox and System Policy permit
++ * file-read-* and file-map-executable for every sandboxed daemon and app.
++ * The Mescal list mirrors hakios's proven AMS/store/weather/media set plus oneios-sapd's DEFAULT_PROCS
++ * (excluding locationd, which deadlocks on libhakios-mescal.dylib's constructor).
++ */
++static const char * const oneios_sapd_inject_daemons[] = {
++	"appstored", "amsaccountsd", "accountsd", "itunesstored",
++	"itunescloudd", "jetpackassetd", "weatherd", "weatherservicesd",
++	"com.apple.weatherkit.authservice",
++	"storekitd", "storekitagent", "gamed", "musicd", "videosubscriptionsd",
++	"bookassetd", "bookdatastored", "promotedcontentd", "sportsd",
++	"watchlistd", "newsd", "networkserviceproxy",
++	"AppStore", "MobileStore", "Music", "Books", "News", "Podcasts",
++	"Weather", "WeatherWidget",
++};
++#define ONEIOS_INJECT_MESCAL      (1 << 0)
++#define ONEIOS_INJECT_FAIRPLAY    (1 << 1)
++#define ONEIOS_INJECT_APPLEID     (1 << 2)
++#define ONEIOS_INJECT_ACTIVATION  (1 << 3)
++#define ONEIOS_INJECT_LOCATION    (1 << 4)
++
++#define ONEIOS_SAPD_INJECT_ENV \
++	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib"
++#define ONEIOS_FAIRPLAY_INJECT_ENV \
++	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-fairplay.dylib"
++#define ONEIOS_APPLEID_INJECT_ENV \
++	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-appleid.dylib"
++#define ONEIOS_MESCAL_APPLEID_INJECT_ENV \
++	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib"
++#define ONEIOS_ACTIVATION_INJECT_ENV \
++	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-activation.dylib"
++#define ONEIOS_LOCATION_INJECT_ENV \
++	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-location.dylib"
++#define ONEIOS_SAPD_ENABLED_MARKER "/private/var/oneios/enabled/sapd"
++#define ONEIOS_APPLEID_DYLIB_PATH "/System/Library/Extensions/liboneios-appleid.dylib"
++#define ONEIOS_ACTIVATION_DYLIB_PATH "/System/Library/Extensions/liboneios-activation.dylib"
++#define ONEIOS_LOCATION_DYLIB_PATH "/System/Library/Extensions/liboneios-location.dylib"
++
++/* Kill-switch: oneios-sapd-inject=0 turns the sapd Mescal/FairPlay hook off; default on, gated by the marker below. */
++static TUNABLE(int, oneios_sapd_inject, "oneios-sapd-inject", 1);
++/* Kill-switch: oneios-appleid-compat=0 turns liboneios-{appleid,activation,location}.dylib injection off; default on, gated by each dylib's presence under /System/Library/Extensions/. */
++static TUNABLE(int, oneios_appleid_compat, "oneios-appleid-compat", 1);
++
++/* The exec's executable leaf name, read from the saved executable_path. NULL-safe. */
++static const char *
++oneios_exec_leaf(struct image_params *imgp)
++{
++	if (imgp->ip_strings == NULL) {
++		return NULL;
++	}
++	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	const char *leaf = path;
++	for (const char *c = path; *c != '\0'; ++c) {
++		if (*c == '/') {
++			leaf = c + 1;
++		}
++	}
++	return leaf;
++}
++
++/* oneios_sapd_inject_classify_begin */
++static int
++oneios_sapd_inject_classify(const char *leaf, int sapd_on, int compat_on)
++{
++	int mask = 0;
++	if (leaf == NULL) {
++		return 0;
++	}
++	if (sapd_on) {
++		if (strcmp(leaf, "fairplayd.H2") == 0) {
++			mask |= ONEIOS_INJECT_FAIRPLAY;
++		} else {
++			for (size_t i = 0; i < sizeof(oneios_sapd_inject_daemons) / sizeof(oneios_sapd_inject_daemons[0]); ++i) {
++				if (strcmp(leaf, oneios_sapd_inject_daemons[i]) == 0) {
++					mask |= ONEIOS_INJECT_MESCAL;
++					break;
++				}
++			}
++		}
++	}
++	if (compat_on) {
++		if (strcmp(leaf, "akd") == 0 || strcmp(leaf, "adid") == 0 || strcmp(leaf, "accountsd") == 0 ||
++		    strcmp(leaf, "appstored") == 0 || strcmp(leaf, "itunesstored") == 0 ||
++		    strcmp(leaf, "amsaccountsd") == 0 || strcmp(leaf, "AppStore") == 0) {
++			mask |= ONEIOS_INJECT_APPLEID;
++		} else if (strcmp(leaf, "mobileactivationd") == 0) {
++			mask |= ONEIOS_INJECT_ACTIVATION;
++		} else if (strcmp(leaf, "locationd") == 0) {
++			mask |= ONEIOS_INJECT_LOCATION;
++		}
++	}
++	return mask;
++}
++
++static const char *
++oneios_sapd_inject_env(int mask)
++{
++	if (mask == ONEIOS_INJECT_FAIRPLAY) {
++		return ONEIOS_FAIRPLAY_INJECT_ENV;
++	}
++	if (mask == (ONEIOS_INJECT_MESCAL | ONEIOS_INJECT_APPLEID)) {
++		return ONEIOS_MESCAL_APPLEID_INJECT_ENV;
++	}
++	if (mask == ONEIOS_INJECT_MESCAL) {
++		return ONEIOS_SAPD_INJECT_ENV;
++	}
++	if (mask == ONEIOS_INJECT_APPLEID) {
++		return ONEIOS_APPLEID_INJECT_ENV;
++	}
++	if (mask == ONEIOS_INJECT_ACTIVATION) {
++		return ONEIOS_ACTIVATION_INJECT_ENV;
++	}
++	if (mask == ONEIOS_INJECT_LOCATION) {
++		return ONEIOS_LOCATION_INJECT_ENV;
++	}
++	return NULL;
++}
++/* oneios_sapd_inject_classify_end */
++
++static int
++oneios_path_present(const char *path, int *cached)
++{
++	if (*cached) {
++		return 1;
++	}
++	vnode_t vp = NULLVP;
++	int error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
++	if (error) {
++		return 0;
++	}
++	vnode_put(vp);
++	*cached = 1;
++	return 1;
++}
++
++/*
++ * Returns a bitmask of ONEIOS_INJECT_* libraries for this exec (0 when not targeted or disabled).
++ * Both boot-arg gates are checked first, before any image field is read. Only an exec whose leaf
++ * matches a target list costs a one-time vnode lookup, and each presence result is cached only
++ * when confirmed present, so an early exec before 0121/0031's mounts are up cannot latch injection
++ * off for the rest of the boot.
++ */
++static int
++oneios_sapd_inject_target(struct image_params *imgp)
++{
++	static int marker_present = 0; /* 0: not yet confirmed; 1: confirmed present (cached) */
++	static int appleid_present = 0;
++	static int activation_present = 0;
++	static int location_present = 0;
++	if (oneios_sapd_inject == 0) {
++		if (oneios_appleid_compat == 0) {
++			return 0;
++		}
++	}
++	const char *leaf = oneios_exec_leaf(imgp);
++	if (leaf == NULL) {
++		return 0;
++	}
++	int mask = oneios_sapd_inject_classify(leaf, oneios_sapd_inject != 0, oneios_appleid_compat != 0);
++	if (mask == 0) {
++		return 0;
++	}
++	if ((mask & (ONEIOS_INJECT_MESCAL | ONEIOS_INJECT_FAIRPLAY)) &&
++	    !oneios_path_present(ONEIOS_SAPD_ENABLED_MARKER, &marker_present)) {
++		mask &= ~(ONEIOS_INJECT_MESCAL | ONEIOS_INJECT_FAIRPLAY);
++	}
++	if ((mask & ONEIOS_INJECT_APPLEID) &&
++	    !oneios_path_present(ONEIOS_APPLEID_DYLIB_PATH, &appleid_present)) {
++		mask &= ~ONEIOS_INJECT_APPLEID;
++	}
++	if ((mask & ONEIOS_INJECT_ACTIVATION) &&
++	    !oneios_path_present(ONEIOS_ACTIVATION_DYLIB_PATH, &activation_present)) {
++		mask &= ~ONEIOS_INJECT_ACTIVATION;
++	}
++	if ((mask & ONEIOS_INJECT_LOCATION) &&
++	    !oneios_path_present(ONEIOS_LOCATION_DYLIB_PATH, &location_present)) {
++		mask &= ~ONEIOS_INJECT_LOCATION;
++	}
++	return mask;
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  * exec_extract_strings
+  *
+@@ -7086,6 +7296,31 @@ exec_extract_strings(struct image_params *imgp)
+ 	}
+ #endif
+ 
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0124): add DYLD_INSERT_LIBRARIES for gated sapd (Mescal/FairPlay) and opt-in
++	 * Apple ID / activation / location compat targets without rewriting Apple's OS image
++	 * (docs/sapd.md). It is appended as an ordinary env string, inside the env region and before
++	 * the envv[] NULL, exactly like the loop above; the gate (boot-arg + marker/dylib presence) is
++	 * evaluated before this edit. The printf is a lasting xnuhost.log proof.
++	 */
++	int sapd_mask = oneios_sapd_inject_target(imgp);
++	const char *env = sapd_mask ? oneios_sapd_inject_env(sapd_mask) : NULL;
++	if (env != NULL) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++		printf("OneiOS sapd-inject: %s gets %s\n", oneios_exec_leaf(imgp), env);
++	}
++#endif /* XNU_HOSTED */
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;

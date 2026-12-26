@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OneiOS Safari audio control</title>
+<h1>Safari background-audio control</h1>
+<p>Use the phone speaker. Tap Play, then try Home and Lock separately. Listen for the quiet tone. This page does not prevent sleep, fetch media, or request audio focus.</p>
+<audio controls preload="metadata"></audio>
+<p><button type="button" id="mark">Log a marker</button></p>
+<pre id="events" aria-live="off"></pre>
+<script>
+"use strict";
+const audio = document.querySelector("audio");
+const events = document.getElementById("events");
+function log(event) {
+    const row = [new Date().toISOString(), event, document.visibilityState,
+        audio.paused ? "paused" : "playing", audio.currentTime.toFixed(3) + "s"];
+    events.textContent += row.join(" | ") + "\n";
+}
+const rate = 12000;
+const samples = rate * 120;
+const waveform = new ArrayBuffer(44 + samples * 2);
+const header = new DataView(waveform);
+function ascii(offset, text) {
+    for (let i = 0; i < text.length; ++i) header.setUint8(offset + i, text.charCodeAt(i));
+}
+ascii(0, "RIFF"); header.setUint32(4, waveform.byteLength - 8, true);
+ascii(8, "WAVE"); ascii(12, "fmt "); header.setUint32(16, 16, true);
+header.setUint16(20, 1, true); header.setUint16(22, 1, true);
+header.setUint32(24, rate, true); header.setUint32(28, rate * 2, true);
+header.setUint16(32, 2, true); header.setUint16(34, 16, true);
+ascii(36, "data"); header.setUint32(40, samples * 2, true);
+for (let i = 0; i < samples; ++i) {
+    const t = i / rate;
+    header.setInt16(44 + 2 * i, 1600 * Math.sin(2 * Math.PI * 440 * t) *
+        (0.65 + 0.35 * Math.cos(2 * Math.PI * t)), true);
+}
+for (const name of ["playing", "pause", "waiting", "stalled", "seeking", "ended", "error"]) {
+    audio.addEventListener(name, () => log(name));
+}
+document.addEventListener("visibilitychange", () => log("visibilitychange"));
+document.getElementById("mark").addEventListener("click", () => log("marker"));
+audio.src = URL.createObjectURL(new Blob([waveform], { type: "audio/wav" }));
+</script>
+</html>

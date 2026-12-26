@@ -1,0 +1,587 @@
+// A made-up source for the edit list "audio": every anchor once, between lines of its own.
+// (before anchor 0)
+extern kmod_info_t g_kernel_kmod_info;
+// OneiOS (build-oneios-audio.py): the UIDs and the speaker's output latency, from boot arguments at attach.
+#include <pexpert/pexpert.h>
+static uint32_t oneios_output_latency = 720;
+static char oneios_out_uid[32] = "Speaker", oneios_in_uid[32] = "Mic";
+// OneiOS: the "Actuator" device (haptics): drivers/haptics/oneios_haptic.c takes its periods.
+extern "C" bool oneios_haptic_actuator_ready(void);
+extern "C" void oneios_haptic_actuator_published(bool yes);
+extern "C" void oneios_haptic_actuator_running(bool on);
+extern "C" uint32_t oneios_haptic_actuator_play(const int16_t *frames, uint32_t count, uint32_t channels);
+// OneiOS: what the Actuator's user clients do (the kinds are drivers/bridge/oneios_bridge.h's OH_EV_*).
+extern "C" void oneios_haptic_actuator_event(uint32_t kind, uint32_t a, uint32_t b);
+static uint32_t oneios_actuator_on = 1, oneios_actuator_channels = 1;
+static bool oneios_publishing_actuator;
+extern "C" { volatile uint64_t oneios_actuator_frames; void proc_selfname(char *, int); int proc_selfpid(void); }
+// (before anchor 1)
+    bool isInput;
+    bool isActuator = false;   // OneiOS: the "Actuator" output: its periods go to drivers/haptics
+// (before anchor 2)
+    uint32_t channels() const { return isInput ? InputChannels : isActuator ? oneios_actuator_channels : OutputChannels; }
+// (before anchor 3)
+        if (isActuator) oneios_haptic_actuator_running(true); else transportSet(!isInput, true);
+// (before anchor 4)
+        if (isActuator) oneios_haptic_actuator_running(false); else transportSet(!isInput, false);
+// (before anchor 5)
+            if (!isActuator) oneiosVolume(at, PeriodFrames * ch);   // OneiOS: iOS's volume (the speaker's control)
+            const uint32_t played = isActuator ? oneios_haptic_actuator_play(at, PeriodFrames, ch) : droidvm_snd_play(at, PeriodFrames);
+// (before anchor 6)
+            if (isActuator) oneios_actuator_frames = oneios_actuator_frames + played;
+            else droidvm_audio_played = droidvm_audio_played + played;
+// (before anchor 7)
+        if (!isActuator) droidvm_audio_periods = droidvm_audio_periods + 1;
+// (before anchor 8)
+    DroidVMAudioDevice *device = OSTypeAlloc(DroidVMAudioDevice);
+    if (device) device->isActuator = oneios_publishing_actuator;   // OneiOS: before initRole sizes the ring
+// (before anchor 9)
+    setNumber(e, "output latency", isActuator ? Latency : oneios_output_latency);   // OneiOS: the host path's latency
+// (before anchor 10)
+    // OneiOS: oneios-audio-out-uid, oneios-audio-in-uid (none: no microphone), oneios-audio-latency.
+    PE_parse_boot_arg_str("oneios-audio-out-uid", oneios_out_uid, sizeof(oneios_out_uid));
+    PE_parse_boot_arg_str("oneios-audio-in-uid", oneios_in_uid, sizeof(oneios_in_uid));
+    PE_parse_boot_argn("oneios-audio-latency", &oneios_output_latency, sizeof(oneios_output_latency));
+    bool speaker = publishDevice(resources, false, oneios_out_uid, "droidvm-audio-out");
+    bool mic = strcmp(oneios_in_uid, "none") != 0 && publishDevice(resources, true, oneios_in_uid, "droidvm-audio-in");
+    // OneiOS: the Actuator (haptics), when drivers/haptics has the host's actuator; oneios-actuator=0 leaves it out.
+    PE_parse_boot_argn("oneios-actuator", &oneios_actuator_on, sizeof(oneios_actuator_on));
+    PE_parse_boot_argn("oneios-actuator-channels", &oneios_actuator_channels, sizeof(oneios_actuator_channels));
+    if (oneios_actuator_channels != 2) oneios_actuator_channels = 1;
+    oneios_publishing_actuator = true;
+    bool actuator = oneios_actuator_on && oneios_haptic_actuator_ready() && publishDevice(resources, false, "Actuator", "oneios-actuator");
+    oneios_publishing_actuator = false;
+    oneios_haptic_actuator_published(actuator);
+// (before anchor 11)
+    IOLog("DroidVMAudio: published Speaker=%d Mic=%d Actuator=%d as IOAudio2Devices (UIDs %s, %s, Actuator x%u; output latency %u frames)\n", speaker, mic,
+          actuator, oneios_out_uid, oneios_in_uid, oneios_actuator_channels, oneios_output_latency);
+// (before anchor 12)
+    droidvm_audio_clients = droidvm_audio_clients + 1;
+    if (device->isActuator) oneios_haptic_actuator_event(0, 0, 0);   // OneiOS: opened
+// (before anchor 13)
+    droidvm_audio_clients = droidvm_audio_clients - 1;
+    if (device && device->isActuator) oneios_haptic_actuator_event(1, 0, 0);   // OneiOS: closed
+// (before anchor 14)
+    droidvm_audio_selectors = droidvm_audio_selectors + 1;
+    if (device && device->isActuator) oneios_haptic_actuator_event(2, selector, 0);   // OneiOS: a selector
+// (before anchor 15)
+        droidvm_audio_bad_selectors = droidvm_audio_bad_selectors + 1;
+        if (device && device->isActuator) oneios_haptic_actuator_event(3, selector, 0);   // OneiOS: refused
+// (before anchor 16)
+        if (a->scalarInputCount < 1 || a->structureInputSize != sizeof f) {
+            if (device->isActuator) oneios_haptic_actuator_event(3, selector, 0);   // OneiOS: refused (its size)
+            return kIOReturnBadArgument;
+        }
+// (before anchor 17)
+        memcpy(&f, a->structureInput, sizeof f);
+        if (device->isActuator)   // OneiOS: the format the HAL asks of the Actuator
+            oneios_haptic_actuator_event(4, f.channels | device->channels() << 16, uint32_t(f.rate >> 32));
+// (before anchor 18)
+    droidvm_audio_maps = droidvm_audio_maps + 1;
+    if (device->isActuator) oneios_haptic_actuator_event(5, type, 0);   // OneiOS: a mapping
+// (before anchor 19)
+uint32_t droidvm_snd_capture(int16_t *frames, uint32_t count);
+// OneiOS (fix-audio-latency): the speaker's ring (oneios-audio-ring) and its engine's timing (OneiOSAudio.c reports it).
+uint32_t oneios_speaker_ring = 12000;
+uint32_t oneios_speaker_safety = 480;   // OneiOS (fix-audio-crackle): 10 ms safety offset (oneios-audio-safety=)
+uint32_t oneios_mic_ring = 12000;       // OneiOS (fix-mic-capture): 50 x 240 periods, matches Speaker in duplex contexts
+uint32_t oneios_mic_safety = 480;       // OneiOS (fix-mic-capture): 10 ms input safety offset (oneios-audio-mic-safety=)
+// OneiOS (fix-audio-curve): oneios-audio-curve (1: UniXNU-sheng's curve, 0: linear -64 dB) and the applied dB of
+// the step iOS set, in tenths below 0 dB (OneiOSAudio.c's report reads both).
+uint32_t oneios_audio_curve = 1;
+// OneiOS (oneios-audio-zero-step): step floor silenced to gain 0 (default 0: only step 0 is silent;
+// oneios-audio-zero-step=N silences steps 0..N under either oneios-audio-curve=0 or 1).
+uint32_t oneios_speaker_zero_step = 0;
+volatile uint32_t oneios_speaker_db10;
+// OneiOS (fix-audio-late): oneios-audio-rt (the engines' threads realtime, their wait without slop) and the lateness counters.
+uint32_t oneios_audio_rt = 1;
+volatile uint32_t oneios_audio_rt_set, oneios_audio_rt_refused;
+volatile uint64_t oneios_speaker_late_1ms, oneios_speaker_late_5ms, oneios_speaker_late_20ms, oneios_speaker_short, oneios_actuator_late;
+// OneiOS (fix-audio-volume): the speaker's volume step (0..128, VirtualAudio's), its gain (Q16) and how often it changed.
+volatile uint32_t oneios_speaker_volume = 128, oneios_speaker_gain = 65536, oneios_speaker_volume_sets;
+volatile uint64_t oneios_speaker_periods, oneios_speaker_late_sum, oneios_speaker_late_max, oneios_speaker_leads,
+    oneios_speaker_lead_sum, oneios_speaker_lead_min = ~0ULL, oneios_speaker_lead_max, oneios_speaker_lead_last, oneios_speaker_tight;
+// (before anchor 20)
+    uint32_t seed;
+    uint32_t ringFrames = RingFrames;   // OneiOS: the speaker's is oneios_speaker_ring
+    bool speakerEngine() const { return !isInput && !isActuator; }   // OneiOS: hands a period on as it starts
+    void oneiosSpeakerPeriod(uint64_t deadline, uint64_t done);
+    uint32_t oneiosSetVolume(uint64_t value, IORegistryEntry *client);   // OneiOS: the speaker's volume control
+    uint32_t oneiosSetMicSources(const uint32_t *ids, uint32_t count, IORegistryEntry *client);   // OneiOS: the Mic's input data sources
+    uint32_t oneiosSetMicVolume(uint64_t value, IORegistryEntry *client);   // OneiOS (fix-mic-volume): the Mic's input volume
+    bool oneiosRealtimeSaid = false;
+    void oneiosRealtime();                // OneiOS (fix-audio-late): the engine's thread realtime (oneios-audio-rt)
+    void oneiosWait(uint64_t deadline);   // OneiOS (fix-audio-late): to the period's deadline, no timer slop
+// (before anchor 21)
+    ringFrames = speakerEngine() ? oneios_speaker_ring : isInput ? oneios_mic_ring : RingFrames;   // OneiOS (fix-mic-capture)
+    ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, ringFrames * 2 * channels(), page_size);
+// (before anchor 22)
+    setNumber(e, "output safety offset", speakerEngine() ? oneios_speaker_safety : SafetyOffset);   // OneiOS (fix-audio-crackle): oneios-audio-safety= (default 480 = 10 ms)
+// (before anchor 23)
+    setNumber(e, "io buffer frame size", ringFrames);   // OneiOS: iOS's I/O buffer is at most 0.375 of it
+    if (isInput) setNumber(e, "input safety offset", oneios_mic_safety);   // OneiOS (fix-mic-capture)
+// (before anchor 24)
+void DroidVMAudioDevice::engineMain(void *self, wait_result_t) { static_cast<DroidVMAudioDevice *>(self)->run(); }
+
+// OneiOS (fix-audio-late): the engine's thread (the caller) as a time-constraint thread of one period: period and
+// constraint 5 ms, computation 2.5 ms (XNU raises a computation under half the constraint to that). A kernel thread
+// is at 81 otherwise, under the VM's pageout and compressor threads (91) and the high thread calls (93). The guest's
+// scheduler only: xnuhost's vCPUs stay SCHED_OTHER Linux threads. One line per device, at its first start.
+void DroidVMAudioDevice::oneiosRealtime() {
+    if (!oneios_audio_rt) return;
+    thread_time_constraint_policy_data_t policy;
+    policy.period = uint32_t(absolute(PeriodFrames));
+    policy.computation = uint32_t(absolute(PeriodFrames / 2));
+    policy.constraint = uint32_t(absolute(PeriodFrames));
+    policy.preemptible = TRUE;
+    const kern_return_t kr = thread_policy_set(current_thread(), THREAD_TIME_CONSTRAINT_POLICY,
+                                               reinterpret_cast<thread_policy_t>(&policy), THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    if (kr == KERN_SUCCESS) { const uint32_t n = oneios_audio_rt_set + 1; oneios_audio_rt_set = n; }
+    else { const uint32_t n = oneios_audio_rt_refused + 1; oneios_audio_rt_refused = n; }
+    if (oneiosRealtimeSaid && kr == KERN_SUCCESS) return;
+    oneiosRealtimeSaid = true;
+    if (kr == KERN_SUCCESS)
+        IOLog("DroidVMAudio: %s engine: realtime in the guest (period 5 ms, computation 2.5 ms, constraint 5 ms), its wait "
+              "without timer slop (oneios-audio-rt=1)\n", uid);
+    else
+        IOLog("DroidVMAudio: %s engine: thread_policy_set refused the time constraint (0x%x): kernel priority, its wait "
+              "without timer slop (oneios-audio-rt=1)\n", uid, kr);
+}
+
+// OneiOS (fix-audio-late): until the period's deadline. clock_delay_until waits with SYS_NORMAL urgency, which gives a
+// kernel thread's timer the kernel tier's slop (an eighth of the wait, at most 1 ms, more at a user idle level);
+// SYS_CRITICAL has none. oneios-audio-rt=0: clock_delay_until, as before.
+void DroidVMAudioDevice::oneiosWait(uint64_t deadline) {
+    if (!oneios_audio_rt) { clock_delay_until(deadline); return; }
+    if (mach_absolute_time() >= deadline) return;
+    assert_wait_deadline_with_leeway(reinterpret_cast<event_t>(&oneios_audio_rt), THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,
+                                     deadline, 0);
+    thread_block(THREAD_CONTINUE_NULL);
+}
+
+// OneiOS (fix-audio-latency): the speaker at the start of its period `done` (the deadline has passed): the zero time
+// stamp of a wrap the last period crossed (in the past now, as a DMA wrap's), and the timing counters: how late the
+// period was taken (us), how far ahead of it the HAL has written (its write end: iOS's I/O buffer and safety offset as
+// used), and whether that came within a period of overwriting what is not yet taken (the ring too small for them).
+// OneiOS (fix-audio-crackle): update {sampleTime, hostTime} in one 16-byte store pair (ARM64 LSE2 single-copy
+// atomic at 16-byte alignment; cannot be split by a vCPU preemption into old sampleTime + new hostTime).
+static inline void oneiosPublishZeroStamp(EngineStatus *s, uint64_t sampleTime, uint64_t hostTime) {
+    static_assert(__builtin_offsetof(EngineStatus, sampleTime) == 0 && __builtin_offsetof(EngineStatus, hostTime) == 8,
+                  "EngineStatus zero-timestamp pair must be contiguous at offset 0");
+    if (!s) return;
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ish\n\tstp %0, %1, [%2]\n\tdmb ish"
+                     :: "r"(sampleTime), "r"(hostTime), "r"(s)
+                     : "memory");
+#else
+    s->hostTime = hostTime;
+    __asm__ volatile("" ::: "memory");
+    s->sampleTime = sampleTime;
+#endif
+}
+
+void DroidVMAudioDevice::oneiosSpeakerPeriod(uint64_t deadline, uint64_t done) {
+    EngineStatus *s = status();
+    const uint64_t wrap = done / ringFrames * ringFrames;
+    if (done && wrap + PeriodFrames > done) {
+        oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));
+    }
+    const uint64_t now = mach_absolute_time();
+    uint64_t late = 0;
+    if (now > deadline) absolutetime_to_nanoseconds(now - deadline, &late);
+    late /= 1000;
+    oneios_speaker_periods = oneios_speaker_periods + 1;
+    oneios_speaker_late_sum = oneios_speaker_late_sum + late;
+    if (late > oneios_speaker_late_max) oneios_speaker_late_max = late;
+    // OneiOS (fix-audio-late): the late ones by how late.
+    if (late > 1000) oneios_speaker_late_1ms = oneios_speaker_late_1ms + 1;
+    if (late > 5000) oneios_speaker_late_5ms = oneios_speaker_late_5ms + 1;
+    if (late > 20000) oneios_speaker_late_20ms = oneios_speaker_late_20ms + 1;
+    const uint64_t written = s->writeEnd;
+    oneios_speaker_lead_last = written;
+    // OneiOS (fix-audio-late): the HAL had written this period only in part (its I/O thread late, not the engine).
+    if (written > done && written < done + PeriodFrames) oneios_speaker_short = oneios_speaker_short + 1;
+    if (written <= done) return;
+    const uint64_t lead = written - done;
+    oneios_speaker_leads = oneios_speaker_leads + 1;
+    oneios_speaker_lead_sum = oneios_speaker_lead_sum + lead;
+    if (lead < oneios_speaker_lead_min) oneios_speaker_lead_min = lead;
+    if (lead > oneios_speaker_lead_max) oneios_speaker_lead_max = lead;
+    if (lead + PeriodFrames > ringFrames) oneios_speaker_tight = oneios_speaker_tight + 1;
+}
+
+// OneiOS (fix-audio-volume): VirtualAudio's volume through the HAL's SetControlValue: the step (clamped to 0..128), its
+// gain for the engine, and the description again (on the device and the client: the HAL reads it through both). The
+// first 16 changes are logged, then every 64th.
+uint32_t DroidVMAudioDevice::oneiosSetVolume(uint64_t value, IORegistryEntry *client) {
+    const int32_t asked = int32_t(uint32_t(value));
+    const uint32_t v = asked < 0 ? 0 : asked > int32_t(OneiosVolumeSteps) ? OneiosVolumeSteps : uint32_t(asked);
+    const bool changed = v != oneios_speaker_volume;
+    oneios_speaker_gain = oneiosGain(v);   // OneiOS (fix-audio-curve): the curve's gain and dB
+    oneios_speaker_db10 = oneiosDb10(v);
+    oneios_speaker_volume = v;
+    if (OSArray *a = oneiosControls(true)) {
+        setProperty("controls", a);
+        if (client) client->setProperty("controls", a);
+        a->release();
+    }
+    if (changed) {
+        const uint32_t n = oneios_speaker_volume_sets + 1;   // no read of a volatile assignment (C++20)
+        oneios_speaker_volume_sets = n;
+        const uint32_t down = oneios_speaker_db10;   // OneiOS (fix-audio-curve): tenths of a dB below 0 dB
+        if (n <= 16 || n % 64 == 0)
+            IOLog("DroidVMAudio: speaker volume %u of %u (%s%u.%u dB, gain %u of 65536), change %u: iOS's volume, applied here "
+                  "(the host plays at full scale; curve %s)\n", v, (unsigned)OneiosVolumeSteps, oneios_speaker_gain == 0 ? "silent, -" : down ? "-" : "",
+                  down / 10, down % 10, oneios_speaker_gain, n,
+                  oneios_audio_curve ? "sheng: -36 dB x (1 - v/128)^2, oneios-audio-curve=1" : "linear -64..0 dB, oneios-audio-curve=0");
+    }
+    return v;
+}
+
+// OneiOS: the Mic's selected input data sources, as the HAL sets them (SetControlValue: one; SetMultiControlValue:
+// a list, at most 4 kept). Every ID is accepted because all map to the single mono stream here; refusing an ID
+// would abort VirtualAudio's recording route. The first 16 changes are logged with the caller, then every 64th.
+uint32_t DroidVMAudioDevice::oneiosSetMicSources(const uint32_t *ids, uint32_t count, IORegistryEntry *client) {
+    const uint32_t n = count < OneiosMicSources ? count : OneiosMicSources;
+    bool changed = n != oneios_mic_selected_count;
+    for (uint32_t i = 0; i < n; i++) {
+        if (oneios_mic_selected[i] != ids[i]) changed = true;
+        oneios_mic_selected[i] = ids[i];
+    }
+    oneios_mic_selected_count = n;
+    if (OSArray *a = oneiosMicAllControls()) {
+        setProperty("controls", a);
+        if (client) client->setProperty("controls", a);
+        a->release();
+    }
+    const uint32_t sets = oneios_mic_source_sets + 1;   // no read of a volatile assignment (C++20)
+    oneios_mic_source_sets = sets;
+    if (changed && (sets <= 16 || sets % 64 == 0)) {
+        char list[OneiosMicSources * 5 + 1], who[24] = "?";   // 'mc01 mc02 ...'
+        uint32_t at = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (i) list[at++] = ' ';
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                const char c = char(ids[i] >> shift);
+                list[at++] = c >= ' ' && c <= '~' ? c : '?';
+            }
+        }
+        list[at] = 0;
+        proc_selfname(who, sizeof who);
+        IOLog("DroidVMAudio: mic: data sources %s (%u) set by %s[%d], set %u: all of them the one mono stream\n",
+              n ? list : "none", n, who, proc_selfpid(), sets);
+    }
+    return n;
+}
+
+// OneiOS (fix-mic-volume): the Mic's input volume through the HAL's SetControlValue, like the speaker's
+// oneiosSetVolume: the step clamped to 0..128, its gain for the engine, and the whole control list again (on the
+// device and the client: the HAL reads it through both). Applied to the captured periods at oneiosMicGain; the
+// first 16 changes are logged with the caller, then every 64th.
+uint32_t DroidVMAudioDevice::oneiosSetMicVolume(uint64_t value, IORegistryEntry *client) {
+    const int32_t asked = int32_t(uint32_t(value));
+    const uint32_t v = asked < 0 ? 0 : asked > int32_t(OneiosVolumeSteps) ? OneiosVolumeSteps : uint32_t(asked);
+    const bool changed = v != oneios_mic_volume;
+    oneios_mic_gain = oneios_volume_gain[v];
+    oneios_mic_volume = v;
+    if (OSArray *a = oneiosMicAllControls()) {
+        setProperty("controls", a);
+        if (client) client->setProperty("controls", a);
+        a->release();
+    }
+    if (changed) {
+        const uint32_t n = oneios_mic_volume_sets + 1;   // no read of a volatile assignment (C++20)
+        oneios_mic_volume_sets = n;
+        const uint32_t down = OneiosVolumeSteps - v;   // half dB below 0 dB
+        if (n <= 16 || n % 64 == 0) {
+            char who[24] = "?";
+            proc_selfname(who, sizeof who);
+            IOLog("DroidVMAudio: mic volume %u of %u (%s%u.%u dB, gain %u of 65536), change %u: iOS's input volume, "
+                  "applied here (the host records at full scale)\n", v, (unsigned)OneiosVolumeSteps, v == 0 ? "silent, -" : down ? "-" : "",
+                  down / 2, down % 2 * 5, oneios_mic_gain, n);
+        }
+    }
+    return v;
+}
+// (before anchor 25)
+        // OneiOS: the speaker takes a period as it starts (the HAL has written it a safety offset of one period
+        // ahead), the others once it has passed.
+        const bool early = speakerEngine();
+        const uint64_t deadline = startTime + absolute(done + (early ? 0 : PeriodFrames));
+// (before anchor 26)
+        if (early) oneiosSpeakerPeriod(deadline, done);
+        // OneiOS: a period over the ring's end goes through `wrapped`, in two parts.
+        int16_t wrapped[PeriodFrames * 2];
+        const uint32_t first = uint32_t(done % ringFrames), part = ringFrames - first < PeriodFrames ? ringFrames - first : PeriodFrames;
+        int16_t *at = part == PeriodFrames ? buffer + first * ch : wrapped;
+        if (at == wrapped && !isInput) {
+            memcpy(wrapped, buffer + first * ch, part * 2 * ch);
+            memcpy(wrapped + part * ch, buffer, (PeriodFrames - part) * 2 * ch);
+        }
+// (before anchor 27)
+        if (at == wrapped) {   // OneiOS: back into the ring (the microphone's frames; the speaker's silence)
+            memcpy(buffer + first * ch, wrapped, part * 2 * ch);
+            memcpy(buffer, wrapped + part * ch, (PeriodFrames - part) * 2 * ch);
+        }
+        done += PeriodFrames;
+// (before anchor 28)
+        // OneiOS: at the wrap the period crossed (the speaker's is set as its next period starts).
+        const uint64_t wrap = done / ringFrames * ringFrames;
+        if (!early && wrap + PeriodFrames > done) {
+// (before anchor 29)
+            oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));
+// (before anchor 30)
+            (void)0;   // OneiOS (fix-audio-crackle): published atomically with hostTime above
+// (before anchor 31)
+    // OneiOS: oneios-audio-ring=FRAMES, the speaker's ring (960..8192; best a whole number of 240-frame periods).
+    PE_parse_boot_argn("oneios-audio-ring", &oneios_speaker_ring, sizeof(oneios_speaker_ring));
+    if (oneios_speaker_ring < 4 * PeriodFrames) oneios_speaker_ring = 4 * PeriodFrames;
+    if (oneios_speaker_ring > 16384) oneios_speaker_ring = 16384;
+    // OneiOS (fix-audio-crackle): oneios-audio-safety=FRAMES (240..4096; default 480 = 10 ms).
+    PE_parse_boot_argn("oneios-audio-safety", &oneios_speaker_safety, sizeof(oneios_speaker_safety));
+    if (oneios_speaker_safety < PeriodFrames) oneios_speaker_safety = PeriodFrames;
+    if (oneios_speaker_safety > 4096) oneios_speaker_safety = 4096;
+    // OneiOS (fix-mic-capture): oneios-audio-mic-ring=FRAMES (960..16384; default 12000), oneios-audio-mic-safety=FRAMES (240..4096; default 480).
+    PE_parse_boot_argn("oneios-audio-mic-ring", &oneios_mic_ring, sizeof(oneios_mic_ring));
+    if (oneios_mic_ring < 4 * PeriodFrames) oneios_mic_ring = 4 * PeriodFrames;
+    if (oneios_mic_ring > 16384) oneios_mic_ring = 16384;
+    PE_parse_boot_argn("oneios-audio-mic-safety", &oneios_mic_safety, sizeof(oneios_mic_safety));
+    if (oneios_mic_safety < PeriodFrames) oneios_mic_safety = PeriodFrames;
+    if (oneios_mic_safety > 4096) oneios_mic_safety = 4096;
+    // OneiOS (fix-audio-late): oneios-audio-rt=0: the engines at kernel priority, their wait clock_delay_until's.
+    PE_parse_boot_argn("oneios-audio-rt", &oneios_audio_rt, sizeof(oneios_audio_rt));
+    // OneiOS (fix-audio-curve): oneios-audio-curve=0: the volume linear over -64..0 dB, as before 2026-11-25.
+    PE_parse_boot_argn("oneios-audio-curve", &oneios_audio_curve, sizeof(oneios_audio_curve));
+    if (oneios_audio_curve > 1) oneios_audio_curve = 1;
+    // OneiOS (oneios-audio-zero-step): default 0 (only step 0 silent); clamped to 0..127 so full volume stays audible.
+    PE_parse_boot_argn("oneios-audio-zero-step", &oneios_speaker_zero_step, sizeof(oneios_speaker_zero_step));
+    if (oneios_speaker_zero_step >= OneiosVolumeSteps) oneios_speaker_zero_step = OneiosVolumeSteps - 1;
+    droidvm_audio_stage = 3;
+// (before anchor 32)
+    droidvm_audio_stage = 4;
+    IOLog("DroidVMAudio: speaker: ring %u frames (iOS's I/O buffer at most %u), safety offset %u, each period handed on as it "
+          "starts; output latency %u frames\n", oneios_speaker_ring,
+          oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety, oneios_output_latency);
+    IOLog("DroidVMAudio: mic: ring %u frames (iOS's I/O buffer at most %u), input safety offset %u, flat controls ('dsrc' + 'vlme')\n",
+          oneios_mic_ring, oneios_mic_ring * 3 / 8 > 4096 ? 4096U : oneios_mic_ring * 3 / 8, oneios_mic_safety);
+// (before anchor 33)
+uint64_t absolute(uint64_t frames) { uint64_t t; nanoseconds_to_absolutetime(frames * 1000000000ULL / Rate, &t); return t; }
+// OneiOS (fix-audio-volume): the speaker's volume control as the HAL reads it (24A446 CoreAudio's HALS_IOA2Control):
+// class 'vlme', base class 'levl', output scope, main element; integers 0..128 over one range from -64 dB in 0.5 dB
+// steps (dB values Fixed64, as the sample rates). Step 0 is silence, 128 is 0 dB (the stream as iOS made it).
+enum : uint32_t { OneiosVolumeID = 1, OneiosVolumeSteps = 128 };
+const uint32_t oneios_volume_gain[OneiosVolumeSteps + 1] = {   // Q16: 65536 x 10^((step / 2 - 64) / 20), 0 at step 0
+    0, 44, 46, 49, 52, 55, 58, 62, 66, 69, 74, 78, 83, 87, 93, 98,
+    104, 110, 117, 123, 131, 139, 147, 155, 165, 174, 185, 196, 207, 220, 233, 246,
+    261, 276, 293, 310, 328, 348, 369, 390, 414, 438, 464, 491, 521, 551, 584, 619,
+    655, 694, 735, 779, 825, 874, 926, 981, 1039, 1100, 1165, 1234, 1308, 1385, 1467, 1554,
+    1646, 1744, 1847, 1957, 2072, 2195, 2325, 2463, 2609, 2764, 2927, 3101, 3285, 3479, 3685, 3904,
+    4135, 4380, 4640, 4915, 5206, 5514, 5841, 6187, 6554, 6942, 7353, 7789, 8250, 8739, 9257, 9806,
+    10387, 11002, 11654, 12345, 13076, 13851, 14672, 15541, 16462, 17437, 18471, 19565, 20724, 21952, 23253, 24631,
+    26090, 27636, 29274, 31008, 32846, 34792, 36854, 39037, 41350, 43801, 46396, 49145, 52057, 55142, 58409, 61870,
+    65536,
+};
+// OneiOS (fix-audio-curve): oneios-audio-curve=1 (default): the step's gain on UniXNU-sheng's curve (c8f92b2,
+// hal/ShengAudioPlugIn.c, BSD-2-Clause-Patent), -36 x (1 - step / 128)^2 dB, step 0 silent; 0: the table above.
+// (oneios_audio_curve and oneios_speaker_db10 are defined with the ring, extern "C": OneiOSAudio.c reads them.)
+const uint32_t oneios_volume_gain_sheng[OneiosVolumeSteps + 1] = {   // Q16: 65536 x 10^(-36 (1 - step/128)^2 / 20)
+    0, 1108, 1181, 1259, 1340, 1427, 1518, 1614, 1716, 1823, 1935, 2054, 2179, 2310, 2447, 2592,
+    2744, 2903, 3070, 3245, 3428, 3620, 3820, 4029, 4248, 4477, 4715, 4963, 5222, 5492, 5772, 6064,
+    6368, 6683, 7010, 7350, 7702, 8067, 8445, 8836, 9241, 9659, 10091, 10537, 10997, 11472, 11961, 12464,
+    12982, 13515, 14063, 14625, 15202, 15794, 16401, 17022, 17658, 18309, 18974, 19653, 20346, 21052, 21773, 22506,
+    23253, 24012, 24784, 25567, 26362, 27167, 27983, 28809, 29645, 30489, 31341, 32201, 33068, 33941, 34819, 35702,
+    36589, 37479, 38372, 39265, 40159, 41053, 41945, 42835, 43722, 44604, 45482, 46353, 47217, 48073, 48919, 49755,
+    50580, 51393, 52192, 52977, 53746, 54499, 55235, 55952, 56650, 57327, 57984, 58618, 59229, 59816, 60379, 60916,
+    61426, 61910, 62366, 62793, 63192, 63560, 63899, 64207, 64484, 64729, 64942, 65123, 65271, 65387, 65470, 65519,
+    65536,
+};
+const uint16_t oneios_volume_db10_sheng[OneiosVolumeSteps + 1] = {   // tenths of a dB below 0: 360 (1 - step/128)^2
+    360, 354, 349, 343, 338, 332, 327, 322, 316, 311, 306, 301, 296, 291, 286, 281,
+    276, 271, 266, 261, 256, 252, 247, 242, 238, 233, 229, 224, 220, 215, 211, 207,
+    203, 198, 194, 190, 186, 182, 178, 174, 170, 166, 163, 159, 155, 151, 148, 144,
+    141, 137, 134, 130, 127, 124, 120, 117, 114, 111, 108, 105, 102, 99, 96, 93,
+    90, 87, 84, 82, 79, 76, 74, 71, 69, 66, 64, 62, 59, 57, 55, 53,
+    51, 49, 46, 44, 43, 41, 39, 37, 35, 33, 32, 30, 28, 27, 25, 24,
+    23, 21, 20, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6,
+    6, 5, 4, 4, 3, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0,
+    0,
+};
+uint32_t oneiosGain(uint32_t v) { return v <= oneios_speaker_zero_step ? 0 : (oneios_audio_curve ? oneios_volume_gain_sheng[v] : oneios_volume_gain[v]); }
+uint32_t oneiosDb10(uint32_t v) { return oneios_audio_curve ? oneios_volume_db10_sheng[v] : (OneiosVolumeSteps - v) * 5; }
+OSArray *oneiosControls(bool volume) {
+    OSArray *list = OSArray::withCapacity(1);
+    if (!list || !volume) return list;
+    OSDictionary *c = OSDictionary::withCapacity(12), *range = OSDictionary::withCapacity(4);
+    OSArray *map = OSArray::withCapacity(1);
+    if (c && range && map) {
+        setNumber(c, "control ID", OneiosVolumeID);
+        setNumber(c, "base class", 0x6c65766c);   // 'levl'
+        setNumber(c, "class", 0x766c6d65);        // 'vlme'
+        setNumber(c, "scope", 0x6f757470);        // 'outp'
+        setNumber(c, "element", 0);
+        c->setObject("read only", kOSBooleanFalse);
+        setNumber(c, "value", oneios_speaker_volume);
+        setNumber(c, "minimum value", 0);
+        setNumber(c, "maximum value", OneiosVolumeSteps);
+        setNumber(range, "start int value", 0);
+        // OneiOS (fix-audio-curve): -36..0 dB in 0.28125 dB steps (the curve's ends), or -64..0 in 0.5 dB steps.
+        setNumber(range, "start db value", uint64_t(int64_t(oneios_audio_curve ? -36 : -64) * (int64_t(1) << 32)), 64);
+        setNumber(range, "integer steps", OneiosVolumeSteps);
+        setNumber(range, "db per step", oneios_audio_curve ? uint64_t(0x48000000) : uint64_t(1) << 31, 64);
+        map->setObject(range);
+        c->setObject("range map", map);
+        list->setObject(c);
+    }
+    OSSafeReleaseNULL(c); OSSafeReleaseNULL(range); OSSafeReleaseNULL(map);
+    return list;
+}
+// One period of the speaker at the volume's gain, in place (480 multiplies a 5 ms period; nothing at 0 dB).
+void oneiosVolume(int16_t *s, uint32_t n) {
+    const int32_t g = int32_t(oneios_speaker_gain);
+    if (g >= 65536) return;
+    for (uint32_t i = 0; i < n; i++) s[i] = int16_t((int32_t(s[i]) * g) >> 16);
+}
+// OneiOS: the Mic's input data sources ('dsrc'/'ssrc'), as an iPhone's built-in microphone has them.
+// VirtualAudio's Recording route (RoutingHandler_PlaybackAndRecord_GenericConfig1) queries ['ssrc', 'inpt', 0]
+// and fails with AURemoteIO -10851 / Safari -66637 when the device publishes none. 24A446's HAL serves 'ssrc'
+// from the scope's 'dsrc' selector control ('slct' / 'dsrc' / 'inpt', multi-selector with items 'mc01'..'mc04').
+// Every ID maps to the single mono stream here; SetControlValue (sel 2) and SetMultiControlValue (sel 8) accept all.
+enum : uint32_t { OneiosMicSourceID = 2, OneiosMicSources = 4 };
+const uint32_t oneios_mic_source_ids[OneiosMicSources] = { 0x6d633031, 0x6d633032, 0x6d633033, 0x6d633034 };   // 'mc01'..'mc04'
+const char *const oneios_mic_source_names[OneiosMicSources] = { "Bottom", "Front", "Back", "Bottom 2" };
+volatile uint32_t oneios_mic_selected[OneiosMicSources] = { 0x6d633031 }, oneios_mic_selected_count = 1, oneios_mic_source_sets;
+// OneiOS (fix-mic-volume, 2026-12-04): the Mic's input volume, the Speaker's 'levl'/'vlme' control on the input
+// scope. 24A446's PhysicalDevice drops a device whose VolumeControl finds no "hardware volume range"
+// ([inpt/0], VolumeControl.cpp:74/79): the open session of 2026-12-03 (kernel with the 'dsrc' control above)
+// logged "Device Mic does not support hardware volume range property [inpt/0]" and put both of its controls on
+// the delete list, "VirtualAudio_Devices (2)" held the Speaker and the Actuator only, and no client ever ran the
+// Mic's StartIO ("ONEIOS AUDIO: ... mic idle ... 0 captured" for the whole boot). The Speaker needed the same
+// control on the output scope (fix-audio-volume, 2026-11-22). The step iOS sets lands here (SetControlValue,
+// sel 2, control ID 1) and is applied to the captured periods at the engine; the host records at full scale.
+volatile uint32_t oneios_mic_volume = 128, oneios_mic_gain = 65536, oneios_mic_volume_sets;
+OSArray *oneiosMicVolumeControl() {
+    OSDictionary *c = OSDictionary::withCapacity(12), *range = OSDictionary::withCapacity(4);
+    OSArray *list = OSArray::withCapacity(1), *map = OSArray::withCapacity(1);
+    if (c && range && list && map) {
+        setNumber(c, "control ID", OneiosVolumeID);
+        setNumber(c, "base class", 0x6c65766c);   // 'levl'
+        setNumber(c, "class", 0x766c6d65);        // 'vlme'
+        setNumber(c, "scope", 0x696e7074);        // 'inpt'
+        setNumber(c, "element", 0);
+        c->setObject("read only", kOSBooleanFalse);
+        setNumber(c, "value", oneios_mic_volume);
+        setNumber(c, "minimum value", 0);
+        setNumber(c, "maximum value", OneiosVolumeSteps);
+        setNumber(range, "start int value", 0);
+        setNumber(range, "start db value", uint64_t(int64_t(-64) * (int64_t(1) << 32)), 64);
+        setNumber(range, "integer steps", OneiosVolumeSteps);
+        setNumber(range, "db per step", uint64_t(1) << 31, 64);   // 0.5 dB
+        map->setObject(range);
+        c->setObject("range map", map);
+        list->setObject(c);
+    }
+    OSSafeReleaseNULL(c); OSSafeReleaseNULL(range); OSSafeReleaseNULL(map);
+    return list;
+}
+OSArray *oneiosMicControls() {
+    OSArray *list = OSArray::withCapacity(1), *items = OSArray::withCapacity(OneiosMicSources), *value = OSArray::withCapacity(OneiosMicSources);
+    OSDictionary *c = OSDictionary::withCapacity(12);
+    if (list && items && value && c) {
+        setNumber(c, "control ID", OneiosMicSourceID);
+        setNumber(c, "base class", 0x736c6374);   // 'slct'
+        setNumber(c, "class", 0x64737263);        // 'dsrc'
+        setNumber(c, "scope", 0x696e7074);        // 'inpt'
+        setNumber(c, "element", 0);
+        c->setObject("read only", kOSBooleanFalse);
+        c->setObject("multi-selector", kOSBooleanTrue);
+        for (uint32_t i = 0; i < OneiosMicSources; i++) {
+            OSDictionary *item = OSDictionary::withCapacity(2);
+            OSString *name = OSString::withCString(oneios_mic_source_names[i]);
+            if (item && name) { setNumber(item, "value", oneios_mic_source_ids[i]); item->setObject("name", name); items->setObject(item); }
+            OSSafeReleaseNULL(item); OSSafeReleaseNULL(name);
+        }
+        const uint32_t n = oneios_mic_selected_count < OneiosMicSources ? oneios_mic_selected_count : OneiosMicSources;
+        for (uint32_t i = 0; i < n; i++)
+            if (OSNumber *id = OSNumber::withNumber(uint64_t(oneios_mic_selected[i]), 32)) { value->setObject(id); id->release(); }
+        c->setObject("selectors", items);
+        c->setObject("value", value);
+        list->setObject(c);
+    }
+    OSSafeReleaseNULL(items); OSSafeReleaseNULL(value); OSSafeReleaseNULL(c);
+    return list;
+}
+// OneiOS (fix-mic-volume): the Mic's whole control list, defined after oneiosMicControls above (namespace
+// scope, like every other free function here; the members' definitions precede all of their callers):
+// the data sources ('dsrc') the HAL's recording route asks for and the input volume whose range decides
+// whether PhysicalDevice keeps the device at all.
+OSArray *oneiosMicAllControls() {
+    OSArray *list = oneiosMicControls();
+    if (OSArray *v = oneiosMicVolumeControl()) {
+        if (list) {
+            for (unsigned i = 0; i < v->getCount(); i++)
+                if (OSObject *item = v->getObject(i)) list->setObject(item);
+        }
+        v->release();
+    }
+    return list;
+}
+// One period of the mic's capture at the input volume's gain, in place (480 multiplies a 5 ms period; unity above).
+void oneiosMicGain(int16_t *s, uint32_t n) {
+    const int32_t g = int32_t(oneios_mic_gain);
+    if (g >= 65536) return;
+    for (uint32_t i = 0; i < n; i++) s[i] = int16_t((int32_t(s[i]) * g) >> 16);
+}
+// (before anchor 34)
+            const uint32_t captured = droidvm_snd_capture(at, PeriodFrames);
+            oneiosMicGain(at, captured * ch);   // OneiOS (fix-mic-volume): iOS's input volume
+// (before anchor 35)
+    // OneiOS: the speaker's volume; the Mic's input data sources ('dsrc'/'ssrc') and its input volume
+    if (OSArray *a = isInput ? oneiosMicAllControls() : oneiosControls(speakerEngine())) { e->setProperty("controls", a); a->release(); }
+// (before anchor 35)
+    case 2: {                                              // SetControlValue: the speaker's volume or Mic's data source (OneiOS)
+        if (device->isInput && a->scalarInputCount >= 2 && a->scalarInput[0] == OneiosMicSourceID) {
+            const uint32_t id = uint32_t(a->scalarInput[1]);
+            device->oneiosSetMicSources(&id, 1, this);
+            if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = id; a->scalarOutputCount = 1; }
+            return kIOReturnSuccess;
+        }
+        if (device->isInput && a->scalarInputCount >= 2 && a->scalarInput[0] == OneiosVolumeID) {
+            const uint32_t v = device->oneiosSetMicVolume(a->scalarInput[1], this);   // OneiOS (fix-mic-volume)
+            if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = v; a->scalarOutputCount = 1; }
+            return kIOReturnSuccess;
+        }
+        if (!device->speakerEngine() || a->scalarInputCount < 2 || a->scalarInput[0] != OneiosVolumeID) return kIOReturnBadArgument;
+        const uint32_t v = device->oneiosSetVolume(a->scalarInput[1], this);
+        if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = v; a->scalarOutputCount = 1; }
+        return kIOReturnSuccess;
+    }
+// (before anchor 36)
+#include <kern/thread.h>
+#include <mach/thread_policy.h>   // OneiOS (fix-audio-late): the engines' time constraint
+#include <mach/thread_act.h>
+// (before anchor 37)
+    retain();
+    oneiosRealtime();   // OneiOS (fix-audio-late)
+    int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
+// (before anchor 38)
+        // OneiOS (fix-audio-late): a period taken over a period late is its device's (the Actuator's apart: the counter
+        // line's periods are the speaker's and the mic's), and the wait has no timer slop (oneios-audio-rt).
+        if (mach_absolute_time() > deadline + absolute(PeriodFrames)) {
+            if (isActuator) oneios_actuator_late = oneios_actuator_late + 1;
+            else droidvm_audio_late = droidvm_audio_late + 1;
+        } else oneiosWait(deadline);
+// (before anchor 39)
+    case 8: {                                              // SetMultiControlValue: the Mic's data sources (OneiOS)
+        const uint32_t *in = static_cast<const uint32_t *>(a->structureInput);
+        if (!device->isInput || !in || a->structureInputSize < 4 || a->structureInputSize % 4 || in[0] != OneiosMicSourceID)
+            return kIOReturnBadArgument;
+        const uint32_t n = device->oneiosSetMicSources(in + 1, a->structureInputSize / 4 - 1, this);
+        if (uint32_t *out = static_cast<uint32_t *>(a->structureOutput)) {
+            const uint32_t room = a->structureOutputSize / 4, k = n < room ? n : room;
+            for (uint32_t i = 0; i < k; i++) out[i] = in[1 + i];
+            a->structureOutputSize = k * 4;
+        }
+        return kIOReturnSuccess;
+    }
+    case 6: case 12:                                       // SetStreamActive, SetClientDescription
+// (the end)

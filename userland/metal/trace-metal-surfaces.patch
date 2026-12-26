@@ -1,0 +1,125 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -218,13 +218,14 @@
+ // Every diagnostic of this process (the frame trace, the sampler, Turnip's pass stamps and submission ring, the runtime's stage ring) runs only
+ // with SHENG_DIAG set, which the plugin sets from the boot argument sheng-diag=1 before the device opens (NativeAdrenoMetalPlugin.mm).
+ static bool diagOn() {static const bool on=getenv("SHENG_DIAG")!=nullptr;return on;}
++static bool traceWanted() {static const bool on=diagOn() && !strcmp(getprogname(),"backboardd");return on;}
+ static uint32_t threadCpuUs() {
++ if(!traceWanted())return 0;
+  thread_basic_info_data_t info;mach_msg_type_number_t count=THREAD_BASIC_INFO_COUNT;
+  if(thread_info(pthread_mach_thread_np(pthread_self()),THREAD_BASIC_INFO,(thread_info_t)&info,&count)!=KERN_SUCCESS)return 0;
+  return (uint32_t)((uint64_t)(info.user_time.seconds+info.system_time.seconds)*1000000ull+(uint64_t)(info.user_time.microseconds+info.system_time.microseconds));
+ }
+-static uint32_t threadIdLow() {uint64_t id=0;pthread_threadid_np(NULL,&id);return (uint32_t)id;}
+-static bool traceWanted() {static const bool on=diagOn() && !strcmp(getprogname(),"backboardd");return on;}
++static uint32_t threadIdLow() {if(!traceWanted())return 0;uint64_t id=0;pthread_threadid_np(NULL,&id);return (uint32_t)id;}
+ static void tracePush(const TraceRec &rec) {
+  if(!traceWanted())return;
+  const uint32_t at=gTraceHead.fetch_add(1);
+@@ -237,6 +238,7 @@
+  traceStartWriter();
+ }
+ static void traceNote(uint32_t tid) {
++ if(!traceWanted())return;
+  static std::atomic<uint32_t> seen[64];
+  for(unsigned i=0;i<64;i++){uint32_t v=seen[i].load();if(v==tid)return;if(!v){uint32_t zero=0;if(seen[i].compare_exchange_strong(zero,tid))break;if(seen[i].load()==tid)return;}}
+  TraceRec rec={};rec.type=4;rec.tid=tid;pthread_getname_np(pthread_self(),(char *)&rec.t0,24);tracePush(rec);
+@@ -1083,7 +1086,20 @@
+  gNoCopyReleased++;
+  void (^deallocator)(void *,NSUInteger)=(__bridge_transfer void (^)(void *,NSUInteger))context;deallocator(pointer,(NSUInteger)length);
+ }
+-static void releaseSurface(void *context,void *,uint64_t) {gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
++// These identities belong to NativeMetal, independent of QuartzCore's software
++// wrappers and the host's virtio resource IDs.
++static void traceSurface(const char *event, IOSurfaceRef surface, const void *owner) {
++ static const bool enabled = getenv("ONEIOS_SURFACE_TRACE") != nullptr;
++ if (enabled)
++  fprintf(stderr,"oneios-metal-surface process=%s pid=%d event=%s iosurface=%u object=%p owner=%p\n",
++          getprogname(),getpid(),event,IOSurfaceGetID(surface),static_cast<const void *>(surface),owner);
++}
++static void releaseSurface(void *context,void *,uint64_t) {
++ IOSurfaceRef surface=(IOSurfaceRef)context;
++ traceSurface("import-release",surface,nullptr);
++ gSurfaceImportsReleased++;
++ CFRelease(surface);
++}
+ @implementation NBBuffer
+ - (void)dealloc {
+  nmb_buffer_release(_handle);
+@@ -1130,7 +1143,11 @@
+ // held, and its retain count was then read from freed memory (backboardd faulted in this loop on a completion thread).
+ static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
+  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
+-  if(all || CFGetRetainCount(it->second.surface)<=1){gone.push_back(it->second.buffer);it=gHeldImports.erase(it);}
++  if(all || CFGetRetainCount(it->second.surface)<=1){
++   traceSurface("cache-remove",it->second.surface,(__bridge const void *)it->second.buffer);
++   gone.push_back(it->second.buffer);
++   it=gHeldImports.erase(it);
++  }
+   else ++it;
+  }
+ }
+@@ -1182,6 +1199,7 @@
+ static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,std::vector<NBBuffer *> &gone) {
+  pruneHeldImports(false,gone);
+  gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface};
++ traceSurface("cache-hold",buffer.importedSurface,(__bridge const void *)buffer);
+ }
+ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+  struct Key {uint64_t identity,address,bytes;};
+@@ -1194,9 +1212,11 @@
+  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
+  if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
+  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
++ traceSurface("import-retain",surface,gDevice);
+  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+- if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
++ if(!handle){traceSurface("import-refused",surface,gDevice);CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
+  gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
++ traceSurface("import-created",surface,(__bridge const void *)buffer);
+  if(key) {
+   // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
+   if(gSurfaceImports.count>=gSurfaceImportsPruned) {
+@@ -1306,7 +1326,14 @@
+  return true;
+ }
+ @implementation NBTexture
+-- (void)dealloc {nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}}
++- (void)dealloc {
++ nmb_texture_release(_handle);
++ if(_surface){
++  traceSurface("texture-release",_surface,(__bridge const void *)self);
++  if(_counted)IOSurfaceDecrementUseCount(_surface);
++  CFRelease(_surface);
++ }
++}
+ - (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+ // The word an argument buffer holds for the texture (MTLArgumentEncoder writes the same); a view has its own.
+@@ -4601,9 +4628,13 @@
+   if(gSurfacesByCommand++<4)NBLOG(@"native-metal: surface texture %lux%lu format %lu over a %c%c%c%c surface: in use while a command buffer reads it",
+    (unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(char)(IOSurfaceGetPixelFormat(surface)>>24),
+    (char)(IOSurfaceGetPixelFormat(surface)>>16),(char)(IOSurfaceGetPixelFormat(surface)>>8),(char)IOSurfaceGetPixelFormat(surface));
+-  gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.commandUse=YES;return (id<MTLTexture>)texture;
++  gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.commandUse=YES;
++  traceSurface("texture-retain",surface,(__bridge const void *)texture);
++  return (id<MTLTexture>)texture;
+  }
+- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;
++ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];
++ traceSurface("texture-retain",surface,(__bridge const void *)texture);
++ return (id<MTLTexture>)texture;
+ }
+ // One L line per library made (its source, size and function names), and with /private/var/ngpu/debug/dump-libraries each library made
+ // from data written beside the journal (libs/<size>-<hash>.metallib): RenderBox links a function of a library it builds at run time
+@@ -4996,7 +5029,7 @@
+  std::vector<NmbBinaryArchive *> archives;
+  if(!pipelineArchives(d.binaryArchives,archives,error)){delete p;return nil;}
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+- const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
++ const uint64_t pipelineBegan=nowUs();const NBCost costBegan=gJournalPath.empty()?NBCost{}:NBCost::now();
+  uint64_t cacheBefore[10]={};if(!gJournalPath.empty())nmb_device_work_stats(gDevice,cacheBefore);
+  uint32_t programVs=0,programFs=0;nbLastProgram(&programVs,&programFs);   // clear what an earlier creation on this thread left
+  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);

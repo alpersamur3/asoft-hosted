@@ -1,0 +1,167 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -519,6 +519,7 @@
+    uint64_t constrained_submits[8];
+    unsigned constrained_next;
+    bool constraint_on;   /* the constrained queue's KGSL context has its constraint set now (kgsl_constraint_update) */
++   bool l3_on;           /* ONEIOS (0015): KGSL_PROP_L3_PWR_CONSTRAINT is active on the constrained queue */
+    bool constraint_rate;   /* ONEIOS: the rate rule's own last answer, which its hysteresis follows (not a burst's) */
+    /* ONEIOS (0008): the owner's class (enum og_class, drm2kgsl_renderer_set_class), whether a background context's queues carry
+     * KGSL's lowest level now, and which of its queues do (a context has a queue per Vulkan queue: up to four followed). */
+@@ -1598,6 +1599,8 @@
+  * the top level while g_oneios_top, and the clock hold runs only from drm2kgsl_renderer_set_level. Before that (gpuctl) the rules
+  * of 0002-0006 stay. */
+ static bool g_oneios_driven, g_oneios_top;
++/* ONEIOS (0015): 0 = Governor, 1 = Interactive Mid (L3 boost + uclamp 384), 2 = Turbo Top (PWR_MAX + L3 boost + uclamp 640). */
++static int g_oneios_tier;
+ 
+ static bool
+ kgsl_queue_constrained(uint32_t queue_flags)
+@@ -1702,6 +1705,36 @@
+    return true;
+ }
+ 
++/* ONEIOS (0015): per-context L3 bus floor (KGSL_PROP_L3_PWR_CONSTRAINT, msm_kgsl.h 0x22) for memory-bound 1440x3120
++ * compositing during Mid and Top tiers. Silently disabled once if the kernel does not support L3 constraints. */
++static bool
++kgsl_set_l3_constraint(int fd, uint32_t drawctxt_id, bool on)
++{
++   static bool unsupported;
++   if (__atomic_load_n(&unsupported, __ATOMIC_ACQUIRE))
++      return false;
++   struct kgsl_device_constraint_pwrlevel level = { .level = 1 };
++   struct kgsl_device_constraint constraint = {
++      .type = on ? KGSL_CONSTRAINT_L3_PWRLEVEL : KGSL_CONSTRAINT_L3_NONE,
++      .context_id = drawctxt_id,
++      .data = &level,
++      .size = sizeof(level),
++   };
++   struct kgsl_device_getproperty prop = {
++      .type = KGSL_PROP_L3_PWR_CONSTRAINT,
++      .value = &constraint,
++      .sizebytes = sizeof(constraint),
++   };
++   if (kgsl_ioctl(fd, IOCTL_KGSL_SETPROPERTY, &prop)) {
++      if (errno == EINVAL || errno == ENOTSUP || errno == ENOSYS || errno == EOPNOTSUPP || errno == ENODEV)
++         __atomic_store_n(&unsupported, true, __ATOMIC_RELEASE);
++      else
++         drm_err("L3_PWR_CONSTRAINT on context %u failed: %s", drawctxt_id, strerror(errno));
++      return false;
++   }
++   return true;
++}
++
+ /* sched_setattr's argument (linux/sched/types.h, which bionic does not export). */
+ struct kgsl_sched_attr {
+    uint32_t size, sched_policy;
+@@ -1725,7 +1758,10 @@
+ static uint32_t
+ kgsl_vcpu_uclamp_value(void)
+ {
+-   static uint64_t value = 1024;
++   /* ONEIOS (0015): default Turbo clamp 640 (and Interactive Mid 384, matching Samsung One UI Hyper UCLAMP_MIN_BOOST
++    * 350-400) instead of 1024, avoiding blanket 3.4 GHz core pinning and 95 C thermal throttling. Still overrideable
++    * via DRM2KGSL_VCPU_UCLAMP_MIN / DRM2KGSL_VCPU_UCLAMP_FILE. */
++   static uint64_t value = 640;
+    static const char *file;
+    if (!file) {
+       kgsl_parse_u64_env("DRM2KGSL_VCPU_UCLAMP_MIN", &value);
+@@ -1759,8 +1795,19 @@
+ static void
+ kgsl_vcpu_sync_locked(void)
+ {
+-   const bool now = g_vcpu_animating > 0 && !g_vcpu_idle;
+-   const uint32_t value = now ? kgsl_vcpu_uclamp_value() : 0;
++   uint32_t value = 0;
++   if (!g_vcpu_idle) {
++      const uint32_t max_u = kgsl_vcpu_uclamp_value();
++      if (__atomic_load_n(&g_oneios_driven, __ATOMIC_ACQUIRE)) {
++         const int tier = __atomic_load_n(&g_oneios_tier, __ATOMIC_ACQUIRE);
++         if (tier >= 2 && g_vcpu_animating > 0)
++            value = max_u;
++         else if (tier == 1)
++            value = MIN2(384u, max_u);
++      } else if (g_vcpu_animating > 0) {
++         value = max_u;
++      }
++   }
+    /* OneiOS (0008): a VMM that runs its guest's threads outside its vCPU threads (xnuhost: each iOS thread is a thread of
+     * its task's own process) takes the clamp itself, through this hook: a clamp on its vCPU threads alone reached nothing
+     * (xnuhost names them xnu-cpuN, so the walk below found "0 of 0 threads"), and the walk reads a directory, which the
+@@ -1825,10 +1872,8 @@
+ kgsl_vcpu_set_idle(bool idle)
+ {
+    pthread_mutex_lock(&g_vcpu_lock);
+-   if (g_vcpu_idle != idle) {
+-      g_vcpu_idle = idle;
+-      kgsl_vcpu_sync_locked();
+-   }
++   g_vcpu_idle = idle;
++   kgsl_vcpu_sync_locked();
+    pthread_mutex_unlock(&g_vcpu_lock);
+ }
+ 
+@@ -2037,22 +2082,35 @@
+ /* ONEIOS (0008): the level from xnuhost's policy (src/gpu3d_kgsl.c). The top: the deadline queues carry KGSL's highest level at
+  * their next submission and the hold runs to DRM2KGSL_PWR_HOLD_MS after this call. The governor's: their constraint goes off at
+  * their next submission and the hold stops now (KGSL lets the last renewal expire, its idle timer, then the governor decides).
+- * Replaces 0002-0006's rules: every render-server submission at the top and 150 ms after it, whatever the frame needed. */
++ * ONEIOS (0015): extended to 3 tiers: 0 = Governor (no constraints, uclamp 0), 1 = Interactive Mid (no PWR_MAX keep-alives,
++ * L3 boost on, uclamp 384; Rust holds min_pwrlevel floor), 2 = Turbo Top (PWR_MAX + L3 boost + keep-alives, uclamp 640). */
+ void
+-drm2kgsl_renderer_set_level(int top)
++drm2kgsl_renderer_set_tier(int tier)
+ {
+-   __atomic_store_n(&g_oneios_top, top != 0, __ATOMIC_RELEASE);
++   if (tier < 0)
++      tier = 0;
++   else if (tier > 2)
++      tier = 2;
++   __atomic_store_n(&g_oneios_tier, tier, __ATOMIC_RELEASE);
++   __atomic_store_n(&g_oneios_top, tier >= 2, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_oneios_driven, true, __ATOMIC_RELEASE);
+-   if (top) {
++   if (tier >= 2) {
+       oneios_hold_extend();
+       return;
+    }
+    pthread_mutex_lock(&g_hold.lock);
+    const uint64_t now = oneios_now_ns();
+    if (g_hold.until > now)
+       g_hold.until = now;
+-   kgsl_vcpu_set_idle(true);   /* ONEIOS (0014): drop vCPU boost immediately when leaving top level */
++   /* ONEIOS (0015): tier 1 (Mid) applies uclamp 384 immediately (even pre-submit on touch-down); tier 0 drops to 0. */
++   kgsl_vcpu_set_idle(tier == 0);
+    pthread_mutex_unlock(&g_hold.lock);
++}
++
++void
++drm2kgsl_renderer_set_level(int top)
++{
++   drm2kgsl_renderer_set_tier(top ? 2 : 0);
+ }
+ 
+ /* ONEIOS (0008): a background context's queue, at its submission: KGSL's lowest level while the context is told so
+@@ -2108,15 +2166,22 @@
+          kctx->constraint_on = false;
+          kgsl_vcpu_animating(-1);   /* ONEIOS (0012): release vCPU boost refcount when lowest-level clears constraint */
+       }
++      if (kctx->l3_on && kgsl_set_l3_constraint(kctx->base.fd, drawctxt_id, false))
++         kctx->l3_on = false;
+       oneios_lowest_update(kctx, drawctxt_id);
+       return;
+    }
+    oneios_lowest_update(kctx, drawctxt_id);
+    const bool want = kgsl_constraint_now(kctx);
+    if (want != kctx->constraint_on && kgsl_set_pwr_constraint(kctx->base.fd, drawctxt_id, want)) {
+       kctx->constraint_on = want;
+       kgsl_vcpu_animating(want ? 1 : -1);
+    }
++   const bool want_l3 = __atomic_load_n(&g_oneios_driven, __ATOMIC_ACQUIRE)
++      ? (kctx->oneios_class != OG_CLASS_BACKGROUND && __atomic_load_n(&g_oneios_tier, __ATOMIC_ACQUIRE) >= 1)
++      : want;
++   if (want_l3 != kctx->l3_on && kgsl_set_l3_constraint(kctx->base.fd, drawctxt_id, want_l3))
++      kctx->l3_on = want_l3;
+ }
+ 
+ static int

@@ -1,0 +1,171 @@
+Turnip's Darwin backend keeps the step and status of a failed start-up (watchOS)
+
+vk_startup_errorf's text goes nowhere readable on the device, so the plug-in's one-line log said only
+"vkEnumeratePhysicalDevices fail". The backend now keeps a short text of the last step and its status
+("V caps e00002c2", "L open 4147 e00002d5", ...; V is the virtio-gpu DRM context, L the legacy NativeAdreno
+connection) and exports it as tu_darwin_init_note(), which the watch plug-in reads when no device could be made.
+No behaviour changes.
+
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -200,6 +200,22 @@
+    NativeAdrenoAbiParams params;
+ } dw = { .lock = PTHREAD_MUTEX_INITIALIZER };
+ 
++/* OneiOS (watch): the last startup step and its status as a short text, which the Metal plug-in puts in its one-line log when the
++ * device cannot be made (a vk_startup_errorf goes nowhere readable on the device). "V ..." is the virtio-gpu DRM context, "L ..." the
++ * legacy NativeAdreno connection; the text ends with the status of the step that failed (an IOKit return, or a Mach one). */
++static char dw_init_note[48];
++extern "C" __attribute__((visibility("default"))) const char *tu_darwin_init_note(void);
++extern "C" __attribute__((visibility("default"))) const char *
++tu_darwin_init_note(void)
++{
++   return dw_init_note;
++}
++void
++dw_note(const char *step, unsigned status)
++{
++   snprintf(dw_init_note, sizeof dw_init_note, "%.30s %x", step, status);
++}
++
+ /* Preserve the native handle, CPU view and IOVA until the captured ring fence
+  * actually completed. An unrelated later submission never extends this lease.
+  * The queue grows with what is waiting; destruction never waits. */
+@@ -328,10 +344,19 @@
+ {
+    kern_return_t kr = dwv_open();
+    dw.virtgpu = kr == KERN_SUCCESS;
++   /* dwv_open notes the step it fails at itself. */
+    if (kr == KERN_SUCCESS)
++      dw_note("V open", kr);
++   if (kr == KERN_SUCCESS) {
+       kr = dw_call(NativeAdrenoMethodQuery, NULL, 0, &dw.params, sizeof(dw.params));
+-   if (kr == KERN_SUCCESS)
++      if (kr != KERN_SUCCESS)
++         dw_note("V query", kr);
++   }
++   if (kr == KERN_SUCCESS) {
+       kr = dw_call(NativeAdrenoMethodGetDeviceInfo, NULL, 0, &dw.info, sizeof(dw.info));
++      if (kr != KERN_SUCCESS)
++         dw_note("V devinfo", kr);
++   }
+    if (kr != KERN_SUCCESS) {
+       if (dw.virtgpu)
+          dwv_close();
+@@ -350,6 +375,7 @@
+    const bool virtgpu = dwv_enabled();
+    if (getenv("ONEIOS_VK_INIT"))
+       mesa_logi("oneios-vk-init pid=%d Turnip backend=%s", getpid(), virtgpu ? "DRM native" : "legacy NativeAdreno");
++   dw_note(virtgpu ? "V start" : "L start (no vgpu-3d)", 0);
+    if (virtgpu)
+       return dw_open_virtgpu(instance);
+    /* TU_DARWIN_SERVICE names the IOKit service (default: the AGX accelerator the original Metal discovery finds), TU_DARWIN_OPEN_TYPE its open
+@@ -364,12 +390,15 @@
+       open_type = 0;
+    io_service_t service = IOServiceGetMatchingService(
+       kIOMainPortDefault, IOServiceMatching(service_name));
+-   if (!service)
++   if (!service) {
++      dw_note("L no service", 0);
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
++   }
+ 
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), open_type, &dw.conn);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS) {
++      dw_note(open_type == 0x4147u ? "L open 4147" : "L open", kr);
+       return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                                "IOServiceOpen(%s, 0x%x) failed: 0x%x", service_name, open_type, kr);
+    }
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+@@ -239,6 +239,8 @@
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), DROIDVM_VIRTGPU_OPEN_TYPE, &dwv.conn);
+    IOObjectRelease(service);
+    DWV_INIT_LOG("DRM native IOServiceOpen type=%#x status=%#x", DROIDVM_VIRTGPU_OPEN_TYPE, kr);
++      if (kr != KERN_SUCCESS)
++         dw_note("V open", kr);
+    if (kr != KERN_SUCCESS)
+       return kr;
+    const uint32_t probe[2] = {DWV_TUNNEL_MAGIC, 0xffffffffu};
+@@ -250,6 +252,8 @@
+ 
+    pthread_mutex_lock(&dwv.lock);
+    DWV_INIT_LOG("DRM native selector=%u status=%#x", dwv.selector, kr);
++      if (kr != KERN_SUCCESS)
++         dw_note("V selector", kr);
+    const struct droidvm_virtgpu_get_caps get_caps = {DWV_CAPSET_DRM, 0};
+    if (kr == KERN_SUCCESS) {
+       kr = vg_call(DROIDVM_VIRTGPU_GET_CAPS, &get_caps, sizeof(get_caps), &dwv.caps, sizeof(dwv.caps));
+@@ -257,12 +261,16 @@
+                    kr, DWV_CAPSET_DRM, dwv.caps.wire_format, dwv.caps.major, dwv.caps.minor,
+                    dwv.caps.context_type, (unsigned long long)dwv.caps.chip_id, dwv.caps.gpu_id,
+                    dwv.caps.gmem_size, dwv.caps.priorities);
++      if (kr != KERN_SUCCESS)
++         dw_note("V caps", kr);
+    }
+    const struct droidvm_virtgpu_context_init init = {DWV_CAPSET_DRM, 64};
+    struct droidvm_virtgpu_context_init_reply context = {};
+    if (kr == KERN_SUCCESS) {
+       kr = vg_call(DROIDVM_VIRTGPU_CONTEXT_INIT, &init, sizeof(init), &context, sizeof(context));
+       DWV_INIT_LOG("CONTEXT_INIT status=%#x context=%u", kr, context.context_id);
++      if (kr != KERN_SUCCESS)
++         dw_note("V ctx init", kr);
+    }
+    /* The msm shmem: a host blob (blob id 0) the host carves from its pool, where it answers ccmds. */
+    const struct droidvm_virtgpu_create_blob shmem = {DROIDVM_VIRTGPU_BLOB_MEM_HOST3D, DROIDVM_VIRTGPU_BLOB_FLAG_MAPPABLE,
+@@ -271,12 +279,16 @@
+    if (kr == KERN_SUCCESS) {
+       kr = vg_call(DROIDVM_VIRTGPU_CREATE_BLOB, &shmem, sizeof(shmem), &blob, sizeof(blob));
+       DWV_INIT_LOG("CREATE_BLOB shmem status=%#x resource=%u handle=%u", kr, blob.resource_id, blob.handle);
++      if (kr != KERN_SUCCESS)
++         dw_note("V blob", kr);
+    }
+    const struct droidvm_virtgpu_handle handle = {blob.handle, 0};
+    struct droidvm_virtgpu_map_reply map = {};
+    if (kr == KERN_SUCCESS) {
+       kr = vg_call(DROIDVM_VIRTGPU_MAP, &handle, sizeof(handle), &map, sizeof(map));
+       DWV_INIT_LOG("MAP shmem status=%#x", kr);
++      if (kr != KERN_SUCCESS)
++         dw_note("V map", kr);
+    }
+    if (kr == KERN_SUCCESS) {
+       dwv.shmem = (volatile uint8_t *)(uintptr_t)map.address;
+@@ -284,10 +296,14 @@
+       dwv.seqno = 0;
+       dwv.va_start = vg_get_param(DWV_MSM_PARAM_VA_START, &kr);
+       DWV_INIT_LOG("MSM_PARAM_VA_START status=%#x value=%#llx", kr, (unsigned long long)dwv.va_start);
++      if (kr != KERN_SUCCESS)
++         dw_note("V va start", kr);
+    }
+    if (kr == KERN_SUCCESS) {
+       dwv.va_size = vg_get_param(DWV_MSM_PARAM_VA_SIZE, &kr);
+       DWV_INIT_LOG("MSM_PARAM_VA_SIZE status=%#x value=%#llx", kr, (unsigned long long)dwv.va_size);
++      if (kr != KERN_SUCCESS)
++         dw_note("V va size", kr);
+    }
+    /* Asking for the fault count is what has drm2kgsl count this context's GPU resets in the shmem's global_faults (GetStatus);
+     * a host without that answers 0 and counts only refused submissions (async_error). */
+@@ -302,6 +318,8 @@
+    if (kr == KERN_SUCCESS) {
+       kr = vg_ioctl_simple(DWV_MSM_SUBMITQUEUE_NEW, &queue, sizeof(queue));
+       DWV_INIT_LOG("SUBMITQUEUE_NEW status=%#x", kr);
++      if (kr != KERN_SUCCESS)
++         dw_note("V queue", kr);
+    }
+    if (kr == KERN_SUCCESS) {
+       dwv.queue_id = queue.id;
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
+--- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
++++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
+@@ -13,6 +13,8 @@
+ 
+ /* TU_DARWIN_VIRTGPU=1 */
+ bool dwv_enabled(void);
++/* OneiOS (watch): the last startup step and its status, for tu_darwin_init_note (tu_knl_darwin.cc). */
++void dw_note(const char *step, unsigned status);
+ /* The DRM context, its msm shmem and its submit queue; closing the connection ends them all. */
+ kern_return_t dwv_open(void);
+ uint32_t dwv_priorities(void);

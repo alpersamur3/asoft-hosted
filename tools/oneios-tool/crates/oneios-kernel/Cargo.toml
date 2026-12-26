@@ -1,0 +1,42 @@
+[package]
+name = "oneios-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+# the JSON outputs (objects.json, the reports, the build record) and their key order: json.
+oneios-common.workspace = true
+# The kernelcache reader (XnuPrelink's kc_image.py) for the layout tools.
+oneios-prelink.workspace = true
+sha2.workspace = true
+# prepare-xnu-source: Git's blob SHA-1 and the source corecrypto POST's keyed SHA-256.
+sha1 = "0.11"
+hmac = "0.12"
+rayon.workspace = true
+# Python's dict order where a generator iterates one (the bindings, the owned slots).
+indexmap = "2"
+# Mach-O: the compiled objects' symbols, sections and relocations (the vtable checks), the kernel's load commands
+# (the build record), the source corecrypto archive's members (the build record's "linked"). "unaligned": the tables
+# of an object file sit at any offset.
+object = { version = "0.37", default-features = false, features = ["read_core", "archive", "macho", "std", "unaligned"] }
+# The comment table of OriginalHidDeviceABI.h, the owner of a mangled name.
+regex = "1"
+# shutil.which (llvm-ar, llvm-nm, llvm-objcopy, llvm-objdump, xcrun) and subprocess's timeout.
+which = "8"
+wait-timeout = "0.2"
+# clang's ptrauth_string_discriminator: SipHash-2-4 with its fixed key.
+siphasher = "1"
+# series-check: the profiles and board.toml.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# kdk-headers: the xar table of contents (zlib, XML), the pbzx chunks (xz), the HEAD request for the download's
+# final URL.
+flate2 = "1"
+roxmltree = "0.20"
+# display-capture: display.sock (SOCK_SEQPACKET, SCM_RIGHTS), the frame's memfd; host-cc: uname's machine.
+libc.workspace = true
+memmap2.workspace = true
+lzma-rs = "0.3"
+ureq = "2"

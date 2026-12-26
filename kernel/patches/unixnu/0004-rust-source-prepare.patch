@@ -1,0 +1,42 @@
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -60,7 +60,8 @@ for PATCH in "$ROOT"/patches/xnu/*.patch "$ROOT"/kits/XnuPrelink/patches/*.patc
+ done
+ fi
+ export XNU_AVAILABILITY_PL=$ROOT/.cache/fakeroot/usr/local/libexec/availability.pl
+-python3 scripts/prepare-xnu-source.py
++# OneiOS: restore and verify the omitted public headers with oneios-kernel, not the Python preparer.
++"${ONEIOS_TOOL:-oneios-tool}" kernel prepare-xnu-source
+ # A Linux host builds with upstream clang and GNU tools (scripts/linux): rewrite the few sources that assume
+ # Apple's, and pass xnu's make what a Mac provides itself (host compiler, mig, memory and CPU counts).
+ XNU_HOST_MAKE_ARGS=()
+@@ -853,6 +854,6 @@ EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"
+ # corecrypto, so there is no source POST field to seal.
+ if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$CRYPTO_BOOTSTRAP_MODE" = source ] && [ "${ONEIOS_SKIP_SOURCE_SEAL:-0}" != 1 ]; then
+-  python3 scripts/seal-source-crypto-kernel.py \
++  "${ONEIOS_TOOL:-oneios-tool}" kernel seal-source-crypto \
+     build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped
+ fi
+ # The fileset prelink's naming reference (XnuPrelink emit_prelink.py --fileset-reference): the same patched source as a RELEASE
+diff --git a/scripts/unixnu/patches.py b/scripts/unixnu/patches.py
+--- a/scripts/unixnu/patches.py
++++ b/scripts/unixnu/patches.py
+@@ -1,6 +1,7 @@
+ """Ordered XNU patch series and target-local source preparation."""
+ import hashlib
+ import json
++import os
+ import shutil
+ 
+ from .profiles import resolve_path
+@@ -61,7 +62,8 @@ def prepare(ctx, modules):
+                 shutil.rmtree(work)
+                 raise Error(f'XNU patch {path}: {error}') from error
+         # A fresh clone lacks the public headers newer xnu omits (TrustCache among them); archives compile against it before the kernel build.
+-        run(['python3', ctx.tree / 'scripts/prepare-xnu-source.py'], cwd=ctx.tree)
++        # OneiOS: the Rust preparer verifies the same Git blobs and restores DriverKit, crypto and TrustCache.
++        run([os.environ.get('ONEIOS_TOOL', 'oneios-tool'), 'kernel', 'prepare-xnu-source'], cwd=ctx.tree)
+         stamp.write_text(json.dumps(signature, indent=2) + '\n')
+     patch_list = ctx.work / 'xnu-patches.list'
+     patch_list.write_text(''.join(str(path) + '\n' for path in selected))

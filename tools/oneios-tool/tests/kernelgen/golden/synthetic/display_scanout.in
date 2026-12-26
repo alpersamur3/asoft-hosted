@@ -1,0 +1,27 @@
+// A made-up source for the edit list "display" SCANOUT: every anchor once, between lines of its own.
+// (before anchor 0)
+    uint32_t width, height, id;
+    bool prepared, usable;
+};
+// (before anchor 1)
+struct Frame { IOService *display; IOMemoryDescriptor *memory; uint64_t stride; uint32_t width, height; uint64_t work, holds; int pid; };
+// (before anchor 2)
+        struct { Header h; uint32_t id, format, width, height; } cmd = {{0x101, 0, 0, 0, 0, {}}, r.id, 2, uint32_t(stride / 4), height};
+// (before anchor 3)
+                scanout = {{0x10d, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, 0, r.id, r.width, r.height, 2, 0, {uint32_t(r.stride)}, {}};
+            status = DroidVMVirtioGpu::post(&scanout, sizeof scanout, nullptr, 0, sizeof(Header), true, &posted->tickets[posted->count]);
+// (before anchor 4)
+                scanout = {{0x10d, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, 0, r.id, r.width, r.height, 2, 0, {uint32_t(r.stride)}, {}};
+            status = send(scanout);
+// (before anchor 5)
+    for (auto &r : resources) if (r.memory == frame.memory && r.usable && r.id && r.stride == frame.stride &&
+        r.width == frame.width && r.height == frame.height) { r.used = ++useClock; return &r; }
+// (before anchor 6)
+    IOReturn status = create(*slot, frame.memory, frame.stride, frame.width, frame.height, true);
+// (before anchor 7)
+extern "C" bool droidvm_virtio_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height) {
+// (before anchor 8)
+        pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid};
+// (before anchor 9)
+        if (!pending.memory && !bootDirty) {
+// (the end)

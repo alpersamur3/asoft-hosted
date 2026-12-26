@@ -1,0 +1,123 @@
+# 0116 (2026-12-02): skip advisory MADV_FREE_REUSABLE / MADV_FREE refmod unmaps while system RAM and the task's
+# jetsam footprint both have generous headroom.
+#
+# On hosted XNU every madvise(MADV_FREE_REUSABLE) / madvise(MADV_FREE) clears referenced+modified bits in the pmap,
+# flushing the host mapping (task_unmap + order: unmap + user TLB lock contention), and libmalloc immediately touches
+# ~95% of those pages again on the next frame (fast fills + maps by release). On the S24 Ultra (5888 MiB locked RAM,
+# 2250-2660 MiB memorystatus available, 0 jetsam kills) 30 s of swiping triggered 66,209 madvise calls (backboardd
+# alone: 35,709 x 334 us = 11.93 s), 144,636 refmod unmaps, 134,744 fast fills, 18.94 s user TLB word contention,
+# 51.19 s maps by release, and 7.38 s synchronous order: unmap.
+#
+# Both MADV_FREE_REUSABLE and MADV_FREE are strictly advisory: leaving pages dirty/non-reusable is spec-compliant
+# and preserves zero data-loss safety (pageout compresses dirty pages normally if RAM ever tightens). Skipping only
+# ranges <= 4 MiB while memorystatus_available_pages >= 1024 MiB and the map's phys_footprint stays below half its
+# jetsam limit keeps large reclaims and tight-limit daemons unchanged. Boot-arg oneios-madv-reusable-skip=0 restores
+# stock behavior.
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -14634,6 +14634,52 @@ vm_behavior_set_zero_wired_pages_preflight(
+ 	return KERN_SUCCESS;
+ }
+ 
++#if XNU_HOSTED
++/*
++ * 0116: advisory MADV_FREE_REUSABLE / MADV_FREE skip when both system memory and this task's jetsam limit have
++ * ample headroom (oneios-madv-reusable-skip=0 restores stock refmod unmap behavior).
++ */
++TUNABLE(uint32_t, hosted_madv_reusable_skip, "oneios-madv-reusable-skip", 1);
++static uint64_t hosted_madv_skipped_reusable, hosted_madv_skipped_free;
++
++static bool
++hosted_madv_should_skip(vm_map_t map, vm_map_size_t bytes, bool reusable)
++{
++	extern uint32_t memorystatus_available_pages;
++
++	if (hosted_madv_reusable_skip == 0) {
++		return false;
++	}
++	if (map == NULL || map->pmap == NULL || map->pmap == kernel_pmap || map->pmap->ledger == NULL) {
++		return false;
++	}
++	if (bytes == 0 || bytes > (4ULL << 20)) {
++		return false;
++	}
++	if (memorystatus_available_pages < ((1024ULL << 20) >> PAGE_SHIFT)) {
++		return false;
++	}
++	ledger_amount_t limit = 0, bal = 0;
++	if (ledger_get_limit(map->pmap->ledger, task_ledgers.phys_footprint, &limit) == KERN_SUCCESS &&
++	    limit > 0 && limit < LEDGER_LIMIT_INFINITY) {
++		if (ledger_get_balance(map->pmap->ledger, task_ledgers.phys_footprint, LEO_SETTLE, &bal) != KERN_SUCCESS ||
++		    bal < 0 || (uint64_t)bal + bytes >= (uint64_t)limit / 2) {
++			return false;
++		}
++	}
++	os_atomic_inc(reusable ? &hosted_madv_skipped_reusable : &hosted_madv_skipped_free, relaxed);
++	return true;
++}
++
++void hosted_madv_skip_stats(uint64_t out[2]);
++void
++hosted_madv_skip_stats(uint64_t out[2])
++{
++	out[0] = os_atomic_load(&hosted_madv_skipped_reusable, relaxed);
++	out[1] = os_atomic_load(&hosted_madv_skipped_free, relaxed);
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  *	vm_map_behavior_set:
+  *
+@@ -14736,6 +14782,13 @@ vm_map_behavior_set(
+ 		break;
+ 
+ 	case VM_BEHAVIOR_FREE:
++#if XNU_HOSTED
++		if (hosted_madv_reusable_skip != 0 && end > start &&
++		    hosted_madv_should_skip(map, end - start, false)) {
++			kr = KERN_SUCCESS;
++			break;
++		}
++#endif /* XNU_HOSTED */
+ 		kr = vm_map_msync(map, start, end - start, VM_SYNC_KILLPAGES | VM_SYNC_CONTIGUOUS);
+ 		break;
+ 
+@@ -15107,6 +15160,15 @@ vm_map_reusable_pages(
+ 		vmlp_api_end(VM_MAP_REUSABLE_PAGES, kr);
+ 		return kr;
+ 	}
++#if XNU_HOSTED
++	if (hosted_madv_reusable_skip != 0 && end > start &&
++	    hosted_madv_should_skip(ctx->vmlc_map, end - start, true)) {
++		vm_map_range_sh_unlock(ctx, &map);
++		vm_page_stats_reusable.reusable_pages_success++;
++		vmlp_api_end(VM_MAP_REUSABLE_PAGES, KERN_SUCCESS);
++		return KERN_SUCCESS;
++	}
++#endif /* XNU_HOSTED */
+ 
+ 	/*
+ 	 * Examine each vm_map_entry_t in the range.
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1404,6 +1404,18 @@ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
+ 			fast_last[0] = fast[0];
+ 			fast_last[1] = fast[1];
+ 		}
++		{
++			/* 0116 (vm_map.c): advisory MADV_FREE_REUSABLE / MADV_FREE skips */
++			extern uint32_t hosted_madv_reusable_skip;
++			extern void hosted_madv_skip_stats(uint64_t out[2]);
++			static uint64_t madv_last[2];
++			uint64_t madv_cur[2];
++			hosted_madv_skip_stats(madv_cur);
++			printf("oneios-perf:   0116: madvise skipped reusable %llu free %llu (oneios-madv-reusable-skip=%u)\n",
++			    madv_cur[0] - madv_last[0], madv_cur[1] - madv_last[1], hosted_madv_reusable_skip);
++			madv_last[0] = madv_cur[0];
++			madv_last[1] = madv_cur[1];
++		}
+ 		{
+ 			/* 0114 (bsd/dev/arm/systemcalls.c): oneios-cpu-diag's window lines, with it on only (the gate first) */
+ 			extern uint32_t hosted_cpu_diag;

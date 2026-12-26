@@ -1,0 +1,259 @@
+OneiOS 0007: support the Galaxy A56's Samsung Xclipse 540 (Exynos 1580 s5e8855,
+RDNA3 / GFX11) over the amdgpu virtio native context.
+
+Real SM-A566E hardware values from GitHub Issue #98 (`xnuhost.log`):
+  amdgpu 3.49.0, device 0x73a0 rev 0x00 external_rev 0x00 family 147 (0x93),
+  VA 0x8000000-0x800000000000 (high 0xffff800000000000-0xfffffffff8000000),
+  GB_ADDR_CONFIG 0x00000142, rings GFXx4 COMPUTEx3 (0 SDMA rings),
+  has_vm_always_valid = 0.
+
+Fixes:
+1. Allow DRM minor >= 49 when running over virtio (`info->is_virtio`), matching
+   Samsung's Android 15 kernel (`amdgpu 3.49.0`); every other `drm_minor` guard
+   in Mesa already falls back cleanly for 3.49.
+2. Identify Samsung Xclipse `FAMILY_XCLIPSE` (0x93 = 147, external_rev 0x00) in
+   `ac_identify_chip` (GFX 11.x -> `CHIP_PHOENIX` / `GFX11`, including custom
+   Samsung GFX 11.x minors such as 11.4; GFX 10.x -> `CHIP_REMBRANDT` / `GFX10_3`)
+   and in `ac_addrlib_create` / `addrlib` (`Addr::Lib::Create`, `Gfx11Lib`).
+3. Make `AMDGPU_INFO_FW_VERSION` non-fatal on virtio kernels older than 3.54 or
+   `FAMILY_XCLIPSE`, and fall back from `AMDGPU_INFO_MEMORY` to
+   `AMDGPU_INFO_VRAM_GTT` on virtio when the host driver lacks `AMDGPU_INFO_MEMORY`.
+4. Guard cache sizes, CU/SE counts, and GFX11 attribute-ring sizing when older
+   kernels or `sgpu` leave trailing `drm_amdgpu_info_device` fields (`gl2c_cache_size`,
+   `mall_size`, `cu_bitmap`) zeroed, avoiding divide-by-zero or a 0-byte
+   `attribute_pos_prim_ring` allocation.
+
+diff --git a/src/amd/addrlib/src/amdgpu_asic_addr.h b/src/amd/addrlib/src/amdgpu_asic_addr.h
+index 245a7bb..5f2c276 100644
+--- a/src/amd/addrlib/src/amdgpu_asic_addr.h
++++ b/src/amd/addrlib/src/amdgpu_asic_addr.h
+@@ -31,6 +31,7 @@
+ #define FAMILY_PHX     0x94 //# 148 / Phoenix
+ #define FAMILY_GFX1170 0x9A
+ #define FAMILY_RMB     0x92 //# 146 / Rembrandt
++#define FAMILY_XCLIPSE 0x93 //# 147 / Samsung Xclipse (Exynos s5e8855 Xclipse 540)
+ #define FAMILY_RPL     0x95 //# 149 / Raphael
+ #define FAMILY_MDN     0x97 //# 151 / Mendocino
+ #define FAMILY_NV4     0x98
+diff --git a/src/amd/addrlib/src/core/addrlib.cpp b/src/amd/addrlib/src/core/addrlib.cpp
+index b3d04f1..6eb60b2 100644
+--- a/src/amd/addrlib/src/core/addrlib.cpp
++++ b/src/amd/addrlib/src/core/addrlib.cpp
+@@ -222,6 +222,7 @@ ADDR_E_RETURNCODE Lib::Create(
+                     case FAMILY_NV3:
+                     case FAMILY_STX:
+                     case FAMILY_PHX:
++                    case FAMILY_XCLIPSE:
+                     case FAMILY_GFX1170:
+                         pLib = Gfx11HwlInit(&client);
+                         break;
+diff --git a/src/amd/addrlib/src/gfx11/gfx11addrlib.cpp b/src/amd/addrlib/src/gfx11/gfx11addrlib.cpp
+index b40d0f2..5b9f7ce 100644
+--- a/src/amd/addrlib/src/gfx11/gfx11addrlib.cpp
++++ b/src/amd/addrlib/src/gfx11/gfx11addrlib.cpp
+@@ -756,6 +756,7 @@ ChipFamily Gfx11Lib::HwlConvertChipFamily(
+             }
+             break;
+         case FAMILY_PHX:
++        case FAMILY_XCLIPSE:
+             m_settings.isPhoenix = 1;
+             break;
+         case FAMILY_GFX1170:
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 13e31a6..9f756a8 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -585,7 +585,8 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
+ 
+    /* Firmware wrongly reports 0 bytes of MALL being present on Navi33.
+     * Work around this by manually computing cache sizes. */
+-   if (info->gfx_level >= GFX11 && info->family != CHIP_NAVI33) {
++   if (info->gfx_level >= GFX11 && info->family != CHIP_NAVI33 &&
++       device_info->gl2c_cache_size != 0) {
+       info->tcp_cache_size = device_info->tcp_cache_size * 1024;
+       info->l1_cache_size = device_info->gl1c_cache_size * 1024;
+       info->l2_cache_size = device_info->gl2c_cache_size * 1024;
+@@ -633,7 +634,7 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
+          break;
+       case CHIP_REMBRANDT:
+       case CHIP_PHOENIX:
+-         info->l2_cache_size = info->num_tcc_blocks * 512 * 1024;
++         info->l2_cache_size = MAX2(info->num_tcc_blocks, 1u) * 512 * 1024;
+          break;
+       }
+    }
+@@ -735,6 +736,13 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *d
+          identify_chip2(HAWK_POINT1, PHOENIX);
+          identify_chip2(HAWK_POINT2, PHOENIX2);
+          break;
++      case FAMILY_XCLIPSE:
++         /* Samsung Exynos Xclipse (e.g. s5e8855 Xclipse 540, device 0x73a0, external_rev 0). */
++         if (info->ip[AMD_IP_GFX].ver_major == 10)
++            info->family = CHIP_REMBRANDT;
++         else
++            info->family = CHIP_PHOENIX;
++         break;
+       case FAMILY_STX:
+          identify_chip(STRIX1);
+          identify_chip(STRIX_HALO);
+@@ -770,12 +778,17 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *d
+       info->gfx_level = GFX11_7;
+    else if (info->ip[AMD_IP_GFX].ver_major == 11 && info->ip[AMD_IP_GFX].ver_minor == 5)
+       info->gfx_level = GFX11_5;
+-   else if (info->ip[AMD_IP_GFX].ver_major == 11 && info->ip[AMD_IP_GFX].ver_minor == 0)
++   else if (info->ip[AMD_IP_GFX].ver_major == 11 &&
++            (info->ip[AMD_IP_GFX].ver_minor == 0 || device_info->family == FAMILY_XCLIPSE))
+       info->gfx_level = GFX11;
+-   else if (info->ip[AMD_IP_GFX].ver_major == 10 && info->ip[AMD_IP_GFX].ver_minor == 3)
++   else if (info->ip[AMD_IP_GFX].ver_major == 10 &&
++            (info->ip[AMD_IP_GFX].ver_minor == 3 ||
++             (info->ip[AMD_IP_GFX].ver_minor != 1 && device_info->family == FAMILY_XCLIPSE)))
+       info->gfx_level = GFX10_3;
+    else if (info->ip[AMD_IP_GFX].ver_major == 10 && info->ip[AMD_IP_GFX].ver_minor == 1)
+       info->gfx_level = GFX10;
++   else if (device_info->family == FAMILY_XCLIPSE && info->ip[AMD_IP_GFX].ver_major == 0)
++      info->gfx_level = GFX11;
+    else if (info->ip[AMD_IP_GFX].ver_major == 9 || info->ip[AMD_IP_COMPUTE].ver_major == 9)
+       info->gfx_level = GFX9;
+    else if (info->ip[AMD_IP_GFX].ver_major == 8)
+@@ -1191,8 +1204,8 @@ void ac_fill_hw_info(struct radeon_info *info, const struct drm_amdgpu_info_devi
+    /* convert the shader/memory clocks from KHz to MHz */
+    info->max_gpu_freq_mhz = device_info->max_engine_clock / 1000;
+    info->memory_freq_mhz_effective = info->memory_freq_mhz = device_info->max_memory_clock / 1000;
+-   info->max_se = device_info->num_shader_engines;
+-   info->max_sa_per_se = device_info->num_shader_arrays_per_engine;
++   info->max_se = MAX2(device_info->num_shader_engines, 1u);
++   info->max_sa_per_se = MAX2(device_info->num_shader_arrays_per_engine, 1u);
+    info->num_cu_per_sh = device_info->num_cu_per_sh;
+    info->enabled_rb_mask = device_info->enabled_rb_pipes_mask;
+    info->enabled_rb_mask |= (uint64_t)device_info->enabled_rb_pipes_mask_hi << 32;
+@@ -1249,6 +1262,16 @@ void ac_fill_hw_info(struct radeon_info *info, const struct drm_amdgpu_info_devi
+       }
+    }
+ 
++   if (info->num_cu == 0) {
++      uint32_t fallback = device_info->cu_ao_mask;
++      if (!fallback) {
++         unsigned count = CLAMP(device_info->cu_active_number, 1u, 32u);
++         fallback = BITFIELD_MASK(count);
++      }
++      info->cu_mask[0][0] = fallback;
++      info->num_cu = util_bitcount(fallback);
++   }
++
+    if (info->gfx_level >= GFX10_3 && info->max_se > 1) {
+       uint32_t enabled_se_mask = 0;
+ 
+@@ -1279,6 +1302,9 @@ void ac_fill_hw_info(struct radeon_info *info, const struct drm_amdgpu_info_devi
+       info->num_se = info->max_se;
+    }
+ 
++   if (info->num_se == 0)
++      info->num_se = info->max_se;
++
+    info->num_rb = util_bitcount64(info->enabled_rb_mask);
+ 
+    /* On GFX10, only whole WGPs (in units of 2 CUs) can be disabled,
+@@ -1471,10 +1497,11 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
+    assert(info->drm_major == 3);
+    info->is_amdgpu = true;
+ 
+-   if (info->drm_minor < 54) {
++   const uint32_t min_drm_minor = info->is_virtio ? 49 : 54;
++   if (info->drm_minor < min_drm_minor) {
+       fprintf(stderr, "amdgpu: DRM version is %u.%u.%u, but this driver is "
+-                      "only compatible with 3.54.0 (kernel 6.6+) or later.\n",
+-              info->drm_major, info->drm_minor, info->drm_patchlevel);
++                      "only compatible with 3.%u.0 or later.\n",
++              info->drm_major, info->drm_minor, info->drm_patchlevel, min_drm_minor);
+       return AC_QUERY_GPU_INFO_FAIL;
+    }
+ 
+@@ -1518,23 +1545,26 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
+       return AC_QUERY_GPU_INFO_FAIL;
+    }
+ 
++   const bool fw_optional = info->is_virtio &&
++                            (info->drm_minor < 54 || device_info.family == FAMILY_XCLIPSE);
++
+    r = ac_drm_query_firmware_version(dev, AMDGPU_INFO_FW_GFX_ME, 0, 0, &info->me_fw_version,
+                                      &info->me_fw_feature);
+-   if (r) {
++   if (r && !fw_optional) {
+       fprintf(stderr, "amdgpu: ac_drm_query_firmware_version(me) failed.\n");
+       return AC_QUERY_GPU_INFO_FAIL;
+    }
+ 
+    r = ac_drm_query_firmware_version(dev, AMDGPU_INFO_FW_GFX_MEC, 0, 0, &info->mec_fw_version,
+                                      &info->mec_fw_feature);
+-   if (r) {
++   if (r && !fw_optional) {
+       fprintf(stderr, "amdgpu: ac_drm_query_firmware_version(mec) failed.\n");
+       return AC_QUERY_GPU_INFO_FAIL;
+    }
+ 
+    r = ac_drm_query_firmware_version(dev, AMDGPU_INFO_FW_GFX_PFP, 0, 0, &info->pfp_fw_version,
+                                      &info->pfp_fw_feature);
+-   if (r) {
++   if (r && !fw_optional) {
+       fprintf(stderr, "amdgpu: ac_drm_query_firmware_version(pfp) failed.\n");
+       return AC_QUERY_GPU_INFO_FAIL;
+    }
+@@ -1579,6 +1609,21 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
+    struct drm_amdgpu_memory_info meminfo = {0};
+ 
+    r = ac_drm_query_info(dev, AMDGPU_INFO_MEMORY, sizeof(meminfo), &meminfo);
++   if (r && info->is_virtio) {
++      struct drm_amdgpu_info_vram_gtt vg = {0};
++      r = ac_drm_query_info(dev, AMDGPU_INFO_VRAM_GTT, sizeof(vg), &vg);
++      if (!r) {
++         meminfo.vram.total_heap_size = vg.vram_size;
++         meminfo.vram.usable_heap_size = vg.vram_size;
++         meminfo.vram.max_allocation = vg.vram_cpu_accessible_size;
++         meminfo.cpu_accessible_vram.total_heap_size = vg.vram_cpu_accessible_size;
++         meminfo.cpu_accessible_vram.usable_heap_size = vg.vram_cpu_accessible_size;
++         meminfo.cpu_accessible_vram.max_allocation = vg.vram_cpu_accessible_size;
++         meminfo.gtt.total_heap_size = vg.gtt_size;
++         meminfo.gtt.usable_heap_size = vg.gtt_size;
++         meminfo.gtt.max_allocation = vg.vram_cpu_accessible_size;
++      }
++   }
+    if (r) {
+       fprintf(stderr, "amdgpu: ac_drm_query_info(memory) failed.\n");
+       return AC_QUERY_GPU_INFO_FAIL;
+@@ -1713,12 +1758,16 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
+       } else if (info->l3_cache_size_mb) {
+          info->attribute_ring_size_per_se = 1400 * 1024;
+       } else {
+-         assert(info->num_se == 1);
++         assert(info->num_se == 1 || info->family_id == FAMILY_XCLIPSE);
+ 
+          if (info->l2_cache_size >= 2 * 1024 * 1024)
+             info->attribute_ring_size_per_se = 768 * 1024;
+          else
+-            info->attribute_ring_size_per_se = info->l2_cache_size / 2;
++            info->attribute_ring_size_per_se = MAX2(info->l2_cache_size / 2, 256u * 1024u);
++
++         if (info->max_se > 1)
++            info->attribute_ring_size_per_se = MIN2(info->attribute_ring_size_per_se,
++                                                    (16u * 1024u * 1024u) / info->max_se);
+       }
+ 
+       /* The size must be aligned to 64K per SE and must be at most 16M in total. */
+diff --git a/src/amd/common/ac_surface.c b/src/amd/common/ac_surface.c
+index c488635..26b6e01 100644
+--- a/src/amd/common/ac_surface.c
++++ b/src/amd/common/ac_surface.c
+@@ -809,6 +809,12 @@ struct ac_addrlib *ac_addrlib_create(const struct radeon_info *info,
+    addrCreateInput.chipFamily = info->family_id;
+    addrCreateInput.chipRevision = info->chip_external_rev;
+ 
++   if (addrCreateInput.chipFamily == FAMILY_XCLIPSE) {
++      addrCreateInput.chipFamily = info->gfx_level >= GFX11 ? FAMILY_PHX : FAMILY_RMB;
++      if (addrCreateInput.chipRevision == 0)
++         addrCreateInput.chipRevision = 0x01;
++   }
++
+    if (addrCreateInput.chipFamily == FAMILY_UNKNOWN)
+       return NULL;
+ 

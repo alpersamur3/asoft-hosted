@@ -1,0 +1,30 @@
+#!/bin/sh
+# ld64 for a visionOS link, with changes to the arguments of the ld64 of this toolchain (ld64-956.6), which is older than visionOS:
+#  - it does not know the platform name xros that clang passes (`-platform_version xros 27.0 26.5`: "unknown platform name
+#    'xros'"), but takes the platform's number, 11 (PLATFORM_XROS);
+#  - `-undefined dynamic_lookup` makes it write "-undefined dynamic_lookup is deprecated on <platform>" through a table of
+#    platform names that has no entry 11, and it crashes (segmentation fault); meson's link tests pass it, and so does Mesa's
+#    `-Wl,-undefined,dynamic_lookup` for the wsi layer's weak entrypoints. Without it the link runs with `-undefined error`
+#    first; if it fails with undefined symbols, those are the ones `-U` names on a second run (`-U` is the same lookup at load
+#    time, for each symbol, and does not go through the table). A link with no undefined symbol is the first run's.
+# build.sh puts this file as `ld` in a folder of links to the real cctools and points IOS_LD at it (the folder is IOS_CCTOOLS:
+# strip and codesign_allocate are its other links). XROS_REAL_LD is the real ld.
+real=${XROS_REAL_LD:?XROS_REAL_LD}
+prev=
+dyn=0
+for a in "$@"; do
+  shift
+  [ "$prev" = -platform_version ] && [ "$a" = xros ] && a=11
+  if [ "$prev" = -undefined ] && [ "$a" = dynamic_lookup ]; then a=error; dyn=1; fi
+  prev=$a
+  [ "$a" = -demangle ] && continue   # (-U wants the mangled names: they are what the undefined-symbol list shows without it)
+  set -- "$@" "$a"
+done
+[ $dyn = 0 ] && exec "$real" "$@"
+log=$(mktemp "${TMPDIR:-/tmp}/xros-ld.XXXXXX") || exit 1
+trap 'rm -f "$log"' EXIT
+if "$real" "$@" 2> "$log"; then cat "$log" >&2; exit 0; fi
+syms=$(sed -n 's/^  "\(_[^"]*\)", referenced from:.*/\1/p' "$log" | sort -u)
+if [ -z "$syms" ]; then cat "$log" >&2; exit 1; fi
+for s in $syms; do set -- "$@" -U "$s"; done
+exec "$real" "$@"

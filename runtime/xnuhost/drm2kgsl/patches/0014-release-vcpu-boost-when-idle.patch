@@ -1,0 +1,184 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -1751,29 +1751,28 @@
+ /* OneiOS (0008): the VMM's own way to give its vCPUs' work the clamp; returns how many vCPU threads it set. Weak: crosvm has none. */
+ extern int drm2kgsl_vcpu_uclamp(uint32_t value) __attribute__((weak));
+ 
++static pthread_mutex_t g_vcpu_lock = PTHREAD_MUTEX_INITIALIZER;
++static int g_vcpu_animating;
++static bool g_vcpu_idle;        /* ONEIOS (0014): true while level/hold dropped to idle without a new submission yet */
++static uint32_t g_vcpu_applied; /* the clamp the vCPU threads carry */
++
+ static void
+-kgsl_vcpu_animating(int delta)
++kgsl_vcpu_sync_locked(void)
+ {
+-   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+-   static int animating;
+-   static uint32_t applied;   /* the clamp the vCPU threads carry */
+-   pthread_mutex_lock(&lock);
+-   const bool was = animating > 0;
+-   animating = MAX2(animating + delta, 0);
+-   const bool now = animating > 0;
+-   const uint32_t value = was != now && now ? kgsl_vcpu_uclamp_value() : 0;
++   const bool now = g_vcpu_animating > 0 && !g_vcpu_idle;
++   const uint32_t value = now ? kgsl_vcpu_uclamp_value() : 0;
+    /* OneiOS (0008): a VMM that runs its guest's threads outside its vCPU threads (xnuhost: each iOS thread is a thread of
+     * its task's own process) takes the clamp itself, through this hook: a clamp on its vCPU threads alone reached nothing
+     * (xnuhost names them xnu-cpuN, so the walk below found "0 of 0 threads"), and the walk reads a directory, which the
+     * phone's rules forbid. */
+-   if (was != now && value != applied && drm2kgsl_vcpu_uclamp) {
++   if (value != g_vcpu_applied && drm2kgsl_vcpu_uclamp) {
+       const int given = drm2kgsl_vcpu_uclamp(value);
+-      applied = value;
++      g_vcpu_applied = value;
+       static uint32_t told;
+       if (p_atomic_inc_return(&told) <= 16)
+          _drm_log(VIRGL_LOG_LEVEL_WARNING, "vCPU uclamp.min %u: given to the VMM (%d vCPU threads, and the guest threads they run)\n",
+                   (unsigned)value, given);
+-   } else if (was != now && value != applied) {
++   } else if (value != g_vcpu_applied) {
+       unsigned threads = 0, set = 0;
+       DIR *tasks = opendir("/proc/self/task");
+       if (tasks) {
+@@ -1800,13 +1799,37 @@
+          }
+          closedir(tasks);
+       }
+-      applied = value;
++      g_vcpu_applied = value;
+       static uint32_t logged;
+       if (p_atomic_inc_return(&logged) <= 16 || set != threads)
+          _drm_log(VIRGL_LOG_LEVEL_WARNING, "vCPU uclamp.min %u: %u of %u threads (%s)\n", (unsigned)value,
+                   set, threads, set == threads ? "ok" : strerror(errno));
+    }
+-   pthread_mutex_unlock(&lock);
++}
++
++static void
++kgsl_vcpu_animating(int delta)
++{
++   pthread_mutex_lock(&g_vcpu_lock);
++   g_vcpu_animating = MAX2(g_vcpu_animating + delta, 0);
++   if (delta > 0)
++      g_vcpu_idle = false;
++   kgsl_vcpu_sync_locked();
++   pthread_mutex_unlock(&g_vcpu_lock);
++}
++
++/* ONEIOS (0014): pause or resume the vCPU clamp when xnuhost drops the top level or the clock hold expires idle,
++ * so a burst that ends at Level::Top never leaves vCPU uclamp.min stuck at 1024 across idle periods.
++ * Lock order: g_hold.lock -> g_vcpu_lock. */
++static void
++kgsl_vcpu_set_idle(bool idle)
++{
++   pthread_mutex_lock(&g_vcpu_lock);
++   if (g_vcpu_idle != idle) {
++      g_vcpu_idle = idle;
++      kgsl_vcpu_sync_locked();
++   }
++   pthread_mutex_unlock(&g_vcpu_lock);
+ }
+ 
+ /* ONEIOS (0005): the clock held between the render server's frames. KGSL applies a context's power constraint to each
+@@ -1822,7 +1845,7 @@
+ static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+-   bool started, failed, holding;
++   bool started, failed, holding, kgsl_ok;
+    uint64_t until;          /* CLOCK_MONOTONIC ns */
+    int fd;
+    uint32_t drawctxt;
+@@ -1913,22 +1936,29 @@
+    pthread_mutex_lock(&g_hold.lock);
+    for (;;) {
+       while (oneios_now_ns() >= g_hold.until) {
+-         g_hold.holding = false;
++         if (g_hold.holding) {
++            g_hold.holding = false;
++            kgsl_vcpu_set_idle(true);   /* ONEIOS (0014): drop vCPU boost once the clock hold expires idle */
++         }
+          pthread_cond_wait(&g_hold.wake, &g_hold.lock);
+       }
+       if (!g_hold.holding) {
+          g_hold.holding = true;
+-         g_hold.holds++;
++         if (g_hold.kgsl_ok)
++            g_hold.holds++;
+       }
++      const bool do_kgsl = g_hold.kgsl_ok;
+       pthread_mutex_unlock(&g_hold.lock);
+-      const bool ok = oneios_hold_keepalive();
++      const bool ok = do_kgsl ? oneios_hold_keepalive() : true;
+       struct timespec gap = { 0, (long)ONEIOS_HOLD_PERIOD_NS };
+       nanosleep(&gap, NULL);
+       pthread_mutex_lock(&g_hold.lock);
+-      if (ok)
+-         g_hold.keepalives++;
+-      else if (++g_hold.failures == 1)
+-         drm_err("clock hold: a keep-alive submission failed: %s", strerror(errno));
++      if (do_kgsl) {
++         if (ok)
++            g_hold.keepalives++;
++         else if (++g_hold.failures == 1)
++            drm_err("clock hold: a keep-alive submission failed: %s", strerror(errno));
++      }
+    }
+    return NULL;
+ }
+@@ -1944,29 +1974,37 @@
+       kgsl_parse_u64_env("DRM2KGSL_PWR_HOLD_MS", &hold_ms);
+       read = true;
+    }
+-   if (hold_ms && !g_hold.failed) {
++   if (!g_hold.failed) {
+       if (!g_hold.started) {
+          pthread_t thread;
+          g_hold.started = true;
+-         if (!oneios_hold_setup() || pthread_create(&thread, NULL, oneios_hold_thread, NULL)) {
++         g_hold.kgsl_ok = hold_ms && oneios_hold_setup();
++         if (hold_ms && !g_hold.kgsl_ok)
++            drm_err("clock hold: off (%s): the governor alone picks the clock between frames", strerror(errno));
++         if (pthread_create(&thread, NULL, oneios_hold_thread, NULL)) {
+             g_hold.failed = true;
++            g_hold.kgsl_ok = false;
+             drm_err("clock hold: off (%s): the governor alone picks the clock between frames", strerror(errno));
+          } else {
+             pthread_detach(thread);
+-            if (__atomic_load_n(&g_oneios_driven, __ATOMIC_ACQUIRE))
+-               _drm_log(VIRGL_LOG_LEVEL_WARNING, "clock hold: the top level only for frames that need it (xnuhost's deadline policy), "
+-                        "to %llu ms after them\n", (unsigned long long)hold_ms);
+-            else
+-               _drm_log(VIRGL_LOG_LEVEL_WARNING, "clock hold: the top level from the render server's submissions to %llu ms after them\n",
+-                        (unsigned long long)hold_ms);
++            if (g_hold.kgsl_ok) {
++               if (__atomic_load_n(&g_oneios_driven, __ATOMIC_ACQUIRE))
++                  _drm_log(VIRGL_LOG_LEVEL_WARNING, "clock hold: the top level only for frames that need it (xnuhost's deadline policy), "
++                           "to %llu ms after them\n", (unsigned long long)hold_ms);
++               else
++                  _drm_log(VIRGL_LOG_LEVEL_WARNING, "clock hold: the top level from the render server's submissions to %llu ms after them\n",
++                           (unsigned long long)hold_ms);
++            }
+          }
+       }
+       if (!g_hold.failed) {
++         const uint64_t idle_ms = hold_ms ? hold_ms : 150;
+          g_hold.last_render = oneios_now_ns();
+-         g_hold.until = g_hold.last_render + hold_ms * 1000000ull;
++         g_hold.until = g_hold.last_render + idle_ms * 1000000ull;
+          pthread_cond_signal(&g_hold.wake);
+       }
+    }
++   kgsl_vcpu_set_idle(false);   /* ONEIOS (0014): resume vCPU boost for active top-level burst */
+    pthread_mutex_unlock(&g_hold.lock);
+ }
+ 
+@@ -2013,6 +2051,7 @@
+    const uint64_t now = oneios_now_ns();
+    if (g_hold.until > now)
+       g_hold.until = now;
++   kgsl_vcpu_set_idle(true);   /* ONEIOS (0014): drop vCPU boost immediately when leaving top level */
+    pthread_mutex_unlock(&g_hold.lock);
+ }
+ 

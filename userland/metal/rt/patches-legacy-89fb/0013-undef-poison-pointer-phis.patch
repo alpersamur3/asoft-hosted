@@ -1,0 +1,185 @@
+# Lower undef and poison pointer operands in arena, blob, and handle phis (MPS neural-network
+# kernels merge live threadgroup pointers with undef/poison across guarded branches). Ported
+# from ios-on-switch-lmao 33168dc2 onto 89fb42079 while preserving null-word thread arenas.
+diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/src/lower/access/blob.rs
+index abd32e1..7c4e6a3 100644
+--- a/crates/metal2vulkan/src/lower/access/blob.rs
++++ b/crates/metal2vulkan/src/lower/access/blob.rs
+@@ -137,7 +137,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
+     if !is_blob(cx, v)? {
+         return Ok(None);
+     }
+-    if super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
++    if super::phis::incoming(cx, v)?.is_some_and(|i| i.defined_constant) {
+         return Err(refuse());
+     }
+     Ok(Some(DemoteTy::ArenaOffset))
+diff --git a/crates/metal2vulkan/src/lower/access/handle.rs b/crates/metal2vulkan/src/lower/access/handle.rs
+index 2e62e97..e6a65a5 100644
+--- a/crates/metal2vulkan/src/lower/access/handle.rs
++++ b/crates/metal2vulkan/src/lower/access/handle.rs
+@@ -415,7 +415,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
+     handle_domain(cx, v, class)?;
+     // A phi's incoming constant would need a pointer constant's materialization, which the
+     // emitter's operands do not provide.
+-    if super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
++    if super::phis::incoming(cx, v)?.is_some_and(|i| i.defined_constant) {
+         return Err(refuse());
+     }
+     if identity_sampler(cx, v) {
+diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+index 4362dd7..c53211c 100644
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -942,6 +942,7 @@ pub(super) fn local_ptr(cx: &SelectCx<'_>, v: Value, home: Home) -> Result<Local
+     };
+     let k = cx.entry.module.consts().get(c).ok_or_else(refuse)?;
+     match (&k.value, home) {
++        (Const::Undef | Const::Poison, Home::Arena(_)) => Ok(LocalPtr::Offset(0)),
+         (Const::GlobalAddr(g), Home::Constant(i))
+             if cx
+                 .memory
+@@ -1014,7 +1015,7 @@ pub(super) fn local_ptr(cx: &SelectCx<'_>, v: Value, home: Home) -> Result<Local
+             ))
+         }
+         // The null pointer (or an undefined one) of an arena that keeps its first word for it.
+-        (Const::Null | Const::Undef | Const::Poison, Home::Arena(arena))
++        (Const::Null, Home::Arena(arena))
+             if arena_null(cx, arena) =>
+         {
+             Ok(LocalPtr::Offset(0))
+@@ -1044,7 +1045,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
+             Home::Arena(arena) => arena_null(cx, arena) && !i.not_null,
+             _ => false,
+         };
+-        if i.constant && !null_only {
++        if i.defined_constant && !null_only {
+             return Err(refuse());
+         }
+     }
+diff --git a/crates/metal2vulkan/src/lower/access/phis.rs b/crates/metal2vulkan/src/lower/access/phis.rs
+index ea3baef..f9d1a2a 100644
+--- a/crates/metal2vulkan/src/lower/access/phis.rs
++++ b/crates/metal2vulkan/src/lower/access/phis.rs
+@@ -32,8 +32,8 @@ pub struct PhiFacts {
+ /// What one pointer phi's incoming values hold.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(super) struct Incoming {
+-    /// Some incoming value is a constant.
+-    pub(super) constant: bool,
++    /// Some incoming value is a defined constant (neither `undef` nor `poison`).
++    pub(super) defined_constant: bool,
+     /// Some incoming value is a constant other than the null pointer (or an undefined one),
+     /// whatever its space.
+     pub(super) not_null: bool,
+@@ -86,7 +86,7 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+             continue;
+         }
+         m.tick(1)?;
+-        let mut constant = false;
++        let mut defined_constant = false;
+         let mut not_null = false;
+         let mut fat = None;
+         let mut not_wide = false;
+@@ -94,7 +94,8 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+             m.tick(1)?;
+             let is_const = matches!(x, Value::Const(_));
+             let null = pointer::null_constant(cx, *x);
+-            constant |= is_const;
++            let undef = pointer::undef_constant(cx, *x);
++            defined_constant |= is_const && !undef;
+             not_null |= is_const && !pointer::null_pointer_constant(cx, *x);
+             not_wide |= !null && (is_const || !dynamic::is_wide(cx, *x));
+             if fat.is_none() {
+@@ -115,7 +116,7 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+         facts.phis.insert(
+             id,
+             Incoming {
+-                constant,
++                defined_constant,
+                 not_null,
+                 fat: fat.unwrap_or(Fat::Plain),
+                 not_wide,
+diff --git a/crates/metal2vulkan/src/lower/access/pointer.rs b/crates/metal2vulkan/src/lower/access/pointer.rs
+index c2cf85d..64253a1 100644
+--- a/crates/metal2vulkan/src/lower/access/pointer.rs
++++ b/crates/metal2vulkan/src/lower/access/pointer.rs
+@@ -232,6 +232,15 @@ pub(super) fn null_constant(cx: &SelectCx<'_>, v: Value) -> bool {
+     ) && buffer_space(cx, v)
+ }
+ 
++pub(super) fn undef_constant(cx: &SelectCx<'_>, v: Value) -> bool {
++    let Value::Const(c) = v else { return false };
++    let Some(k) = cx.entry.module.consts().get(c) else {
++        return false;
++    };
++    matches!(k.value, Const::Undef | Const::Poison)
++        && matches!(cx.entry.module.types().get(k.ty), Some(Type::Ptr { .. }))
++}
++
+ /// The feature a handle of `class` is refused as, when no lowering here owns it: as its family
+ /// is for a parameter of that role (`lower::select::param_family`).
+ fn unlowered(class: HandleClass) -> Option<Feature> {
+@@ -614,14 +623,44 @@ pub fn null_operand(
+     null_value(fb, &DemoteTy::FatPtr { wide: false })
+ }
+ 
+-/// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: a null
+-/// pointer constant in the phi's representation, else `src`'s value.
++fn undef_source(cx: &EmitCx<'_>, v: ValueId) -> bool {
++    let Some(Value::Const(c)) = cx.plan.values.value(v) else {
++        return false;
++    };
++    let Some(k) = cx.entry.module.consts().get(c) else {
++        return false;
++    };
++    matches!(k.value, Const::Undef | Const::Poison)
++        && matches!(cx.entry.module.types().get(k.ty), Some(Type::Ptr { .. }))
++}
++
++fn undef_value(fb: &mut FunctionBuilder<'_>, ty: &DemoteTy) -> BResult<Option<SValue>> {
++    match ty {
++        DemoteTy::FatPtr { .. } => null_value(fb, ty),
++        DemoteTy::ArenaOffset => k32(fb, 0).map(Some),
++        DemoteTy::HandleIndex => k32(fb, crate::memory::handles::NULL_HANDLE).map(Some),
++        _ => Ok(None),
++    }
++}
++
++/// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: an undefined
++/// or null pointer constant in the phi's representation, else `src`'s value.
+ pub fn phi_incoming(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     phi: ValueId,
+     src: ValueId,
+ ) -> BResult<SValue> {
++    // Check `undef`/`poison` before `null_source` and `null_thread_source`: an `undef` feeding a
++    // handle, arena, or fat-pointer phi takes `undef_value` for the phi's representation.
++    let undef = undef_source(cx, src);
++    if undef {
++        if let Some(ty) = phi_ty(cx, phi) {
++            if let Some(x) = undef_value(fb, &ty)? {
++                return Ok(x);
++            }
++        }
++    }
+     // A null thread pointer into an arena that keeps its first word for null is offset 0
+     // (`memory::plan::ArenaLayout::null_word`); the families whose offsets have no null refuse
+     // a phi with a constant incoming value (`access::local::lowered_pointer`).
+@@ -629,14 +668,7 @@ pub fn phi_incoming(
+         return k32(fb, 0);
+     }
+     if null_source(cx, src) {
+-        let ty = cx
+-            .plan
+-            .phis
+-            .binary_search_by_key(&phi, |(v, _)| *v)
+-            .ok()
+-            .and_then(|i| cx.plan.phis.get(i))
+-            .map(|(_, t)| t.clone());
+-        if let Some(ty) = ty {
++        if let Some(ty) = phi_ty(cx, phi) {
+             if let Some(x) = null_value(fb, &ty)? {
+                 return Ok(x);
+             }

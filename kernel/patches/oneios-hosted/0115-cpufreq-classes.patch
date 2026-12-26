@@ -1,0 +1,68 @@
+diff --git a/osfmk/arm64/oneios_host.c b/osfmk/arm64/oneios_host.c
+index 5b6e49f..d60ecda 100644
+--- a/osfmk/arm64/oneios_host.c
++++ b/osfmk/arm64/oneios_host.c
+@@ -5,6 +5,10 @@
+  */
+ #include <stdint.h>
+ #include <sys/cdefs.h>
++#if XNU_HOSTED
++#include <kern/misc_protos.h>
++#include <pexpert/pexpert.h>
++#endif /* XNU_HOSTED */
+ 
+ /*
+  * Droid-VM's source-storage-start.patch calls this after the IOKit bootstrap when a board's source-built
+@@ -67,6 +71,41 @@ __attribute__((weak)) void
+ oneios_keystore_start(void)
+ {
+ }
++
++/*
++ * 0115 (fix-mia3-lsd-backboardd, 2026-12-01): which performance-control classes DroidVMCpufreq gives the P cluster.
++ * DroidVMCpufreq gives every thread group the E cluster and only the realtime, UI and above-UI classes the P cluster
++ * (droidvm_cpufreq_classes, 0x188); 0085's E -> P edges move a thread to P only when E is loaded, and a thread still
++ * starts on E when E has a free core. On the S24 Ultra the E vCPUs are A520s beside six faster cores; on the Xiaomi Mi
++ * A3 (SM6125) they are the four Kryo 260 Silver (Cortex-A53, capacity 572 of 1024) beside four Gold (A73). There the
++ * whole first-boot LaunchServices seeding (lsd, a default-class thread: 1274 apps and plug-ins at about 6 s each, more
++ * than the 2.3 h session of 2026-11-30 lasted, so it never saved and began again at every boot) ran on the A53s
++ * (xnuhost's `perf: qos:` default work 15-27% on each E vCPU, the A73s' default work 0-1%) while the A73s were 34-77%
++ * idle. oneios-cpufreq-classes=MASK (bit N: perfcontrol class N; xnuhost adds 0x3c8 = realtime, non-UI (default),
++ * UI, above-UI and user-initiated for host-device=xiaomi-mi-a3 only) replaces the mask before the device attaches, so
++ * those threads start on P and frequency boosts follow the same mask; XNU's P -> E spill takes what P cannot run.
++ * Without the boot argument nothing changes (the S24 Ultra's boot arguments do not carry it). The mask is read before
++ * DroidVMCpufreq's variable is touched, and the variable only when the board archive defines it (weak).
++ */
++extern volatile uint32_t droidvm_cpufreq_classes __attribute__((weak));
++
++static void
++oneios_cpufreq_classes(void)
++{
++	uint32_t mask = 0;
++	if (!PE_parse_boot_argn("oneios-cpufreq-classes", &mask, sizeof(mask))) {
++		return;
++	}
++	if (&droidvm_cpufreq_classes == NULL) {
++		printf("oneios-cpufreq: oneios-cpufreq-classes=0x%x, but DroidVMCpufreq is not linked: nothing changed\n", mask);
++		return;
++	}
++	/* classes 1 (idle) and 2 (kernel) never ask; keep the realtime class (3) on P whatever the mask says */
++	mask = (mask & 0x3f8u) | (1u << 3);
++	const uint32_t was = droidvm_cpufreq_classes;
++	droidvm_cpufreq_classes = mask;
++	printf("oneios-cpufreq: classes on the P cluster and boosted 0x%x (was 0x%x; oneios-cpufreq-classes)\n", mask, was);
++}
+ #endif /* XNU_HOSTED */
+ 
+ void oneios_board_late_start(void);
+@@ -74,6 +113,10 @@ void oneios_board_late_start(void);
+ void
+ oneios_board_late_start(void)
+ {
++#if XNU_HOSTED
++	/* 0115: before DroidVMCpufreq attaches and the first thread group is given its clusters */
++	oneios_cpufreq_classes();
++#endif /* XNU_HOSTED */
+ 	droidvm_cpufreq_attach();
+ 	oneios_drivers_start();
+ #if XNU_HOSTED

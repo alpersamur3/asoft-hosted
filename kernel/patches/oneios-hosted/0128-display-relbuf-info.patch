@@ -1,0 +1,103 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 7a31d64..a3ecb33 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -1315,6 +1315,17 @@ OSDefineMetaClassAndAbstractStructors( IOUserClient, IOService )
+ IOLock       * gIOUserClientOwnersLock;
+ 
+ static TUNABLE(bool, gEnforcePowerEntitlement, "enforce-power-entitlement", false);
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0128): opt-in 24B156 IOMobileFramebufferRelbufInfo (oneios-display-relbuf=1, default 0).
++ * Routes notification port type 7, EnableNotifications selector 72 (type 7), and client close/free detach to
++ * OneiOSDisplay.cpp without cloning arm64e PAC-signed user-client vtables. Gate checked before any dereference.
++ */
++static TUNABLE(uint32_t, hosted_display_relbuf, "oneios-display-relbuf", 0);
++extern "C" bool oneios_display_relbuf_register_port(IOUserClient *client, mach_port_t port, IOReturn *status) __attribute__((weak_import));
++extern "C" bool oneios_display_relbuf_enable(IOUserClient *client, uint64_t callback, uint64_t refCon, IOReturn *status) __attribute__((weak_import));
++extern "C" void oneios_display_relbuf_detach(IOUserClient *client) __attribute__((weak_import));
++#endif /* XNU_HOSTED */
+ 
+ static_assert(offsetof(IOUserClient, __opaque_end) -
+     offsetof(IOUserClient, __opaque_start) == sizeof(void *) * 9,
+@@ -1994,6 +2005,11 @@ IOUserClient::filterForTask(task_t task, io_filter_policy_t addFilterPolicy)
+ void
+ IOUserClient::free()
+ {
++#if XNU_HOSTED
++	if (hosted_display_relbuf == 1 && &oneios_display_relbuf_detach) {
++		oneios_display_relbuf_detach(this);
++	}
++#endif /* XNU_HOSTED */
+ 	if (mappings) {
+ 		mappings->release();
+ 	}
+@@ -5536,6 +5552,11 @@ is_io_service_close(
+ 	IOStatisticsClientCall();
+ 
+ 	if (client->sharedInstance || OSCompareAndSwap8(0, 1, &client->closed)) {
++#if XNU_HOSTED
++		if (hosted_display_relbuf == 1 && &oneios_display_relbuf_detach) {
++			oneios_display_relbuf_detach(client);
++		}
++#endif /* XNU_HOSTED */
+ 		client->ipcEnter(kIPCLockWrite);
+ 		client->clientClose();
+ 		client->ipcExit(kIPCLockWrite);
+@@ -5585,6 +5606,15 @@ is_io_connect_set_notification_port(
+ 	IOStatisticsClientCall();
+ 
+ 	client->ipcEnter(kIPCLockWrite);
++#if XNU_HOSTED
++	if (hosted_display_relbuf == 1 && notification_type == 7 && &oneios_display_relbuf_register_port) {
++		IOReturn relbuf_ret = kIOReturnSuccess;
++		if (oneios_display_relbuf_register_port(client, port, &relbuf_ret)) {
++			client->ipcExit(kIPCLockWrite);
++			return relbuf_ret;
++		}
++	}
++#endif /* XNU_HOSTED */
+ 	ret = client->registerNotificationPort( port, notification_type,
+ 	    (io_user_reference_t) reference );
+ 	client->ipcExit(kIPCLockWrite);
+@@ -5606,6 +5636,15 @@ is_io_connect_set_notification_port_64(
+ 	IOStatisticsClientCall();
+ 
+ 	client->ipcEnter(kIPCLockWrite);
++#if XNU_HOSTED
++	if (hosted_display_relbuf == 1 && notification_type == 7 && &oneios_display_relbuf_register_port) {
++		IOReturn relbuf_ret = kIOReturnSuccess;
++		if (oneios_display_relbuf_register_port(client, port, &relbuf_ret)) {
++			client->ipcExit(kIPCLockWrite);
++			return relbuf_ret;
++		}
++	}
++#endif /* XNU_HOSTED */
+ 	ret = client->registerNotificationPort( port, notification_type,
+ 	    reference );
+ 	client->ipcExit(kIPCLockWrite);
+@@ -6477,9 +6516,22 @@ is_io_connect_method
+ 	}
+ 	if (kIOReturnSuccess == ret) {
+ #if XNU_HOSTED
+-		hosted_display_trim_layers(client, selector, inputMD == NULL ? inband_input : NULL, inband_inputCnt);
+-#endif
++		bool relbuf_handled = false;
++		if (hosted_display_relbuf == 1 && selector == 72 && scalar_inputCnt >= 3 &&
++		    scalar_input[2] == 7 && &oneios_display_relbuf_enable) {
++			IOReturn relbuf_ret = kIOReturnSuccess;
++			if (oneios_display_relbuf_enable(client, scalar_input[0], scalar_input[1], &relbuf_ret)) {
++				ret = relbuf_ret;
++				relbuf_handled = true;
++			}
++		}
++		if (!relbuf_handled) {
++			hosted_display_trim_layers(client, selector, inputMD == NULL ? inband_input : NULL, inband_inputCnt);
++			ret = client->callExternalMethod( selector, &args );
++		}
++#else
+ 		ret = client->callExternalMethod( selector, &args );
++#endif
+ #if XNU_HOSTED
+ 		hosted_iouc_trace(client, selector, &args, ret);
+ 		hosted_display_power(client, selector, scalar_input, scalar_inputCnt, ret);

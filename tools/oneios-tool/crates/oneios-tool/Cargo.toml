@@ -1,0 +1,41 @@
+[package]
+name = "oneios-tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "oneios-tool"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+oneios-sym.workspace = true
+oneios-ksym.workspace = true
+oneios-log.workspace = true
+oneios-image.workspace = true
+oneios-prelink.workspace = true
+oneios-kernel.workspace = true
+oneios-ioslog.workspace = true
+oneios-phone.workspace = true
+oneios-package.workspace = true
+oneios-testkit.workspace = true
+oneios-serve.workspace = true
+oneios-tweaks.workspace = true
+oneios-imagebuild.workspace = true
+oneios-json.workspace = true
+oneios-ios.workspace = true
+oneios-conf.workspace = true
+oneios-a64.workspace = true
+oneios-corefp.workspace = true
+oneios-sapd.workspace = true
+oneios-common.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+# tests/serve.rs: the lines of `serve`, and SIGTERM to it
+libc.workspace = true
+# the log-bundle test un-base64s the streamed zip
+base64 = "0.22"

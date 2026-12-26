@@ -1,0 +1,36 @@
+# Allow Type1D and Type1DArray textures as render pass attachments (using TYPE_1D /
+# TYPE_1D_ARRAY image views in attachment_view), fixing cameracaptured RenderPassKind::TextureType.
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 3bfc4fb..b3e0d45 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5565,7 +5565,9 @@ pub(crate) trait TextureObject {
+         let gap = |kind| Err(Error::Unsupported(Gap::RenderPass { kind }));
+         let plane = match (d.texture_type, plane) {
+             (
+-                TextureType::Type2D
++                TextureType::Type1D
++                | TextureType::Type1DArray
++                | TextureType::Type2D
+                 | TextureType::Type2DArray
+                 | TextureType::Cube
+                 | TextureType::CubeArray
+@@ -5630,9 +5632,15 @@ pub(crate) trait TextureObject {
+                     base_array_layer: first,
+                     layer_count: layers,
+                 };
+-                let kind = match layers {
+-                    1 => vk::ImageViewType::TYPE_2D,
+-                    _ => vk::ImageViewType::TYPE_2D_ARRAY,
++                let is_1d = matches!(
++                    d.texture_type,
++                    TextureType::Type1D | TextureType::Type1DArray
++                );
++                let kind = match (is_1d, layers) {
++                    (true, 1) => vk::ImageViewType::TYPE_1D,
++                    (true, _) => vk::ImageViewType::TYPE_1D_ARRAY,
++                    (false, 1) => vk::ImageViewType::TYPE_2D,
++                    (false, _) => vk::ImageViewType::TYPE_2D_ARRAY,
+                 };
+                 // SAFETY: the image is bound, of the texture's format, holds the level and layers
+                 // (the texture's own, which lie in its image), or the level's depth plane, of a 3D

@@ -1,0 +1,115 @@
+{
+  "target": "RealityDevice14,1 24N120",
+  "cache_uuid": "E42E5045-A7DB-3F71-AB70-A27E186047CB",
+  "symbols_uuid": "7056E995-6B3F-3A77-82DC-758852DF4B80",
+  "source": "external/NativeMetal b0d6a07 and later NativeAdrenoMetalPlugin.mm, whose constants are the iPad17,3 24A446 cache's; the hooks file of 24A446 (userland/metal/hooks/iPhone18,2-24A446.json) and of the watch (Watch7,1-24S118.json) name the same items, so every item here has the same upstream address as there. TWO ITEMS HAVE NO COUNTERPART IN VISIONOS (framebuffer_pixel_format and its branch, below): they are given the nearest real addresses and are inert",
+  "how": "visionOS 27.2 24N120 (RealityDevice14,1 / N301OS, arm64e), OS volume EclipseB24N120.N301OS of 141-17569-165.dmg (apfs-fuse, read only), System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e (no cryptex; the volume holds the real dyld_shared_cache_arm64e.symbols, 1213054976 bytes, uuid 7056E995-6B3F-3A77-82DC-758852DF4B80 = the main file's symbolFileUUID at header offset 0x190, so no stand-in .symbols is needed). Symbols: `ipsw dyld symaddr CACHE -i QuartzCore -a` (QuartzCore's local symbols, 20359 lines; QuartzCore is image 843, __TEXT.__text 0x19f79bc50-0x19faf5b54) into a file. Disassembly: `ipsw dyld disass CACHE --vaddr ADDR --quiet` (ipsw wants a writable folder next to the cache for its .a2s file: it was run on an overlayfs over the read-only mount, upper layer on the build disk). Every address that is read or written was found as an adrp + add/ldr/ldrb/str pair in QuartzCore's __TEXT.__text by a capstone scan (userland/metal/vision/xref.py over userland/metal/vision/dscread.py, which reads bytes through the cache's subcache mappings), not from the symbol table alone; the symbols named _ca_debug_options, debug_values, CADeviceIsVirtualized::is_virtualized/once and ScalerUtil::get_io_service's once/scaler_service agree with the scan. The option and float names come from init_debug's two tables (names pointer arrays at 0x1e0caa600 (299 bool options) and 0x1e0caaf58 (96 float values), init_debug at 0x19fa7dcb4: `mov w24,#0x12b`, `mov w22,#0x60`), read through the same reader (userland/metal/vision/opts.py).",
+  "anchor": {
+    "symbol": "_CARenderServerStart",
+    "upstream": "0x1846dce88",
+    "value": "0x19f952ef8",
+    "evidence": "exported by QuartzCore (ipsw: symtab|external|__TEXT.__text, 0x19f952ef8); its first instruction is `b 0x19f94073c` (a tail call), as on the watch; dlsym(RTLD_DEFAULT, \"CARenderServerStart\") returns the exported address 0x19f952ef8 after ptrauth_strip, so slide = that - 0x19f952ef8"
+  },
+  "branch": {
+    "address": "0x19f7cc8bc",
+    "word": "0x37000608",
+    "what": "NO COUNTERPART. The iOS/watch word is `tbnz w8,#0` (0x37000608) on is_virtualized inside IOMFBDisplay::framebuffer_pixel_format. visionOS's QuartzCore has no IOMFBDisplay at all (0 of 20359 symbols; the watch has 530): its WindowServer displays are CA::WindowServer::Display and CA::WindowServer::VirtualDisplay only, and no function reads is_virtualized (0x1ed023839) to choose the framebuffer format (the 18 readers are listed under replace). The address given is the nearest real instruction, `tbz w9,#0,0x19f7cc8f0` (word 0x360001a9) at 0x19f7cc8bc in VirtualDisplay::framebuffer_format (0x19f7cc8b4), a different test (bit 0 of the display's own flag at display+0x6548). Because its word is not 0x37000608 the plug-in's patchFramebufferBranch (only run with the boot argument sheng-fb-bgra=1, in backboardd) reads it, finds another instruction and returns mark 0x6E41 without writing; it must stay so: making this tbz a NOP would send the function to RGhA more often, not less"
+  },
+  "replace": [
+    {
+      "upstream": "0x1e7021014",
+      "value": "0x1ed027d1c",
+      "what": "debug_values[21], CA_DISPLAY_EDR_HEADROOM (float): debug_values is 0x1ed027cc8 (96 floats, init_debug 0x19fa7dcb4, symbol __ZL12debug_values), so [21] = 0x1ed027cc8 + 84. Read by `ldr s0,[x8,#0xd1c]` (page 0x1ed027000) at 0x19f89e688 in CA::WindowServer::Display::edr_headroom (0x19f89e660; as in iOS, unlike the watch), at 0x19f89e014 in Display::display_attributes and at 0x19f8e444c in CA::Render::Update::set_display_attributes (0x19f8e43c0)"
+    },
+    {
+      "upstream": "0x1e7021104",
+      "value": "0x1ed027e0c",
+      "what": "debug_values[81], CA_FP16_MIN_HEADROOM (float) = 0x1ed027cc8 + 324. MEANING DIFFERS: no function of this QuartzCore reads it; its only code reference is init_debug's default store at 0x19fa7de88 (`add x9,x9,#0xe0c; ldr d0,[x8,#0x700]; str d0,[x9]`, then `str w8,[x9,#8]`, which sets [81] and [82] from constants after the environment was read), as on the watch. The plug-in's write of 1e30 into it is harmless and has no effect"
+    },
+    {
+      "upstream": "0x1e702116c",
+      "value": "0x1ed027b88",
+      "what": "_ca_debug_options (bool options, 299 of them, byte N at +N; symbol _ca_debug_options): init_debug's `adrp x20,0x1ed027000; add x20,x20,#0xb88` at 0x19fa7dd34 and its loop `strb w8,[x20,x23]` (0x19fa7dd54, count 0x12b); the bool numbers are below: CA_FORCE_FP16_FRAMEBUFFER 129 and CA_ALLOW_EDR_MIRRORING 158 (24A446: 128 and 156; 24B156: 129 and 159; the watch 24S118: 129 and 158)"
+    },
+    {
+      "upstream": "0x1e701bdd9",
+      "value": "0x1ed023839",
+      "what": "CADeviceIsVirtualized::is_virtualized (byte; symbol __ZZ21CADeviceIsVirtualizedE14is_virtualized): stored by `strb w0,[x8,#0x839]` (page 0x1ed023000) at 0x19f9eb66c in ___CADeviceIsVirtualized_block_invoke (0x19f9eb650) from the result of the call at 0x19f9eb664 (MobileGestalt, key below). DIFFERS FROM iOS/watch: 18 functions read it (ldrb w8,[x8,#0x839]; xref scan): 6 CAEDRMetadata class methods (+isAvailable, HLGMetadata, HDR10Metadata..., HDR10PlusMetadata...), -[CADisplayMode preferredScale], -[CAIOSurfaceCodingProxy encodeWithCoder:], WindowServer::Display::display_attributes, Display::ModeSet::preferred_mode_with_criteria_internal, WindowServer::IOSurface::set_colorspace, HDRProcessorInternal::create_surface_with_forward_dm, OGL::MetalContext::warmup_shaders / create_surface_with_properties / capture_backdrop_surface_compute, Render::CompressedImage::new_image_with_texture_data and the blocks of CADeviceUseCompression and CADeviceSupportsGCP; none is a framebuffer-format function (iOS: IOMFBDisplay::framebuffer_pixel_format; the watch: the same plus 21 others)"
+    },
+    {
+      "upstream": "0x1e7020780",
+      "value": "0x1ed024250",
+      "what": "CADeviceIsVirtualized::once (dispatch_once token; symbol __ZZ21CADeviceIsVirtualizedE4once): read by `adrp x8,0x1ed024000; ldr x8,[x8,#0x250]; cmn x8,#1; b.ne` in each reader (first one -[CADisplayMode preferredScale] 0x19f7c53f0-0x19f7c53fc), which then calls dispatch_once at 0x19f7c5448-0x19f7c5460 with x0 = this token and x1 = the global block 0x1e375f9e8, whose invoke pointer (+16) is 0x19f9eb650 (read from the cache), the block that stores is_virtualized"
+    },
+    {
+      "upstream": "0x1e9021680",
+      "value": "0x1e3775c90",
+      "what": "the constant CFString the block at 0x19f9eb650 passes to MobileGestalt (`adrp x0,0x1e3775000; add x0,x0,#0xc90` at 0x19f9eb65c-0x19f9eb660, then `bl 0x1a00a4ea0`): flags 0x7c8, length 15, text \"IsVirtualDevice\" (read from the cache)"
+    },
+    {
+      "upstream": "0x184461838",
+      "value": "0x19f7cc8b4",
+      "what": "NO COUNTERPART (named in comments of the plug-in only). IOMFBDisplay::framebuffer_pixel_format does not exist in visionOS's QuartzCore. The address is VirtualDisplay::framebuffer_format (symbol __ZN2CA12WindowServer14VirtualDisplay18framebuffer_formatEv), the only function that returns 'RGhA' (0x52476841) as a display's framebuffer format (via `mov w0,#0x6841; movk w0,#0x5247,lsl #16` at 0x19f7cc8e4-0x19f7cc8e8): it tests bit 0 of the byte at display+0x6548, then `ldr x9,[x0,#0x2c0]` bits, otherwise returns the word at display+0x653c. It reads no EDR headroom, no is_virtualized and no option. The generic Display::framebuffer_format (0x19f8a1498) is `mov w0,#0; ret`. No code of the plug-in reads this address"
+    },
+    {
+      "upstream": "0x184461928",
+      "value": "0x19f7cc8bc",
+      "what": "the branch item above: `tbz w9,#0,0x19f7cc8f0` in VirtualDisplay::framebuffer_format, NOT the iOS tbnz; inert (word differs from 0x37000608, see \"branch\")"
+    }
+  ],
+  "options": {
+    "base": "0x1e702116c",
+    "what": "QuartzCore's bool debug options: init_debug stores option N at _ca_debug_options + N (the plug-in writes and reads two of them, DisplayWide.inc one); this build has 299 (24A446: 293, 24B156: 300, the watch: 299). The numbers were read from init_debug's names table (0x1e0caa600) and each is proven by an instruction that reads the byte, below",
+    "bool": [
+      {
+        "name": "CA_FORCE_FP16_FRAMEBUFFER",
+        "upstream": 128,
+        "value": 129,
+        "what": "table index 129 (0x1ed027c09). MEANING DIFFERS: the only reader is CA::WindowServer::VirtualDisplay::update_surface (`ldrb w8,[x8,#0xc09]` at 0x19f7cc97c, page 0x1ed027000), which also builds 'RGhA' at 0x19f7cc9b8; framebuffer_format (0x19f7cc8b4) does not read it. Whether userland/metal/DisplayWide.inc (oneios-fp16, default off) changes anything on visionOS is not known; it should stay off"
+      },
+      {
+        "name": "CA_ALLOW_EDR_MIRRORING",
+        "upstream": 156,
+        "value": 158,
+        "what": "table index 158 (0x1ed027c26). Read by CA::WindowServer::Display::reconciled_display_attributes (`ldrb w8,[x8,#0xc26]` at 0x19f89e70c) and CA::OGL::SDFNode::apply (0x19f9b65d8). The plug-in's write of 0 into it keeps EDR mirroring off for those readers"
+      }
+    ]
+  },
+  "scaler": {
+    "what": "CA::ScalerUtil::get_io_service() dispatch_once token (__ZZN2CA10ScalerUtil14get_io_serviceEvE4once), io_service_t (...scaler_service), and three QuartzCore adrp instructions checked by ScreenRecord.inc before opening the scaler gate (oneios-screenrec=1); the block that stores the value is ____ZN2CA10ScalerUtil14get_io_serviceEv_block_invoke (0x19f7cb09c); resolved from the cache and its symbols. visionOS has no IOMFBDisplay::copy_surface / clone_update: the readers of the value here are ScalerUtil::ScalerLimits::limits' block (0x19f7cabac), ScalerUtil::has_capability (0x19f7cb104) and CA::OGL::MetalContext::copy_surface (0x19f976b34), so the second and third checks are theirs",
+    "token": "0x1ed023c50",
+    "value": "0x1ed023c58",
+    "checks": [
+      {
+        "address": "0x19f7cb0d0",
+        "word": "0x9026c2d4",
+        "what": "adrp x20,0x1ed023000 in get_io_service's block, then `str w0,[x20,#0xc58]` at 0x19f7cb0d4 (0xb90c5a80) after the registry lookups of the two names the block holds (\"AppleM2ScalerCSCDriver\", \"AppleM2ScalerParavirtDriver\", cstrings at 0x19fb1cd26 and 0x19fb1cd3d, read from the cache)"
+      },
+      {
+        "address": "0x19f7cb12c",
+        "word": "0x9026c2c8",
+        "what": "adrp x8,0x1ed023000 in ScalerUtil::has_capability, then `ldr w0,[x8,#0xc58]` at 0x19f7cb130 (0xb94c5900) after `ldr x8,[x8,#0xc50]; cmn x8,#1` of the token at 0x19f7cb120"
+      },
+      {
+        "address": "0x19f976bd8",
+        "word": "0xb026b568",
+        "what": "adrp x8,0x1ed023000 in CA::OGL::MetalContext::copy_surface, then `ldr w8,[x8,#0xc58]` at 0x19f976bdc (0xb94c5908) after the token at 0x19f976bc8-0x19f976bd0"
+      }
+    ]
+  },
+  "same": [],
+  "no_address": "RenderBox, WebGPU and ANGLE are told a GPU family by the caller's image path (dladdr), no address. All three paths are images of this cache (ipsw dyld info -l: 3156 /System/Library/PrivateFrameworks/RenderBox.framework/RenderBox, 3962 .../WebGPU.framework/WebGPU, 3960 .../WebCore.framework/Frameworks/libANGLE-shared.dylib; the numbers are positions in the listing). The CADeviceIsVirtualized block (0x19f9eb650 here, 0x184541f10 in 24A446) is named in comments only. The frontend's quartzCoreCallers diagnostic holds offsets of the iOS 17 (21H461) QuartzCore; it only reads, inside QuartzCore's image, and is left as upstream has it. reportDisplayState's 21H461 constants are compiled out under __arm64e__.",
+  "missing": [
+    "IOMFBDisplay::framebuffer_pixel_format (replace 0x184461838): no such function; nearest = VirtualDisplay::framebuffer_format 0x19f7cc8b4",
+    "its tbnz on is_virtualized (branch 0x184461928): no such instruction anywhere; the given address is a tbz of another test and the plug-in will not patch it",
+    "IOMFBDisplay::copy_surface / clone_update scaler readers: replaced by ScalerUtil::has_capability and MetalContext::copy_surface"
+  ],
+  "differs": "visionOS's QuartzCore has no IOMFBDisplay and no function that picks the framebuffer format from the headroom, the FP16 threshold, CA_FORCE_FP16_FRAMEBUFFER or is_virtualized. The only format function that returns 'RGhA' is VirtualDisplay::framebuffer_format (own flag bit and a surface-flag test) and VirtualDisplay::update_surface (CA_FORCE_FP16_FRAMEBUFFER). The plug-in's holds are therefore unproven on visionOS: CA_DISPLAY_EDR_HEADROOM=1 reaches Display::edr_headroom / display_attributes / set_display_attributes as in iOS; the FP16 threshold write has no reader; is_virtualized = 0 with the once token marked done changes the 18 readers listed under replace (the same hold as on iOS and the watch, whose effect on these 18 is untested); the sheng-fb-bgra branch patch cannot apply. Which display class backboardd uses in this image, and whether it is VirtualDisplay, is not known from the cache alone.",
+  "quartzcore": {
+    "image": "/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
+    "text": "0x19f79bc50-0x19faf5b54",
+    "has_CAMetalLayer": true,
+    "has_CAEDRMetadata": true,
+    "note": "+[CAEDRMetadata setMetadata:onSurface:] is at 0x19fa8ab08 and -[CAMetalLayer setPixelFormat:] at 0x19f9c2a14 (symbols); the QuartzCore stub lists the classes CAMetalLayer and CAEDRMetadata for arm64e-xros"
+  }
+}
