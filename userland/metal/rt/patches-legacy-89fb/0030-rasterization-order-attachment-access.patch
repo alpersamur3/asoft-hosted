@@ -1,0 +1,493 @@
+# Enable `VK_EXT_rasterization_order_attachment_access` for color-fetching render pipelines
+#
+# Root cause of `Clock`/`Safari` icon corruption and intra-draw Liquid Glass artifacts on
+# `metal2vulkan-rt` vs legacy `624bab3` (Adreno 750 / Turnip):
+#
+# Legacy `624bab3` enabled `VK_EXT_rasterization_order_attachment_access`
+# (`rasterizationOrderColorAttachmentAccess`) and set
+# `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` on every
+# graphics pipeline whose fragment shader fetches `[[color(n)]]`. `metal2vulkan-rt` dropped that
+# extension and left `VkPipelineColorBlendStateCreateInfo::flags = 0`.
+#
+# On Adreno 750 (`freedreno_devices.py` `has_coherent_ubwc_flag_caches = true`), Turnip
+# (`tu_pipeline.cc` `tu6_emit_prim_order` / `tu_cmd_buffer.cc`) uses `pipeline->prim_order.state_gmem`
+# for both GMEM and SYSMEM and sets `GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP` (invalidate
+# UCHE and wait for overlapping prior primitives) ONLY when
+# `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` is set;
+# otherwise it emits `NO_FLUSH`.
+#
+# Apple's `RenderBox` (`uber_fragment`, `uber_resolve_fragment`, `spill_fragment` — used by
+# `SpringBoard` for the `Clock` icon, `iconservicesagent` for the `Safari` icon, and the Lock Screen
+# clock) and `QuartzCore` (`fc_framebuffer_fetch` — used by `backboardd` for Liquid Glass) fetch
+# `[[color(0)]]` (`Draws::fetched`) across overlapping primitives in a single draw call. Without
+# `FLUSH_PER_OVERLAP`, Adreno 750 rasterizes overlapping primitives in the same draw out of order
+# with stale UCHE reads and unflushed CCU writes.
+#
+# Query and optionally enable `VK_EXT_rasterization_order_attachment_access` +
+# `rasterizationOrderColorAttachmentAccess` in `floor.rs` and `device.rs` (kept out of
+# `shader_enables()` so the translator's `DeviceProfile` and shader cache stay unchanged), and set
+# `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` in
+# `render.rs` when `core.rasterization_order_color_access && !self.draws.fetched.is_empty()` on
+# pipelines with color attachments.
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index e64d62508..f34008150 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -5499,6 +5499,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_EXT_attachment_feedback_loop_layout` | device, with the feedback loop | a draw's read of an attachment of its own pass through a texture, in the feedback layout, with the colour flag every render pipeline takes (below) |
+ | `VK_EXT_attachment_feedback_loop_dynamic_state` | device, with dynamic feedback loop | dynamic per-draw attachment feedback loop enable (`VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT`), omitting the static colour feedback loop pipeline flag so draws without attachment reads keep tile-based rendering |
+ | `VK_KHR_dynamic_rendering_local_read` | device, with local read | in-renderpass `BY_REGION` feedback-loop barriers inside dynamic rendering after draws that wrote no storage memory, avoiding render-pass splits |
++| `VK_EXT_rasterization_order_attachment_access` | device, with rasterization order color access | per-pipeline `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` on fragment shaders that fetch `[[color(n)]]` so overlapping primitives within a single draw execute in rasterization order |
+ | `VK_KHR_vertex_attribute_divisor` | device, where listed | a vertex layout stepped per instance at a rate above 1, through the step-rate feature below |
+ | `VK_EXT_vertex_attribute_divisor` | device, where listed | the same, on a device that lists only this extension, which the KHR was promoted from with the same feature and pipeline structures |
+ | `VK_EXT_external_memory_host` | device, where listed | importing host memory by its address (`Device::import_host_memory`) |
+@@ -5861,6 +5862,10 @@ is expected to take the loop, not verified in the lab (public reports of it list
+ |---|---|---|
+ | `dynamicRenderingLocalRead` | `VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR` | in-renderpass `BY_REGION` feedback barriers inside dynamic rendering |
+ 
++| Rasterization-order feature | Structure | Used for |
++|---|---|---|
++| `rasterizationOrderColorAttachmentAccess` | `VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT` | rasterization-order color attachment access on `[[color(n)]]` framebuffer-fetch render pipelines |
++
+ ### Bound kernel buffers
+ 
+ Where the device lists `VK_EXT_pipeline_robustness`, reports the feature below, and its
+@@ -6009,6 +6014,8 @@ creation enables that the translator names, the description states.
+ |---|---|---|
+ | `maintenance5` | feature (`VkPhysicalDeviceMaintenance5FeaturesKHR`) | enabled with indirect command buffers alone. Stated, the translator would hold `A8Unorm` in `A8_UNORM` where a device has them and in `R8_UNORM` read as `(0, 0, 0, r)` where it does not, a second form chosen by a query; it is held in `R8_UNORM` on every device (Known gaps of textures) |
+ | `VK_KHR_maintenance5` | extension | as `maintenance5` |
++| `rasterizationOrderColorAttachmentAccess` | feature (`VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT`) | enabled for runtime pipeline color-blend rasterization-order ordering on `[[color(n)]]` framebuffer-fetch draws without changing the translator's `DeviceProfile` or shader cache |
++| `VK_EXT_rasterization_order_attachment_access` | extension | as `rasterizationOrderColorAttachmentAccess` |
+ 
+ `tests::feature_enables` holds this table to the code: an item creation enables that the
+ translator names reaches the description unless a row here names it, and a row names an item
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index c3702ca12..5269950c3 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -285,6 +285,11 @@ pub(crate) struct Core {
+     /// draws that wrote no storage memory records an in-renderpass `BY_REGION` barrier instead of
+     /// splitting dynamic rendering.
+     pub(crate) dynamic_rendering_local_read: bool,
++    /// Device creation enabled `VK_EXT_rasterization_order_attachment_access`
++    /// (`floor::Capabilities::rasterization_order_color_access`): render pipelines whose fragment
++    /// function fetches `[[color(n)]]` set
++    /// `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT`.
++    pub(crate) rasterization_order_color_access: bool,
+     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
+     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
+     pub(crate) fault: Option<ash::ext::device_fault::Device>,
+@@ -642,6 +647,7 @@ impl Device {
+             mut feedback_loop,
+             mut feedback_loop_dynamic,
+             mut dynamic_rendering_local_read,
++            mut rasterization_order_attachment_access,
+             mut divisor,
+             mut border_swizzle,
+             mut linear_attachment,
+@@ -704,6 +710,9 @@ impl Device {
+         if capabilities.dynamic_rendering_local_read {
+             features = features.push_next(&mut dynamic_rendering_local_read);
+         }
++        if capabilities.rasterization_order_color_access {
++            features = features.push_next(&mut rasterization_order_attachment_access);
++        }
+         if enabled(ash::khr::vertex_attribute_divisor::NAME)
+             || enabled(ash::ext::vertex_attribute_divisor::NAME)
+         {
+@@ -934,6 +943,7 @@ impl Device {
+             feedback_loop: capabilities.feedback_loop,
+             feedback_loop_dynamic,
+             dynamic_rendering_local_read: capabilities.dynamic_rendering_local_read,
++            rasterization_order_color_access: capabilities.rasterization_order_color_access,
+             fault,
+             indirect,
+             attachment_reads: capabilities.attachment_reads,
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 3cb831344..32dd996ae 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -171,6 +171,17 @@ pub const FEEDBACK_LOOP_DYNAMIC_EXTENSIONS: &[&CStr] =
+ pub const DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS: &[&CStr] =
+     &[ash::khr::dynamic_rendering_local_read::NAME];
+ 
++/// The device extension of rasterization-order attachment access
++/// (`VK_EXT_rasterization_order_attachment_access`): device creation enables it, with its
++/// `rasterizationOrderColorAttachmentAccess` feature, where the device lists it and reports the
++/// feature, and neither otherwise (`Capabilities::rasterization_order_color_access`). With it,
++/// render pipelines whose fragment function fetches `[[color(n)]]` set
++/// `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` so
++/// overlapping primitives in a single draw execute in rasterization order (e.g. Turnip's
++/// `GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP` on Adreno 750).
++pub const RASTERIZATION_ORDER_COLOR_ACCESS_EXTENSIONS: &[&CStr] =
++    &[ash::ext::rasterization_order_attachment_access::NAME];
++
+ /// The device extension of a sampler's border colour through a view's component mapping
+ /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
+ /// which no feature is enabled: device creation enables both, with the border swizzle's two
+@@ -440,6 +451,12 @@ pub struct Features {
+     /// the device reports `dynamicRenderingLocalRead` ([`DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS`]).
+     pub dynamic_rendering_local_read:
+         vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
++    /// `VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT`, of
++    /// `VK_EXT_rasterization_order_attachment_access`: read where the device lists it, and enabled
++    /// where the device reports `rasterizationOrderColorAttachmentAccess`
++    /// ([`RASTERIZATION_ORDER_COLOR_ACCESS_EXTENSIONS`]).
++    pub rasterization_order_attachment_access:
++        vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT<'static>,
+     /// `VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR`, of `VK_KHR_vertex_attribute_divisor`
+     /// and `VK_EXT_vertex_attribute_divisor` (the same structure): read and enabled only where the
+     /// device lists one of them, and then only the step-rate feature.
+@@ -524,6 +541,9 @@ macro_rules! feature {
+     (@structure dynamic_rendering_local_read) => {
+         "VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR"
+     };
++    (@structure rasterization_order_attachment_access) => {
++        "VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT"
++    };
+     (@structure divisor) => {
+         "VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR"
+     };
+@@ -782,6 +802,12 @@ pub(crate) const DYNAMIC_RENDERING_LOCAL_READ: &[Feature] = &[feature!(
+     dynamic_rendering_local_read.dynamic_rendering_local_read => DynamicRenderingLocalRead
+ )];
+ 
++/// The feature of [`RASTERIZATION_ORDER_COLOR_ACCESS_EXTENSIONS`]: enabled where the device lists
++/// the extension and reports `rasterizationOrderColorAttachmentAccess`, and not otherwise.
++pub(crate) const RASTERIZATION_ORDER_COLOR_ACCESS: &[Feature] = &[feature!(
++    rasterization_order_attachment_access.rasterization_order_color_attachment_access
++)];
++
+ /// The features device creation enables where the device reports them, for Metal's per-instance
+ /// step at a rate above 1, which the translator builds in one form, a binding's divisor, and
+ /// refuses on a device without them (`Feature::VertexStepRate`). No answer chooses a second form.
+@@ -894,6 +920,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     ATTACHMENT_READS,
+     FEEDBACK_LOOP_DYNAMIC,
+     DYNAMIC_RENDERING_LOCAL_READ,
++    RASTERIZATION_ORDER_COLOR_ACCESS,
+     STEP_RATES,
+     MIN_LOD_CLAMPS,
+     FILL_MODES,
+@@ -922,6 +949,7 @@ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
+         .chain(ATTACHMENT_READ_EXTENSIONS)
+         .chain(FEEDBACK_LOOP_DYNAMIC_EXTENSIONS)
+         .chain(DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS)
++        .chain(RASTERIZATION_ORDER_COLOR_ACCESS_EXTENSIONS)
+         .chain(BORDER_SWIZZLE_EXTENSIONS)
+         .chain(BARYCENTRIC_EXTENSIONS)
+         .chain(INDIRECT_COMMANDS)
+@@ -1160,6 +1188,11 @@ pub struct Capabilities {
+     /// reported: an owed feedback-loop barrier after draws that wrote no storage memory records an
+     /// in-renderpass `BY_REGION` barrier instead of splitting the dynamic rendering.
+     pub dynamic_rendering_local_read: bool,
++    /// `VK_EXT_rasterization_order_attachment_access` is listed and
++    /// `rasterizationOrderColorAttachmentAccess` is reported: render pipelines whose fragment
++    /// function fetches `[[color(n)]]` set
++    /// `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT`.
++    pub rasterization_order_color_access: bool,
+     /// The features device creation enables: every one the floor requires, each of the optional,
+     /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
+     /// and fault-report ones the device reports, the attachment-read ones where
+@@ -1210,6 +1243,10 @@ impl std::fmt::Debug for Capabilities {
+                 "dynamic_rendering_local_read",
+                 &self.dynamic_rendering_local_read,
+             )
++            .field(
++                "rasterization_order_color_access",
++                &self.rasterization_order_color_access,
++            )
+             .field("extensions", &self.extensions)
+             .field("queue_family", &self.queue_family)
+             .field("indirect_commands", &self.indirect_commands)
+@@ -1324,6 +1361,8 @@ unsafe fn query(
+             listed(ash::ext::attachment_feedback_loop_dynamic_state::NAME);
+         let dynamic_rendering_local_read_listed =
+             listed(ash::khr::dynamic_rendering_local_read::NAME);
++        let rasterization_order_listed =
++            listed(ash::ext::rasterization_order_attachment_access::NAME);
+         let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
+             || listed(ash::ext::vertex_attribute_divisor::NAME);
+         let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
+@@ -1349,6 +1388,7 @@ unsafe fn query(
+             feedback_loop,
+             feedback_loop_dynamic,
+             dynamic_rendering_local_read,
++            rasterization_order_attachment_access,
+             divisor,
+             border_swizzle,
+             linear_attachment,
+@@ -1393,6 +1433,9 @@ unsafe fn query(
+         if dynamic_rendering_local_read_listed {
+             features = features.push_next(&mut *dynamic_rendering_local_read);
+         }
++        if rasterization_order_listed {
++            features = features.push_next(&mut *rasterization_order_attachment_access);
++        }
+         if divisor_listed {
+             features = features.push_next(&mut *divisor);
+         }
+@@ -1435,6 +1478,7 @@ unsafe fn query(
+         feedback_loop.p_next = std::ptr::null_mut();
+         feedback_loop_dynamic.p_next = std::ptr::null_mut();
+         dynamic_rendering_local_read.p_next = std::ptr::null_mut();
++        rasterization_order_attachment_access.p_next = std::ptr::null_mut();
+         divisor.p_next = std::ptr::null_mut();
+         border_swizzle.p_next = std::ptr::null_mut();
+         linear_attachment.p_next = std::ptr::null_mut();
+@@ -1568,6 +1612,16 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
++    let rasterization_order_color_access = RASTERIZATION_ORDER_COLOR_ACCESS_EXTENSIONS
++        .iter()
++        .all(|&name| listed(name))
++        && (RASTERIZATION_ORDER_COLOR_ACCESS.iter())
++            .all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
++    if rasterization_order_color_access {
++        for feature in RASTERIZATION_ORDER_COLOR_ACCESS {
++            *(feature.field)(&mut features) = vk::TRUE;
++        }
++    }
+     let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
+         && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if border_swizzle {
+@@ -1619,6 +1673,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+         feedback_loop,
+         feedback_loop_dynamic,
+         dynamic_rendering_local_read,
++        rasterization_order_color_access,
+         features,
+         extensions: DEVICE_EXTENSIONS
+             .iter()
+@@ -1640,6 +1695,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+                     .iter()
+                     .filter(|_| dynamic_rendering_local_read),
+             )
++            .chain(
++                RASTERIZATION_ORDER_COLOR_ACCESS_EXTENSIONS
++                    .iter()
++                    .filter(|_| rasterization_order_color_access),
++            )
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+             .chain(
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 03b933183..f60399abf 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1689,7 +1689,15 @@ impl RenderCompiled {
+             multisample = multisample.sample_mask(&words[..count.min(words.len())]);
+         }
+         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
+-        let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&fixed.blends);
++        let has_color = fixed.colors.iter().any(|&f| f != vk::Format::UNDEFINED);
++        let blend_flags = color_blend_flags(
++            core.rasterization_order_color_access,
++            !self.draws.fetched.is_empty(),
++            has_color,
++        );
++        let mut blend = vk::PipelineColorBlendStateCreateInfo::default()
++            .flags(blend_flags)
++            .attachments(&fixed.blends);
+         if let Some(op) = fixed.logic_op {
+             blend = blend.logic_op_enable(true).logic_op(op);
+         }
+@@ -1752,6 +1760,22 @@ pub(crate) fn feedback_pipeline_flags(
+     }
+ }
+ 
++/// The `VkPipelineColorBlendStateCreateFlags` of a render pipeline:
++/// `RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT` when the device enabled
++/// `VK_EXT_rasterization_order_attachment_access` (`rasterizationOrderColorAttachmentAccess`),
++/// the fragment function fetches `[[color(n)]]` (`!draws.fetched.is_empty()`), and the pipeline
++/// has at least one color attachment; empty otherwise.
++pub(crate) fn color_blend_flags(
++    rasterization_order_color_access: bool,
++    fetches_color: bool,
++    has_color_attachments: bool,
++) -> vk::PipelineColorBlendStateCreateFlags {
++    match rasterization_order_color_access && fetches_color && has_color_attachments {
++        true => vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
++        false => vk::PipelineColorBlendStateCreateFlags::empty(),
++    }
++}
++
+ /// The `VkDynamicState`s of a render pipeline: the floor's [`DYNAMIC`], plus
+ /// `RASTERIZER_DISCARD_ENABLE` where rasterization is disabled, plus
+ /// `ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT` where dynamic feedback-loop state is enabled.
+diff --git a/crates/metal2vulkan-runtime/src/tests/device.rs b/crates/metal2vulkan-runtime/src/tests/device.rs
+index 430c800cf..db67bc142 100644
+--- a/crates/metal2vulkan-runtime/src/tests/device.rs
++++ b/crates/metal2vulkan-runtime/src/tests/device.rs
+@@ -441,6 +441,9 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
+         if device.core().dynamic_rendering_local_read {
+             expected.extend(floor::DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS);
+         }
++        if device.core().rasterization_order_color_access {
++            expected.extend(floor::RASTERIZATION_ORDER_COLOR_ACCESS_EXTENSIONS);
++        }
+         // The border swizzle's, where the device reports it from the image.
+         if from_image {
+             expected.extend(floor::BORDER_SWIZZLE_EXTENSIONS);
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index ed18ff35e..316b06e6c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -12,7 +12,8 @@ use crate::floor::{
+     FAULT_REPORTS, FEEDBACK_LOOP_DYNAMIC, FEEDBACK_LOOP_DYNAMIC_EXTENSIONS, FILL_MODES,
+     INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS,
+     OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS,
+-    PIXEL_INTERLOCK, PORTABILITY, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY,
++    PIXEL_INTERLOCK, PORTABILITY, PRIVATE_MEMORY, QUAD_CONTROL, RASTERIZATION_ORDER_COLOR_ACCESS,
++    RASTERIZATION_ORDER_COLOR_ACCESS_EXTENSIONS, REQUIRED, RING_MEMORY,
+     SHARED_MEMORY, STEP_RATES, TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
+ };
+ use ash::vk;
+@@ -419,6 +420,7 @@ fn a_device_at_the_floor_is_above_it() {
+     assert!(!capabilities.calibrated_timestamps);
+     assert!(!capabilities.feedback_loop_dynamic);
+     assert!(!capabilities.dynamic_rendering_local_read);
++    assert!(!capabilities.rasterization_order_color_access);
+     assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
+     assert_eq!(capabilities.queue_family, 0);
+     assert_eq!(
+@@ -1991,6 +1993,56 @@ fn dynamic_rendering_local_read_is_enabled_where_listed_and_reported() {
+     assert_eq!(answer(&device), (false, false), "reported, not listed");
+ }
+ 
++/// `VK_EXT_rasterization_order_attachment_access` and its
++/// `rasterizationOrderColorAttachmentAccess` feature are enabled together where listed and
++/// reported, and neither otherwise; they stay out of `shader_enables` so the translator's
++/// `DeviceProfile` and shader cache stay unchanged.
++#[test]
++fn rasterization_order_color_access_is_enabled_where_listed_and_reported() {
++    use crate::floor::shader_enables;
++    use metal2vulkan::device::{VkExtension, VkFeature};
++    let extension = ash::ext::rasterization_order_attachment_access::NAME;
++    let answer = |device: &Queried| {
++        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
++        let enables = shader_enables(&capabilities);
++        let enabled = capabilities.extensions.contains(&extension);
++        let feature = capabilities
++            .features
++            .rasterization_order_attachment_access
++            .rasterization_order_color_attachment_access
++            == vk::TRUE;
++        assert_eq!(capabilities.rasterization_order_color_access, enabled);
++        assert!(
++            !enables
++                .extensions
++                .contains(&VkExtension::ExtRasterizationOrderAttachmentAccess),
++            "kept out of translator DeviceProfile"
++        );
++        assert!(
++            !enables
++                .features
++                .contains(&VkFeature::RasterizationOrderColorAttachmentAccess),
++            "kept out of translator DeviceProfile"
++        );
++        (enabled, feature)
++    };
++    let mut device = at_the_floor();
++    assert_eq!(answer(&device), (false, false), "at the floor");
++    device.extensions.push(extension.to_owned());
++    assert_eq!(answer(&device), (false, false), "listed, not reported");
++    device
++        .features
++        .rasterization_order_attachment_access
++        .rasterization_order_color_attachment_access = vk::TRUE;
++    assert_eq!(answer(&device), (true, true), "listed and reported");
++    let mut device = at_the_floor();
++    device
++        .features
++        .rasterization_order_attachment_access
++        .rasterization_order_color_attachment_access = vk::TRUE;
++    assert_eq!(answer(&device), (false, false), "reported, not listed");
++}
++
+ /// A set layout the created device does not support is named by its set.
+ #[test]
+ fn a_set_layout_the_device_does_not_support_is_named() {
+@@ -2164,6 +2216,11 @@ fn the_readme_states_the_floor() {
+                 .iter()
+                 .map(|name| (name, "device, with local read")),
+         )
++        .chain(
++            RASTERIZATION_ORDER_COLOR_ACCESS_EXTENSIONS
++                .iter()
++                .map(|name| (name, "device, with rasterization order color access")),
++        )
+         .chain(
+             BORDER_SWIZZLE_EXTENSIONS
+                 .iter()
+@@ -2202,6 +2259,10 @@ fn the_readme_states_the_floor() {
+             ["Local-read feature", "Structure", "Used for"],
+             DYNAMIC_RENDERING_LOCAL_READ,
+         ),
++        (
++            ["Rasterization-order feature", "Structure", "Used for"],
++            RASTERIZATION_ORDER_COLOR_ACCESS,
++        ),
+         (["Step-rate feature", "Structure", "Used for"], STEP_RATES),
+         (["Min-LOD feature", "Structure", "Used for"], MIN_LOD_CLAMPS),
+         (["Fill-mode feature", "Structure", "Used for"], FILL_MODES),
+@@ -2415,6 +2476,7 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+             mut feedback_loop,
+             mut feedback_loop_dynamic,
+             mut dynamic_rendering_local_read,
++            mut rasterization_order_attachment_access,
+             mut divisor,
+             mut border_swizzle,
+             mut linear_attachment,
+@@ -2460,6 +2522,9 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+         if capabilities.dynamic_rendering_local_read {
+             features = features.push_next(&mut dynamic_rendering_local_read);
+         }
++        if capabilities.rasterization_order_color_access {
++            features = features.push_next(&mut rasterization_order_attachment_access);
++        }
+         if enabled(ash::khr::vertex_attribute_divisor::NAME)
+             || enabled(ash::ext::vertex_attribute_divisor::NAME)
+         {
+diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+index af4b0b2f2..4b35fda06 100644
+--- a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
++++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+@@ -5,7 +5,7 @@
+ //! while a visibility result's query counts, where a memory barrier after the same draw splits the
+ //! pass once.
+ 
+-use crate::render::{feedback_pipeline_flags, pipeline_dynamic_states};
++use crate::render::{color_blend_flags, feedback_pipeline_flags, pipeline_dynamic_states};
+ use crate::render_encoder::{
+     barrier_plan, feedback_aspect_mask, feedback_barrier_owed, feedback_barrier_plan,
+     pre_feedback_move, BarrierPlan, FeedbackBarrierPlan,
+@@ -103,6 +103,27 @@ fn dynamic_feedback_loop_omits_static_pipeline_flag_and_adds_dynamic_state() {
+     );
+ }
+ 
++#[test]
++fn rasterization_order_color_blend_flag_is_set_only_for_color_fetching_pipelines() {
++    for supported in [false, true] {
++        for fetches in [false, true] {
++            for has_color in [false, true] {
++                let got = color_blend_flags(supported, fetches, has_color);
++                let expected = if supported && fetches && has_color {
++                    vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
++                } else {
++                    vk::PipelineColorBlendStateCreateFlags::empty()
++                };
++                assert_eq!(
++                    got.as_raw(),
++                    expected.as_raw(),
++                    "supported={supported} fetches={fetches} has_color={has_color}"
++                );
++            }
++        }
++    }
++}
++
+ #[test]
+ fn owed_feedback_barrier_stays_in_pass_with_local_read_when_no_storage_written() {
+     for reads in [false, true] {

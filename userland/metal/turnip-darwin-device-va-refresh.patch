@@ -1,0 +1,37 @@
+# Refresh Turnip's Darwin VkDevice GPU VA slice after opening the device's own DRM/IOKit connection.
+#
+# During instance enumeration (`tu_knl_darwin_load`), Turnip opens a probe connection, stores its VA
+# slice (`va_start`, `va_size`) on `tu_physical_device`, and closes the probe connection. Later in
+# `tu_CreateDevice`, `tu_device.cc` copies `physical_device->va_{start,size}` onto `dev`, and then
+# `darwin_device_init()` opens a fresh connection whose host virtio-gpu slice (`dw.info.va_{start,size}`)
+# may have shifted whenever concurrent iOS processes opened or closed contexts in between. Without
+# refreshing `dev->va_{start,size}` and seeding `darwin_allocate_iova()` from `dev->va_{start,size}`
+# (mirroring Linux `tu_knl_drm_virtio.cc:218-227`), `NativeAdrenoMethodBoMap` fails with
+# `kIOReturnBadArgument` (`0xe00002c2` / `dwv: method 3 (in 32, out 8) failed: 0xFFFFFFFFE00002C2`)
+# and `vkCreateDevice` fails with `VK_ERROR_OUT_OF_DEVICE_MEMORY`.
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -651,7 +651,7 @@ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
+    if (!va->seeded) {
+       /* Nothing else allocates from the heap the device made: the whole range is free. */
+       va->seeded = true;
+-      darwin_va_add(va, dev->physical_device->va_start, dev->physical_device->va_size);
++      darwin_va_add(va, dev->va_start, dev->va_size);
+    }
+    if (flags & TU_BO_ALLOC_REPLAYABLE) {
+       if (client_iova) {
+@@ -1792,6 +1792,13 @@ darwin_device_init(struct tu_device *dev)
+       if (result != VK_SUCCESS)
+          return result;
+    }
++   /* Refresh the device's GPU VA slice from the live connection (mirroring Linux
++    * tu_knl_drm_virtio.cc:218-227): the enumeration probe opened and closed a short-lived
++    * context, so concurrent processes/contexts may move this device's slice. */
++   if (dw.info.va_size) {
++      dev->va_start = dw.info.va_start;
++      dev->va_size = dw.info.va_size;
++   }
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)
+       vk_zalloc(&dev->vk.alloc, sizeof(*retire), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+    if (!retire) {

@@ -1,0 +1,62 @@
+last known state:
+  Phone Id=0
+    mCallState=0
+    mRingingCallState=0
+    mForegroundCallState=0
+    mBackgroundCallState=0
+    mCallDisconnectCause=-1
+    mCallIncomingNumber=
+    mServiceState={mVoiceRegState=1(OUT_OF_SERVICE), mDataRegState=1(OUT_OF_SERVICE), mChannelNumber=10782, duplexMode()=0, mCellBandwidths=[], mOperatorAlphaLong=, mOperatorAlphaShort=, isManualNetworkSelection=false(automatic), getRilVoiceRadioTechnology=0(Unknown), getRilDataRadioTechnology=0(Unknown), ...}
+    mVoiceActivationState= 0
+    mDataActivationState= 0
+    mUserMobileDataState= false
+    mSignalStrength=SignalStrength:{mCdma=Invalid,mGsm=Invalid,mWcdma=CellSignalStrengthWcdma: ss=-95 ber=2147483647 rscp=-96 ecno=-6 level=2,mTdscdma=Invalid,mLte=Invalid,mNr=Invalid,SignalBarInfo{ wcdmaLevel=3 },rat=3,primary=CellSignalStrengthWcdma}
+    mMessageWaiting=false
+    mCallForwarding=false
+    mDataActivity=0
+    mDataConnectionState=0
+    mImsCallDisconnectCause=ImsReasonInfo :: {0 : CODE_UNSPECIFIED, 0, null}
+    mSrvccState=-1
+    mCallPreciseDisconnectCause=-1
+    mCallNetworkType=0
+    mPreciseDataConnectionStates={}
+    mIsDataEnabled=false
+    mECBMReason=0
+    mECBMDuration=0
+    mSCBMReason=0
+    mSCBMDuration=0
+    mIsPurchaseModeActive=false
+  Phone Id=1
+    mCallState=0
+    mRingingCallState=0
+    mForegroundCallState=0
+    mBackgroundCallState=0
+    mCallDisconnectCause=-1
+    mCallIncomingNumber=
+    mServiceState={mVoiceRegState=1(OUT_OF_SERVICE), mDataRegState=1(OUT_OF_SERVICE), mChannelNumber=-1, duplexMode()=0, mCellBandwidths=[], mOperatorAlphaLong=, mOperatorAlphaShort=, isManualNetworkSelection=false(automatic), getRilVoiceRadioTechnology=0(Unknown), getRilDataRadioTechnology=0(Unknown), ...}
+    mVoiceActivationState= 0
+    mDataActivationState= 0
+    mUserMobileDataState= false
+    mSignalStrength=SignalStrength:{mCdma=Invalid,mGsm=Invalid,mWcdma=Invalid,mTdscdma=Invalid,mLte=Invalid,mNr=Invalid,SignalBarInfo{ no level },rat=14,primary=CellSignalStrengthLte}
+    mMessageWaiting=false
+    mCallForwarding=false
+    mDataActivity=0
+    mDataConnectionState=0
+    mImsCallDisconnectCause=ImsReasonInfo :: {0 : CODE_UNSPECIFIED, 0, null}
+    mSrvccState=-1
+    mCallPreciseDisconnectCause=-1
+    mCallNetworkType=0
+    mPreciseDataConnectionStates={}
+    mIsDataEnabled=false
+    mECBMReason=0
+    mECBMDuration=0
+    mSCBMReason=0
+    mSCBMDuration=0
+    mIsPurchaseModeActive=false
+  mPhoneCapability=mMaxActiveVoiceSubscriptions=1 mMaxActiveDataSubscriptions=2 mNetworkValidationBeforeSwitchSupported=false mDeviceNrCapability []
+  mActiveDataSubId=-1
+  mRadioPowerState=1
+  mDefaultPhoneId=-1
+  mDefaultSubId=-1
+local logs:
+  2026-12-05T00:19:52.837071 - notifyActiveDataSubIdChanged: activeDataSubId=-1

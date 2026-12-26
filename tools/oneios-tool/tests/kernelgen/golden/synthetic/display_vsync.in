@@ -1,0 +1,14 @@
+// A made-up source for the edit list "display" VSYNC: the vsyncTick's cadence, every anchor once, between lines of its own.
+// (before the tick)
+    void vsyncTick() {
+        vsyncArmed=false;
+        if(!vsyncTimer)return;
+        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
+        const uint64_t now=mach_absolute_time();
+        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+        native_legacy_vsync_observed(1,vsyncHz);
+        vsyncNext+=vsyncInterval;
+        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
+        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+// (after the tick)
+    }

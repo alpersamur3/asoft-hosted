@@ -1,0 +1,66 @@
+# OneiOS (issue #109, Galaxy S25 Ultra / SM8750 / Adreno 830):
+# On gen8 (CHIP >= A8XX), `SP_UPDATE_CNTL` (0xab1f) dropped the `CS_BINDLESS` and `GFX_BINDLESS`
+# bitfields (see `src/freedreno/registers/adreno/a6xx.xml`: A8XX has only VS/HS/DS/GS/FS/CS_STATE,
+# and moved bindless invalidation to `SP_CS_BINDLESS_INVALIDATE` 0xa9c0 / `SP_GFX_BINDLESS_INVALIDATE`
+# 0xab08). `upstream-c88b6ebd-tu-a8xx-bindless-descriptor-invalidate.patch` fixed `tu6_emit_flushes`,
+# leaving three sites where `SP_UPDATE_CNTL(A8XX, .cs_bindless=..., .gfx_bindless=...)` silently
+# wrote 0 without invalidating bindless descriptor caches:
+#   1. `tu6_emit_descriptor_sets` (graphics/compute descriptor set binds: draw state keeps exact
+#      2-dword size because `A6XX_SP_{GFX,CS}_BINDLESS_INVALIDATE(1)` replaces `SP_UPDATE_CNTL`),
+#   2. `tu_init_hw` (command buffer init),
+#   3. `r3d_common` (3D clear/blit setup).
+# Missing bindless invalidation on descriptor set switches causes stale texture/UBO descriptors on
+# Adreno 830 (scrambled app icons, glitched text/lockscreen).
+# Strictly guarded by `CHIP >= A8XX`: zero behavior change on S24 Ultra (Adreno 750 / A7XX).
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index a0eca08..b2c7d1a 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1034,6 +1034,10 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
+          .gfx_shared_const = true,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
++   if (CHIP >= A8XX) {
++      tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
++      tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(1));
++   }
+ 
+    with_crb (cs, 2 * 5 + 2 * 12 + 2 * 3) {
+       tu6_emit_xs_config<CHIP>(crb, { .vs = vs, .fs = fs });
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 4558423..9b3e2f1 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -2490,6 +2490,10 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+          .gfx_shared_const = true,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
++   if (CHIP >= A8XX) {
++      tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
++      tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(1));
++   }
+ 
+    tu_cs_emit_wfi(cs);
+ 
+@@ -4774,10 +4778,17 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
+       }
+    }
+ 
+-   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+-      .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
+-      .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
+-   ));
++   if (CHIP >= A8XX) {
++      if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE)
++         tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
++      else
++         tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(1));
++   } else {
++      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
++         .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
++         .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
++      ));
++   }
+ 
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+       assert(cs->cur == cs->end); /* validate draw state size */
