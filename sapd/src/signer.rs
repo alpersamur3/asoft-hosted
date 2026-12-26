@@ -27,6 +27,17 @@ impl Config {
         }
     }
 
+    /// The URLs whose hosts a warm-up probe has to reach: the setup endpoint (the signer host) and,
+    /// when it is another host, the certificate endpoint. One URL per host.
+    pub fn probe_urls(&self) -> Vec<String> {
+        let host_of = |u: &str| url::Url::parse(u).ok().and_then(|p| p.host_str().map(str::to_string));
+        let mut urls = vec![self.setup_url.clone()];
+        if host_of(&self.certificate_url) != host_of(&self.setup_url) {
+            urls.push(self.certificate_url.clone());
+        }
+        urls
+    }
+
     pub fn validate(&self) -> crate::Result<()> {
         if self.version != crate::SAP_VERSION {
             bail!("unsupported SAP version {}", self.version);
@@ -142,6 +153,15 @@ impl Drop for Signer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_urls_one_per_host() {
+        let c = Config::oneios();
+        let urls = c.probe_urls();
+        assert_eq!(urls, vec![crate::SAP_SETUP_URL.to_string(), crate::SAP_CERTIFICATE_URL.to_string()]);
+        let same = Config { certificate_url: "https://fpinit.itunes.apple.com/other".into(), ..Config::oneios() };
+        assert_eq!(same.probe_urls(), vec![crate::SAP_SETUP_URL.to_string()]);
+    }
 
     #[test]
     fn config_validation() {

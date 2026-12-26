@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 pub const LISTEN_ADDR: &str = "127.0.0.1:8099";
 /// Most connection handler threads at once; more get a 503 right away.
@@ -25,24 +26,85 @@ pub struct Service {
     config: Config,
     home_override: Option<std::path::PathBuf>,
     signer: Mutex<Option<Signer>>,
+    /// The last lazy build (one a `/sign` asked for) that failed, until a build works.
+    last_build_failure: Mutex<Option<BuildFailure>>,
+}
+
+/// A failed lazy signer build: when, and why.
+struct BuildFailure {
+    at: Instant,
+    message: String,
+}
+
+/// How long after a failed lazy build the next `/sign` fails fast instead of building again.
+const BUILD_RETRY_HOLD: Duration = Duration::from_secs(30);
+
+/// The error a `/sign` gets instead of a new build when the last lazy build failed less than
+/// `BUILD_RETRY_HOLD` ago; `None` when a build may run.
+fn remembered_failure(last: Option<&BuildFailure>, now: Instant) -> Option<anyhow::Error> {
+    let f = last?;
+    let age = now.saturating_duration_since(f.at);
+    if age >= BUILD_RETRY_HOLD {
+        return None;
+    }
+    let left = (BUILD_RETRY_HOLD - age).as_secs() + 1;
+    Some(anyhow::anyhow!(
+        "{} (the signer build failed {} s ago; not rebuilt for another {left} s)",
+        f.message,
+        age.as_secs()
+    ))
 }
 
 impl Service {
     pub fn new(config: Config, home_override: Option<std::path::PathBuf>) -> Service {
-        Service { config, home_override, signer: Mutex::new(None) }
+        Service { config, home_override, signer: Mutex::new(None), last_build_failure: Mutex::new(None) }
     }
 
     /// Build the signer if absent (the SAP setup handshake talks to Apple).
-    fn get_signer(&self) -> crate::Result<MutexGuard<'_, Option<Signer>>> {
+    /// A `lazy` build (asked for by a `/sign`) is refused, with the remembered error, when the
+    /// last lazy build failed less than 30 s ago; the check runs under the signer lock, so a burst
+    /// of requests queued behind one failing build does not run the heavy build back to back.
+    fn get_signer(&self, lazy: bool) -> crate::Result<MutexGuard<'_, Option<Signer>>> {
         let mut guard = self
             .signer
             .lock()
             .map_err(|_| anyhow::anyhow!("signer lock poisoned"))?;
         if guard.is_none() {
-            let signer = Signer::new(&self.config, self.home_override.clone())?;
-            *guard = Some(signer);
+            if lazy {
+                if let Ok(last) = self.last_build_failure.lock() {
+                    if let Some(e) = remembered_failure(last.as_ref(), Instant::now()) {
+                        return Err(e);
+                    }
+                }
+            }
+            match Signer::new(&self.config, self.home_override.clone()) {
+                Ok(signer) => {
+                    *guard = Some(signer);
+                    if let Ok(mut last) = self.last_build_failure.lock() {
+                        *last = None;
+                    }
+                }
+                Err(e) => {
+                    if lazy {
+                        if let Ok(mut last) = self.last_build_failure.lock() {
+                            *last = Some(BuildFailure { at: Instant::now(), message: format!("{e:#}") });
+                        }
+                    }
+                    return Err(e);
+                }
+            }
         }
         Ok(guard)
+    }
+
+    /// The cheap network check before a warm-up try: the signer's hosts resolve, accept a TCP
+    /// connection and finish a TLS handshake under the same roots the real requests use. No
+    /// request is sent and nothing heavy runs.
+    fn probe(&self) -> crate::Result<()> {
+        for url in self.config.probe_urls() {
+            crate::httpc::probe(&url)?;
+        }
+        Ok(())
     }
 
     fn drop_signer(&self) {
@@ -64,7 +126,7 @@ impl Service {
     }
 
     fn try_sign(&self, body: &[u8]) -> crate::Result<Vec<u8>> {
-        let mut guard = self.get_signer()?;
+        let mut guard = self.get_signer(true)?;
         let signer = guard
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("signer unavailable"))?;
@@ -72,20 +134,33 @@ impl Service {
     }
 
     /// The warm-up: build the signer in the background so the first real
-    /// request is fast, retrying until it works (the network may come up well
-    /// after sapd starts). The lock is only held while a build is running,
-    /// never while sleeping between tries. A `/sign` that arrives meanwhile
-    /// still builds the signer lazily.
+    /// request is fast, retrying while the network may still come up after
+    /// sapd starts. Every try first runs the cheap network probe and only
+    /// then the heavy build; delays grow 5, 10, 20, 40, 80, 160, 300 s and the
+    /// thread gives up after `WARM_MAX_TRIES` failed tries. The lock is only
+    /// held while a build is running, never while sleeping between tries. A
+    /// `/sign` that arrives meanwhile (or after the warm-up gave up) still
+    /// builds the signer lazily.
     fn warm(service: Arc<Self>) {
         std::thread::spawn(move || {
             let mut tries: u32 = 0;
             loop {
                 tries += 1;
-                if tries <= 6 || tries % 10 == 0 {
+                let chatty = tries <= 6 || tries % 10 == 0;
+                if chatty {
                     log(&format!("sapd: signer setup try {tries} starts"));
                 }
+                // A /sign may have built the signer meanwhile.
+                let built = service.signer.lock().map(|g| g.is_some()).unwrap_or(false);
                 // The guard is dropped right here, before any sleep.
-                let result = service.get_signer().map(|_| ());
+                let result = if built {
+                    Ok(())
+                } else {
+                    service
+                        .probe()
+                        .map_err(|e| e.context("network probe"))
+                        .and_then(|()| service.get_signer(false).map(|_| ()))
+                };
                 match result {
                     Ok(()) => {
                         log("sapd: signer ready");
@@ -94,13 +169,20 @@ impl Service {
                         }
                         return;
                     }
-                    Err(e) => {
-                        let delay = retry_delay_secs(tries);
-                        if tries <= 6 || tries % 10 == 0 {
-                            log(&format!("sapd: signer setup failed (try {tries}, next in {delay} s): {e:#}"));
+                    Err(e) => match warm_step(tries) {
+                        WarmStep::Retry(delay) => {
+                            if chatty {
+                                log(&format!("sapd: signer setup failed (try {tries}, next in {delay} s): {e:#}"));
+                            }
+                            std::thread::sleep(Duration::from_secs(delay));
                         }
-                        std::thread::sleep(std::time::Duration::from_secs(delay));
-                    }
+                        WarmStep::GiveUp => {
+                            log(&format!(
+                                "sapd: signer warm-up gave up after {tries} tries; the signer is built when first asked for"
+                            ));
+                            return;
+                        }
+                    },
                 }
             }
         });
@@ -247,13 +329,34 @@ fn find_header_end(request: &[u8]) -> Option<usize> {
     request.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// Delay before the next signer setup try: 5, 10, 20, 30 s, then 30 s for ever.
+/// Failed warm-up tries after which the warm-up thread stops (a `/sign` still builds the signer).
+const WARM_MAX_TRIES: u32 = 8;
+
+/// Delay after failed try number `tries`: 5, 10, 20, 40, 80, 160 s, then 300 s.
 fn retry_delay_secs(tries: u32) -> u64 {
     match tries {
         0 | 1 => 5,
         2 => 10,
         3 => 20,
-        _ => 30,
+        4 => 40,
+        5 => 80,
+        6 => 160,
+        _ => 300,
+    }
+}
+
+/// What the warm-up does after failed try number `tries`.
+#[derive(Debug, PartialEq, Eq)]
+enum WarmStep {
+    Retry(u64),
+    GiveUp,
+}
+
+fn warm_step(tries: u32) -> WarmStep {
+    if tries >= WARM_MAX_TRIES {
+        WarmStep::GiveUp
+    } else {
+        WarmStep::Retry(retry_delay_secs(tries))
     }
 }
 
@@ -428,8 +531,77 @@ mod tests {
 
     #[test]
     fn retry_delays() {
-        let d: Vec<u64> = (1..=7).map(retry_delay_secs).collect();
-        assert_eq!(d, vec![5, 10, 20, 30, 30, 30, 30]);
+        let d: Vec<u64> = (1..=9).map(retry_delay_secs).collect();
+        assert_eq!(d, vec![5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        assert_eq!(retry_delay_secs(0), 5);
+        assert_eq!(retry_delay_secs(1000), 300);
+    }
+
+    #[test]
+    fn warm_gives_up_after_eight_tries() {
+        let steps: Vec<WarmStep> = (1..=8).map(warm_step).collect();
+        assert_eq!(
+            steps,
+            vec![
+                WarmStep::Retry(5),
+                WarmStep::Retry(10),
+                WarmStep::Retry(20),
+                WarmStep::Retry(40),
+                WarmStep::Retry(80),
+                WarmStep::Retry(160),
+                WarmStep::Retry(300),
+                WarmStep::GiveUp,
+            ]
+        );
+        assert_eq!(warm_step(9), WarmStep::GiveUp);
+        // the whole warm-up sleeps 615 s at most
+        let total: u64 = (1..WARM_MAX_TRIES).map(retry_delay_secs).sum();
+        assert_eq!(total, 615);
+    }
+
+    #[test]
+    fn failed_lazy_build_is_remembered_for_30_s() {
+        let t0 = Instant::now();
+        let f = BuildFailure { at: t0, message: "TLS handshake: invalid certificate: UnknownIssuer".to_string() };
+        // nothing remembered: a build may run
+        assert!(remembered_failure(None, t0).is_none());
+        // right after the failure and up to 29 s later: fails fast with the remembered error
+        for secs in [0u64, 1, 10, 29] {
+            let e = remembered_failure(Some(&f), t0 + Duration::from_secs(secs)).expect("held");
+            let text = format!("{e:#}");
+            assert!(text.starts_with("TLS handshake: invalid certificate: UnknownIssuer"), "{text}");
+            assert!(text.contains(&format!("failed {secs} s ago")), "{text}");
+        }
+        // 30 s and later: a new build may run
+        assert!(remembered_failure(Some(&f), t0 + Duration::from_secs(30)).is_none());
+        assert!(remembered_failure(Some(&f), t0 + Duration::from_secs(300)).is_none());
+        // a clock reading before the failure does not panic
+        assert!(remembered_failure(Some(&f), t0).is_some());
+    }
+
+    #[test]
+    fn lazy_build_guard_fails_fast_without_building() {
+        // A service whose config is invalid would fail the build at once; with a remembered
+        // failure the guard answers first, with the remembered text and not the build's own.
+        let svc = Service::new(Config::oneios(), None);
+        *svc.last_build_failure.lock().unwrap() =
+            Some(BuildFailure { at: Instant::now(), message: "remembered boom".to_string() });
+        let e = svc.get_signer(true).err().expect("fails fast");
+        assert!(format!("{e:#}").starts_with("remembered boom"));
+        // sign() on top of it: both its tries fail fast, the first error comes back
+        let e = svc.sign(b"x").err().expect("fails fast");
+        assert!(format!("{e:#}").starts_with("remembered boom"));
+        // a build failure is recorded for lazy builds only
+        let bad = Config { version: 1, ..Config::oneios() };
+        let svc = Service::new(bad, None);
+        assert!(svc.get_signer(false).is_err());
+        assert!(svc.last_build_failure.lock().unwrap().is_none());
+        assert!(svc.get_signer(true).is_err());
+        let msg = svc.last_build_failure.lock().unwrap().as_ref().map(|f| f.message.clone()).unwrap();
+        assert!(msg.contains("unsupported SAP version"), "{msg}");
+        // and now the next lazy request is answered from memory
+        let e = svc.get_signer(true).err().unwrap();
+        assert!(format!("{e:#}").contains("not rebuilt for another"), "{e:#}");
     }
 
     #[test]

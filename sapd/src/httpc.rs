@@ -131,6 +131,38 @@ impl Response {
     }
 }
 
+/// Longest the reachability probe (resolve, connect, TLS handshake) may take.
+const PROBE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Reachability check for the host of `url`: resolve it, connect and complete the TLS handshake with
+/// the same client configuration and roots as the real requests. Sends no HTTP request. A
+/// TLS-intercepting firewall shows up here as the handshake's certificate error.
+pub fn probe(url: &str) -> crate::Result<()> {
+    let started = Instant::now();
+    let parsed = url::Url::parse(url).context("parse URL")?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("{url}: no host"))?
+        .to_string();
+    if parsed.scheme() != "https" {
+        bail!("{url}: only https is supported");
+    }
+    let port = parsed.port().unwrap_or(443);
+    let server_name = rustls::ServerName::try_from(host.as_str())
+        .map_err(|_| anyhow::anyhow!("{url}: invalid server name"))?;
+    let mut tcp = connect(&host, port, false).map_err(|e| anyhow::anyhow!("{host}: connect: {e}"))?;
+    let timer = tcp.try_clone().context("clone socket")?;
+    let mut conn = rustls::ClientConnection::new(client_config(), server_name)
+        .map_err(|e| anyhow::anyhow!("TLS config: {e}"))?;
+    while conn.is_handshaking() {
+        check_deadline(started, PROBE_DEADLINE, 0)?;
+        arm_read_timeout(&timer, started, PROBE_DEADLINE);
+        conn.complete_io(&mut tcp)
+            .map_err(|e| anyhow::anyhow!("{host}: TLS handshake: {e}"))?;
+    }
+    Ok(())
+}
+
 /// One HTTPS request (HTTP/1.1, `Connection: close`); returns status + body. Phase lines stay quiet.
 fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crate::Result<Response> {
     request_with(method, url, extra, body, false, RANGED_DEADLINE)
@@ -466,6 +498,24 @@ mod tests {
             let e = check_deadline(old, REQUEST_DEADLINE, 42).unwrap_err().to_string();
             assert!(e.starts_with("deadline: 42 bytes in "), "{e}");
         }
+    }
+
+    #[test]
+    fn probe_refused_port_fails_fast() {
+        // nothing listens on port 1 of the loopback; a plain http URL is refused before any socket
+        let t0 = Instant::now();
+        let e = probe("https://127.0.0.1:1/").unwrap_err();
+        assert!(format!("{e:#}").contains("connect"), "{e:#}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert!(probe("http://example.com/").is_err());
+        assert!(probe("not a url").is_err());
+    }
+
+    #[test]
+    #[ignore = "needs the network"]
+    fn probe_signer_hosts() {
+        probe(crate::SAP_SETUP_URL).unwrap();
+        probe(crate::SAP_CERTIFICATE_URL).unwrap();
     }
 
     #[test]
