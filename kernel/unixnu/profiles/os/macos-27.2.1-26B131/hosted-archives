@@ -1,0 +1,37 @@
+# The hosted kernel's board archives for the macOS guest (kernel/build-hosted.sh; all ten for iOS).
+# Kept: the ones that sit on the kernel's own classes or on sources compiled into the archive.
+storage
+board
+# aes: NativeAES (software AES) under the vma2 collection's IOAESAccelerator (IOCryptoAcceleratorFamily, 285 slots: IOService
+#   272 + the family's 13); record IOAESAccelerator-26B131-vma2.json (aes-record). AppleImage4's start (on the device
+#   tree's "defaults" node) waits for an IOAESAccelerator with no timeout; the collection's AppleS8000AES matches
+#   "aes,s8000" hardware this machine does not have. Without it "defaults" stays busy, IOKit is never quiet and
+#   IOTimeSyncClockManager (which waits for quiet before it registers) never comes: no clocksyncd, no WindowServer display
+aes
+keystore
+# gpu: NativeAdreno under the vma2 collection's IOAccelerator (IOGraphicsFamily; record IOAccelerator-26B131-vma2.json, gpu-parent)
+gpu
+# display: NativeMobileDisplay under the vma2 collection's IOMobileFramebufferLegacy (IOMobileGraphicsFamily 343.0.0, 483 slots: IOService
+#   272 + the family's 211, the iPad's at +104); record legacy-display-26B131-vma2.json (display-record), made from the 26B131 KDK
+#   symbols and checked by `oneios-tool kernel port-legacy-display`
+display
+# net: OneiOSWifi (en0) under the vma2 collection's IOEthernetController (400 slots) and IOEthernetInterface (346);
+#   record IONetworking-26B131-vma2.json (net-record). macOS needs it beyond networking: IOTimeSyncClockManager derives
+#   its clock identity from a built-in IOEthernetInterface and registers only once one exists; without it clocksyncd
+#   never answers and WindowServer waits in +[TSSyncEntityManager sharedSyncEntityManager] before it opens a display
+net
+# hid: the Mac's keyboard and touch screen (ASoftwareMacHid.cpp) under the vma2 collection's IOHIDDevice (334 slots: IOService
+#   272 + the family's 39 + the public header's 23 padding slots); record IOHIDDevice-26B131-vma2.json (hid-record), table
+#   OriginalHidDeviceABI-macos.h. Fed by DroidVMVirtioInput.c from xnuhost's virtio-input device. Without it the Mac has
+#   no keyboard and no pointer: Setup Assistant stops at its Bluetooth keyboard/mouse pane
+hid
+# audio: the speaker and the microphone (UniXNU-droidvm's virtio-snd transport and IOAudio2Devices) under the vma2 collection's
+#   IOAudio2Family 1.0. Needs no record: the classes derive from IOService and IOUserClient and take the family's IOAudio2Device and
+#   IOAudio2DeviceUserClient as their superclasses by name, once it is loaded. On macOS the HAL is in coreaudiod, whose sandbox lets it
+#   open an IOAudio2DeviceUserClient. CoreAudio takes a 24 MHz timebase for granted: xnuhost must give the guest one (timebase-hz)
+audio
+# Left out:
+#   baseband  no baseband on this machine
+# The kernel's references into net/hid/baseband/audio are weak (drivers/bridge/OneiOSBridge.c), into display and gpu
+# weak_import (osfmk/arm64/hosted/hosted_machine.c, bsd/kern/kern_exec.c); bsd_init's and IOUserClient's display calls
+# are under CONFIG_XNU_NATIVE_LEGACY_DISPLAY, which build-hosted.sh sets only with display in this list.

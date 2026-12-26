@@ -1,0 +1,54 @@
+asoft hosted 0185: the text of an exec is copied before a printf shows it.
+
+imgp->ip_strings lies in pageable kernel memory (bsd_pageable_map). printf reads a %s argument under the log's lock; if its page is not
+mapped just then, the fault cannot be resolved there and the kernel stops. macOS 27.2.1 on the S25, 2026-12-23, exec-log=1, under memory
+pressure: "Kernel data abort", posix_spawn > exec_activate_image > printf > __doprnt, on the first byte of ip_strings (0109's line).
+The line now prints a copy on the stack. 0186 and 0187 do the same for the lines of 0082, 0086 and 0153, which macOS's kernel does not have.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2962,6 +2962,35 @@ asoft_exec_log_on(void)
+ 	}
+ 	return exec_log != 0;
+ }
++
++/*
++ * asoft hosted (0185): the text of an exec for a printf, copied to the caller's buffer first. imgp->ip_strings lies in
++ * bsd_pageable_map, and printf reads its arguments under the log's lock, where a fault on a page that is not mapped at that
++ * moment cannot be resolved: the kernel stops ("Kernel data abort" in __doprnt). Here it is an ordinary fault. At most
++ * size - 1 bytes are read, whether the text ends or not, and buf always ends.
++ */
++static const char *
++asoft_exec_text(char *buf, size_t size, const char *text)
++{
++	size_t n = 0;
++
++	while (text != NULL && n + 1 < size && text[n] != '\0') {
++		buf[n] = text[n];
++		n++;
++	}
++	buf[n] = '\0';
++	return buf;
++}
++
++/* 0085's line. On its own, so that the buffer is not part of exec_activate_image's frame while an image is activated. */
++static __attribute__((noinline)) void
++asoft_exec_log_failed(struct image_params *imgp, proc_t p, int error)
++{
++	char path[512];
++
++	asoft_exec_text(path, sizeof(path), imgp->ip_strings);
++	printf("exec: pid %d failed %d: %s\n", proc_getpid(p), error, path);
++}
+ #endif /* XNU_HOSTED */
+ 
+ /*
+@@ -3171,7 +3200,7 @@ bad_notrans:
+ #if XNU_HOSTED
+ 	/* OneiOS hosted 0085: a failed activation, under exec-log=1 (asoft_exec_log_on). */
+ 	if (error != 0 && imgp->ip_strings != NULL && asoft_exec_log_on()) {
+-		printf("exec: pid %d failed %d: %.512s\n", proc_getpid(p), error, imgp->ip_strings);
++		asoft_exec_log_failed(imgp, p, error);
+ 	}
+ #endif /* XNU_HOSTED */
+ 	if (imgp->ip_strings) {

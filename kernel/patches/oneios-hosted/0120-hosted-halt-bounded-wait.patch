@@ -1,0 +1,46 @@
+OneiOS hosted 0120: the quiesce wait of a halt or restart is bounded (2 s), so that it reaches IOPlatformExpert::haltRestart (0118).
+
+macOS cmb16 on the S25 with 0119 (2026-12-14): PowerOff waits in the phase 'Quiescing PM' for good: the priority clients, the power plane
+drivers and the halt/restart actions pass in the same millisecond, the dump shows 12 power plane nodes and none of them not at rest, and
+the PM request queue never services the quiesce request (the completion callback does not come), until the 30 s panic.
+IOPMrootDomain::handlePlatformHaltRestart sleeps for it with IOLockSleep(THREAD_UNINT) and no limit. At that point the volumes are
+unmounted and the processes are gone; a hosted board has no power controller to wait for. With this patch the wait ends after 2 s with
+one "asoft-halt: PM did not quiesce in 2000 ms" line and the same dump (0119's report), and the halt goes on: haltRestart -> hosted_halt.
+The PagingOff case does not wait (as before). The quiesce request stays queued; its callback only sets the static flag.
+The cause of the unserviced request is not known (see NUMBERS.md); this is the working behaviour, not the fix of it.
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index fc4e208..84dc9f8 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -6171,9 +6171,30 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 		gPMQuiesced = false;
+ 		if (quiescePowerTree(this, &quiescePowerTreeCallback, &gPMQuiesced) ==
+ 		    kIOReturnSuccess) {
++#if XNU_HOSTED
++			/*
++			 * OneiOS hosted 0120: the wait for the PM work queue is bounded. By here the volumes are unmounted and every
++			 * process is gone, and a hosted board has no power controller to wait for: after kHostedQuiesceMS the halt goes
++			 * on to IOPlatformExpert::haltRestart (0118: hosted_halt), and the log says what was still pending. (On the
++			 * phone, 2026-12-14, the request was never serviced: "Quiescing PM" with every power plane node at rest.)
++			 */
++			const uint32_t kHostedQuiesceMS = 2000;
++			AbsoluteTime quiesceDeadline;
++			clock_interval_to_deadline(kHostedQuiesceMS, kMillisecondScale, &quiesceDeadline);
++			while (!gPMQuiesced) {
++				if (IOLockSleepDeadline(gPMHaltLock, &gPMQuiesced, quiesceDeadline, THREAD_UNINT) == THREAD_TIMED_OUT && !gPMQuiesced) {
++					printf("asoft-halt: PM did not quiesce in %u ms: going on to the halt\n", kHostedQuiesceMS);
++					IOLockUnlock(gPMHaltLock);
++					hosted_halt_report("quiesce wait given up");
++					IOLockLock(gPMHaltLock);
++					break;
++				}
++			}
++#else /* !XNU_HOSTED */
+ 			while (!gPMQuiesced) {
+ 				IOLockSleep(gPMHaltLock, &gPMQuiesced, THREAD_UNINT);
+ 			}
++#endif /* XNU_HOSTED */
+ 		}
+ 		IOLockUnlock(gPMHaltLock);
+ 		deltaTime = computeDeltaTimeMS(&quiesceTime, &elapsedTime);

@@ -1,0 +1,105 @@
+asoft hosted 0152 (iOS 16 userland, a diagnostic): asoft-brk-text=1 prints the registers and the reason text of a user breakpoint.
+
+Ours. iOS 16's libxpc _xpc_api_misuse formats "XPC API Misuse: %s" into a buffer on its frame and executes brk #1; every crash of locationd and the widget
+extensions in the iOS 16 boots (64 traps, one pc) ends there. The text is read from x19 and from sp + 0x10 with copyin (the PC-side xnuhost cannot read the
+task's memory under qemu-user). The line carries the process name and pid, and a second line the frame chain (12 frames at most).
+Off without the argument; the first 400 breakpoints only.
+
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -438,6 +438,87 @@
+ 	}
+ }
+ 
++/*
++ * asoft hosted (0152): with asoft-brk-text=1, a user breakpoint says where it was and the C string the process had just formatted.
++ * iOS 16's libxpc _xpc_api_misuse (20H392: snprintf into a 0xa0-byte buffer on its frame, then brk #1) is what ends locationd, the
++ * widget extensions and others; the reason is that buffer, in x19 at the brk and at sp + 0x10, and in libxpc's crash-info slot. Read with
++ * copyin in the thread's own map. The first 64, as printable text (>= 8 characters), with the registers so that it can be checked by hand.
++ */
++static uint32_t asoft_brk_text = (uint32_t)-1, asoft_brk_told;
++
++extern int proc_selfpid(void);
++extern void proc_selfname(char *, int);
++
++/* The frame chain of the user thread: x29 -> { previous x29, return address }, at most 12 frames, each a 16-byte copyin, the chain
++ * strictly rising and 16-aligned (an arm64 user stack grows down), so a corrupt chain ends the walk. Printed as one line with the
++ * process name and pid, so that the frames can be symbolized against the shared cache by hand. */
++static void
++hosted_user_brk_frames(arm_saved_state64_t *ss, const char *name, int pid)
++{
++	char line[12 * 20 + 1];
++	size_t n = 0;
++	uint64_t fp = ss->fp;
++	uint64_t prev = ss->sp;
++	unsigned frames = 0;
++
++	line[0] = 0;
++	while (frames < 12 && fp > prev && (fp & 0xf) == 0 && n + 20 < sizeof(line)) {
++		uint64_t rec[2];
++		if (copyin(fp, rec, sizeof(rec)) != 0) {
++			break;
++		}
++		n += (size_t)snprintf(line + n, sizeof(line) - n, " 0x%llx", (unsigned long long)rec[1]);
++		frames++;
++		prev = fp;
++		fp = rec[0];
++	}
++	printf("asoft-brk-frames: %s[%d] tid %llu pc 0x%llx lr 0x%llx fp 0x%llx sp 0x%llx: %u frames:%s\n", name, pid,
++	    (unsigned long long)thread_tid(current_thread()), ss->pc, ss->lr, ss->fp, ss->sp, frames, line);
++}
++
++static void
++hosted_user_brk_message(arm_context_t *context)
++{
++	arm_saved_state64_t *ss = &context->ss.ss_64;
++	char text[0xa1];
++	char pname[33];
++	int pid = proc_selfpid();
++
++	bzero(pname, sizeof(pname));
++	proc_selfname(pname, sizeof(pname));
++
++	if (asoft_brk_text == (uint32_t)-1) {
++		uint32_t on = 0;
++		asoft_brk_text = PE_parse_boot_argn("asoft-brk-text", &on, sizeof(on)) && on;
++	}
++	if (!asoft_brk_text || asoft_brk_told >= 400) {
++		return;
++	}
++	asoft_brk_told++;
++	const uint64_t where[2] = { ss->x[19], ss->sp + 0x10 };
++	for (unsigned i = 0; i < 2; i++) {
++		bzero(text, sizeof(text));
++		if (copyin(where[i], text, 0xa0) != 0) {
++			continue;
++		}
++		size_t good = 0;
++		while (good < 0xa0 && (unsigned char)text[good] >= 0x20 && (unsigned char)text[good] < 0x7f) {
++			good++;
++		}
++		if (good >= 8) {
++			text[good] = 0;
++			printf("asoft-brk: %s[%d] tid %llu pc 0x%llx lr 0x%llx sp 0x%llx x0-x3 0x%llx 0x%llx 0x%llx 0x%llx x19 0x%llx: message (%s): %s\n",
++			    pname, pid, (unsigned long long)thread_tid(current_thread()), ss->pc, ss->lr, ss->sp, ss->x[0], ss->x[1], ss->x[2], ss->x[3], ss->x[19],
++			    i == 0 ? "at x19" : "at sp+0x10", text);
++			hosted_user_brk_frames(ss, pname, pid);
++			return;
++		}
++	}
++	printf("asoft-brk: %s[%d] tid %llu pc 0x%llx lr 0x%llx sp 0x%llx x0-x3 0x%llx 0x%llx 0x%llx 0x%llx x19 0x%llx: no printable text at x19 or sp+0x10\n",
++	    pname, pid, (unsigned long long)thread_tid(current_thread()), ss->pc, ss->lr, ss->sp, ss->x[0], ss->x[1], ss->x[2], ss->x[3], ss->x[19]);
++	hosted_user_brk_frames(ss, pname, pid);
++}
++
+ /* ---- return to user ----------------------------------------------------------------------------- */
+ 
+ /*
+@@ -604,6 +685,7 @@
+ 			(void)ml_set_interrupts_enabled(TRUE);
+ 			(void)hosted_check_audit(thread->machine.hosted_pmap, "brk");           /* hosted_mapcheck=1 */
+ 			hosted_user_brk_immediate(context, &trap);
++			hosted_user_brk_message(context);
+ 			(void)ml_set_interrupts_enabled(FALSE);
+ 			break;
+ 		case XH_TRAP_FPE:

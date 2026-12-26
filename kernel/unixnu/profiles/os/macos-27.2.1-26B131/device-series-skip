@@ -1,0 +1,52 @@
+# Board patches (kernel/device/patches/xnu-12377/series) and hosted patches (kernel/patches/oneios-hosted/series)
+# this profile's own series already carries; build-hosted.sh leaves them out for it.
+#
+# The macOS profile's macos-droidvm-k27-parity.patch has the same timebase scaling (macOS-DroidVM 0042), read from the
+# boot argument timebase-hz instead of droidvm-timebase-hz: xnuhost passes both for a macOS guest.
+droidvm-timebase-24mhz.patch
+# macos-shared-region-size.patch sets the same 8 GiB arm64 shared region for XNU_TARGET_OS_OSX (the macOS 27 cache).
+0013-shared-region-size.patch
+# macos-droidvm-k27-parity.patch holds a real-time computation past max_rt_quantum to it (macOS-DroidVM 0039), as
+# 0052 does under XNU_HOSTED: the same test and assignment in thread_policy.c.
+0052-rt-computation-held.patch
+# Hosted patches (kernel/patches/oneios-hosted/series lists the patches of all four kernels) that the macOS 27.2.1 kernel does not carry;
+# kernel/build-hosted.sh leaves them out of its build. One file name a line.
+0077-madvise-reusable-skip.patch
+0078-dyld-rw-data-const.patch
+0079-root-domain-grant.patch
+0080-process-gone-interrupts.patch
+0081-oneios-service-boot-addon.patch
+0082-sapd-dyld-inject.patch
+0083-sapd-dyld-policy-notes.patch
+0084-messages-migrated.patch
+0085-sapd-lib-mac-access.patch
+0086-sapd-lib-diagnostics.patch
+0087-sapd-appstore-app.patch
+0088-sapd-trace-off.patch
+0089-ls-store-nodes.patch
+0170-memory-report.patch
+0171-balloon.patch
+0172-jobs-cache.patch
+0173-pressure-note.patch
+0140-hosted-ios16-registered-ports.patch
+0141-hosted-ios16-bootstrap-replies.patch
+0142-iomfb-ios16-swap-record.patch
+0143-mac-exec-label-report.patch
+0144-data-queue-head-dump.patch
+0145-hid-digitizer-ios16.patch
+0146-entitlement-grant.patch
+0147-ls-keep-plist.patch
+0148-ios16-port-policy.patch
+0149-ios16-arm64-slices.patch
+0150-newfs-apfs-without-x.patch
+0151-bootargs-clip.patch
+0152-user-brk-message.patch
+0153-exec-log.patch
+0154-exit-log.patch
+0155-container-fix.patch
+0130-root-is-cache-volume.patch
+0160-timezone-link.patch
+0161-asoft-memlimit.patch
+# the exec texts copied before a printf: for the lines this kernel does not have
+0186-sapd-hook-lines-before-printf.patch
+0187-exec-log-before-printf.patch

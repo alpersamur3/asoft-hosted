@@ -1,0 +1,174 @@
+asoft hosted 0155 (iOS 16 userland): oneios-container-fix=1, the Data volume is the system data volume and the container folders exist.
+
+Ported from OneiOS 0129 (emiliauh/OneiOS 10fc36d8d9, in the repository as 0129-container-map-and-dataprotect.patch), its kern_exec.c part only: before launchd
+/private/var/tmp and the /private/var/containers folders are made (oneios_container_dirs), and after the Data mount is verified it gets MNTK_SYSTEM |
+MNTK_SYSTEMDATA (MNT_EXT_ROOT_DATA_VOL). The MNT_CPROTECT visibility and the ENOTSUP logger of 0129 are not taken. Why: iOS 16's PlugInKit asks
+Sandbox.kext for the container path of its own pid (__mac_syscall Sandbox call 4); 24A446's handler answers ENOTSUP (45) for a process with no container recorded,
+and containermanagerd's set-container calls (call 13) are what 0129 reports failing with ENOTSUP on a Data volume that is not marked. Off without the argument.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10136,6 +10136,141 @@
+ }
+ 
+ /*
++ * asoft hosted (0155, upstream 0129): oneios-container-fix=1 is read once.
++ */
++static int
++oneios_container_fix_enabled(void)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		uint32_t value = 0;
++		(void)PE_parse_boot_argn("oneios-container-fix", &value, sizeof(value));
++		enabled = (value == 1);
++	}
++	return enabled;
++}
++
++/*
++ * 0129: Ensure Data volume container hierarchy and /private/var/tmp exist
++ * before launchd runs (when oneios-container-fix=1). Existing directories
++ * keep their ownership and contents; /private/var/tmp is normalized to 01777.
++ */
++struct oneios_container_dir_spec {
++	const char *path;
++	uid_t uid;
++	gid_t gid;
++	mode_t mode;
++	bool enforce_existing;
++};
++
++static int
++oneios_ensure_dir_spec(vfs_context_t ctx, const struct oneios_container_dir_spec *spec,
++    bool *created_out, bool *fixed_out, bool *non_dir_out)
++{
++	*created_out = false;
++	*fixed_out = false;
++	*non_dir_out = false;
++
++	vnode_t vp = NULLVP;
++	bool made = false;
++	int error = vnode_lookup(spec->path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error == ENOENT) {
++		error = oneios_kern_mkdir(spec->path, (int)(spec->mode & ACCESSPERMS), ctx);
++		if (error == 0) {
++			made = true;
++			error = vnode_lookup(spec->path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++		}
++	}
++	if (error != 0) {
++		return error;
++	}
++	if (vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		*non_dir_out = true;
++		return 0;
++	}
++	if (made || spec->enforce_existing) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_uid);
++		VATTR_WANTED(&va, va_gid);
++		VATTR_WANTED(&va, va_mode);
++		error = vnode_getattr(vp, &va, ctx);
++		if (error == 0 && (va.va_uid != spec->uid || va.va_gid != spec->gid ||
++		    (va.va_mode & ALLPERMS) != spec->mode)) {
++			struct vnode_attr want;
++			VATTR_INIT(&want);
++			VATTR_SET(&want, va_uid, spec->uid);
++			VATTR_SET(&want, va_gid, spec->gid);
++			VATTR_SET(&want, va_mode, spec->mode);
++			error = vnode_setattr(vp, &want, ctx);
++			if (error == 0 && !made) {
++				*fixed_out = true;
++			}
++		}
++	}
++	vnode_put(vp);
++	*created_out = made;
++	return error;
++}
++
++static void
++oneios_container_dirs(void)
++{
++	if (!oneios_container_fix_enabled()) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t var_vp = NULLVP;
++	int error = vnode_lookup("/private/var", 0, &var_vp, ctx);
++	if (error != 0) {
++		printf("oneios-container: /private/var lookup failed (%d); skipping dir seed\n", error);
++		return;
++	}
++	mount_t var_mp = vnode_mount(var_vp);
++	bool rw_apfs = var_mp != NULL && !vfs_isrdonly(var_mp) &&
++	    strcmp(vfs_statfs(var_mp)->f_fstypename, "apfs") == 0;
++	vnode_put(var_vp);
++	if (!rw_apfs) {
++		printf("oneios-container: /private/var is not rw apfs; skipping dir seed\n");
++		return;
++	}
++
++	static const struct oneios_container_dir_spec specs[] = {
++		{ "/private/var/tmp",                         0,   0,   01777, true  },
++		{ "/private/var/mobile",                      501, 501, 0755,  false },
++		{ "/private/var/mobile/tmp",                  501, 501, 0755,  false },
++		{ "/private/var/containers",                  0,   0,   0755,  false },
++		{ "/private/var/containers/Bundle",           33,  33,  0755,  false },
++		{ "/private/var/containers/Data",             0,   0,   0755,  false },
++		{ "/private/var/containers/Data/System",      0,   0,   0755,  false },
++		{ "/private/var/containers/Shared",           0,   0,   0755,  false },
++		{ "/private/var/containers/Shared/SystemGroup", 0, 0, 0755,  false },
++		{ "/private/var/containers/Temp",             0,   0,   0755,  false },
++		{ "/private/var/keybags",                     0,   0,   0700,  false },
++	};
++	uint32_t ok = 0, created = 0, fixed = 0, non_dir = 0;
++	int first_err = 0;
++	const char *first_path = "none";
++	for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
++		bool made = false, rep = false, nd = false;
++		int rc = oneios_ensure_dir_spec(ctx, &specs[i], &made, &rep, &nd);
++		if (rc == 0) {
++			ok++;
++			if (made) created++;
++			if (rep) fixed++;
++			if (nd) non_dir++;
++		} else if (first_err == 0) {
++			first_err = rc;
++			first_path = specs[i].path;
++		}
++	}
++	printf("oneios-container: dirs ok=%u/%zu created=%u fixed=%u non_dir=%u err=%d (%s)\n",
++	    ok, sizeof(specs) / sizeof(specs[0]), created, fixed, non_dir, first_err, first_path);
++}
++
++
++/*
+  * OneiOS hosted (0060): what lsd and iconservicesagent find of their stores when they start, said before launchd, so a
+  * boot's log tells whether the work they do at start is the stores' fault. lsd: each data container's Library/Caches
+  * entry (the database com.apple.LaunchServices-NNN-v2.csstore, the system content's SystemDataOnly-... copy, and the
+@@ -10884,6 +11019,7 @@
+ 	oneios_jobs_disable();                        /* 0053 */
+ 	asoft_messages_migrated();                   /* 0084 */
+ 	oneios_swap_folder();                         /* 0057 */
++	oneios_container_dirs();                      /* 0155 (0129) */
+ #endif
+ }
+ 
+@@ -11310,6 +11446,13 @@
+ #endif
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++#if XNU_HOSTED
++	if (!error && data_mount != NULL && oneios_container_fix_enabled()) {
++		vfs_setmntsystem(data_mount);
++		vfs_setmntsystemdata(data_mount);
++		printf("oneios-container: /private/var marked MNTK_SYSTEM|MNTK_SYSTEMDATA (f_flags_ext=0x%x)\n", vfs_getextflags(data_mount));
++	}
++#endif
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;

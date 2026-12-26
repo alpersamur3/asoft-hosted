@@ -1,0 +1,40 @@
+OneiOS hosted: the macOS Data mount (native_owner_macos_data_prepare of macos-owner-data-firmlinks.patch) takes
+xnuhost's Data store and the image set's seed, as hosted 0004 makes native_owner_data_prepare do for iOS: the
+seed (the OS volume's System/Library/Templates/Data) is unpacked at /System/Volumes/Data before the firmlinks,
+which need /private in the volume. Without XNU_HOSTED the function is unchanged.
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10690,7 +10690,18 @@
+ 	int error = EINVAL;
+ 	vnode_t data_root = NULLVP;
+ 	char device_path[64] = "/dev/md0";
+-#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted: the Data volume is the APFS volume on xnuhost's Data store, made on the first start; its content
++	 * is the image set's seed (the OS volume's System/Library/Templates/Data), unpacked at the mount point below
++	 * (bsd/kern/oneios_hosted_root.c, hosted 0004, which does the same in native_owner_data_prepare for iOS).
++	 */
++	extern int oneios_hosted_data_device(proc_t, user_addr_t, dev_t *, char *, size_t);
++	extern int oneios_hosted_data_seed(proc_t, user_addr_t, const char *);
++	extern int asoft_hosted_disk_retire(const char *);
++	if ((error = oneios_hosted_data_device(p, scratch, &device, device_path, sizeof(device_path)))) goto done;
++	size = 4096;
++#elif defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 	if (!native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
+ 	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
+ 	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
+@@ -10738,6 +10749,12 @@
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++#if XNU_HOSTED
++	/* Its content before the firmlinks, which need /private in the volume. */
++	if (!error) error = oneios_hosted_data_seed(p, scratch, NATIVE_OWNER_DATA_MOUNT_POINT);
++	/* Then the seed disk goes from user space's view: a tar, no file system, which DiskArbitration offers as unreadable. */
++	if (!error) asoft_hosted_disk_retire("seed");
++#endif
+ 	if (!error) error = native_owner_data_firmlinks(vfs_context_current());
+ 	if (!error) native_owner_data_stage = 5;
+ 	if (!error) {

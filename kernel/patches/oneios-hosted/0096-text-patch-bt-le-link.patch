@@ -1,0 +1,40 @@
+ASoftware hosted 0096: bluetoothd's LE link gets ready (LE event mask; goes after 0092 in the series).
+
+PC static analysis of macOS 26B131 bluetoothd (arm64e) for the S25 runs cmb10/cmb11, where a connected mouse was dropped
+31 s after the connection with "disconnected without link ready" and "PHYReady:no". 0092's chipset 0 makes bluetoothd
+send the short LE event mask, which hides LE Data Length Change and LE PHY Update Complete from it; both are steps of
+its own link setup. Under the existing name bluetoothd-vm-chip (no conf change) it now sends the mask of the other
+chipsets. A second name, bluetoothd-no-link-wait (off unless named in asoft-text-patch=a,b), drops the two waits: a trial
+only, for a controller that starts neither procedure by itself.
+
+--- a/osfmk/arm64/hosted/hosted_text.c
++++ b/osfmk/arm64/hosted/hosted_text.c
+@@ -107,6 +107,28 @@
+ 	 */
+ 	{ "bluetoothd-vm-chip", 8, 7, 0x52800000,
+ 	  { 0x340000e0, 0x97fe0d66, 0xf90003e0, 0xb0003dc0, 0x912f9800, 0x94021681, 0x14000003, 0x52800020 } },
++	/*
++	 * The same bluetoothd, its LE event mask (0x10019434c): with chipset 0 it sends 1f 00 00 00 00 00 00 00 (connection
++	 * complete, advertising report, connection update, remote features, LTK request). Its own link setup waits for two
++	 * events that mask turns off: LE Data Length Change (state wait-for-length, probe state) and LE PHY Update Complete
++	 * (state wait-for-phy; "PHYReady:no" in the Remote Features line), so a link never gets ready and is dropped at 30 s.
++	 * The other chipsets get 7f fa 86 3f ff fb 8f 80. `csel x8, x9, x8, eq` (x9 = the short mask) becomes nop: every
++	 * chipset gets the full mask.
++	 */
++	{ "bluetoothd-vm-chip", 8, 6, 0xd503201f,
++	  { 0x97ffbc8f, 0xf0003e28, 0x912f8d08, 0xf0003e29, 0x912f6d29, 0x7100001f, 0x9a880128, 0xf90003e8 } },
++	/*
++	 * A trial for a controller that does not start those two procedures by itself (bluetoothd only waits, it sends
++	 * neither LE Set PHY nor LE Set Data Length while connecting): in the remote features handler (0x100249594) no PHY
++	 * update and no data length change are required, and the link is ready at once. `eor w25, w8, #1` -> `movz w25, #0`,
++	 * `and w21, w8, w21` -> `movz w21, #0`. A later event finds the link past those states and is ignored.
++	 */
++	{ "bluetoothd-no-link-wait", 10, 6, 0x52800019,
++	  { 0x360000a0, 0x52800019, 0x350000d7, 0x52800015, 0x14000006, 0x39426268, 0x52000119, 0x34ffff97, 0x97fce53b,
++	    0xaa0003f5 } },
++	{ "bluetoothd-no-link-wait", 10, 6, 0x52800015,
++	  { 0x34ffff97, 0x97fce53b, 0xaa0003f5, 0x97fce7a3, 0x7100201f, 0x1a9f07e8, 0x0a150115, 0x52800000, 0x52800841,
++	    0x97fac50d } },
+ };
+ #define HOSTED_TEXT_PATCHES (sizeof(hosted_text_patches) / sizeof(hosted_text_patches[0]))
+ 

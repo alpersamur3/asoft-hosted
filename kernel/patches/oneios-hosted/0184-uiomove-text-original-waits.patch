@@ -1,0 +1,72 @@
+asoft hosted 0184: a read of a text-fixed page never gives the host's words, also when no buffer is ready.
+
+0107 copies such a page through a buffer that it asked for without waiting, and gave the page as it is when there was
+none. At 4 KiB there always was one. With asoft-vm-16k=1 the buffer is 16 KiB: the second program of a macOS boot read
+dyld's first page with two rewritten words in it (the host's TPIDRRO_EL0 rule, at 0x31a8 and 0x31c4 of dyld), its hash
+was wrong and the exec failed with EBADEXEC: "exec: pid 2 failed 85: executable_path=/sbin/fsck", launchd's boot task
+failed and the guest panicked (S25, 2026-12-23, two starts of two; the same on the PC with newfs_apfs first).
+Now the copy waits for its buffer, and takes only the bytes that were asked for. The loader says when it refuses a
+program for its first page. Needs 0107 and 0113 (macOS only).
+
+--- a/osfmk/vm/bsd_vm.c
++++ b/osfmk/vm/bsd_vm.c
+@@ -169,6 +169,11 @@
+  * copying to user space. Returns -1 when the page has no fixups (the caller copies the page itself).
+  * OneiOS hosted 0089: the uio is in cluster_copy_ubc_data's UIO_PHYS_* form here, so the kernel page goes out with
+  * asoft_uiomove_from_kernel; uiomove() would take the page's kernel address for a physical one.
++ * asoft hosted 0184: when there is no buffer without waiting, the copy waits for one. It used to give the reader the
++ * page as it is in memory, with the host's words in it. With 16 KiB VM pages the buffer is 16 KiB, of which the kernel
++ * has none ready early in a boot, and dyld's first 16 KiB have two such words (macOS 27.2.1; none in its first 4 KiB):
++ * the second program of a boot failed the check of dyld's first page and was refused (EBADEXEC). Waiting is allowed
++ * here: the object is not locked, and uiomove64() below may fault and wait with the same pages busy.
+  */
+ static int
+ asoft_uiomove_text_original(vm_page_t page, vm_object_t object, int start_offset, int xsize, void *uio)
+@@ -179,15 +184,27 @@
+ 	if (original == NULL) {
+ 		return -1;
+ 	}
+-	char *copy = kalloc_data(PAGE_SIZE, Z_NOWAIT);
++	char *copy = kalloc_data(xsize, Z_NOWAIT);
+ 	if (copy == NULL) {
++		/* hosted_text's lock is not held while waiting; the page is busy, so its words and its record stay as they are */
++		static uint32_t waits;
+ 		hosted_text_original_done();
+-		return -1;
++		if (waits < 4) {
++			waits++;
++			printf("asoft-textread: no %d bytes ready for the copy of a text-fixed page (file offset 0x%llx): waiting for them\n",
++			    xsize, (unsigned long long)page->vmp_offset);
++		}
++		copy = kalloc_data(xsize, Z_WAITOK | Z_NOFAIL);
++		original = hosted_text_original(pn, object, page->vmp_offset, kaddr);
++		if (original == NULL) {
++			kfree_data(copy, xsize);
++			return -1;
++		}
+ 	}
+-	memcpy(copy, original, PAGE_SIZE);
++	memcpy(copy, (const char *)original + start_offset, xsize);
+ 	hosted_text_original_done();
+-	int error = asoft_uiomove_from_kernel(copy + start_offset, xsize, (struct uio *)uio);
+-	kfree_data(copy, PAGE_SIZE);
++	int error = asoft_uiomove_from_kernel(copy, xsize, (struct uio *)uio);
++	kfree_data(copy, xsize);
+ 	return error;
+ }
+ #endif /* XNU_HOSTED */
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1805,7 +1805,12 @@
+ 						    MIN(PAGE_SIZE, cmds_size),
+ 						    &tainted);
+ 						if (!valid || (tainted & CS_VALIDATE_TAINTED)) {
++#if XNU_HOSTED
++							/* asoft hosted 0184: always said, a program refused here left no other line than EBADEXEC (85) */
++							if (true) {
++#else
+ 							if (cs_debug) {
++#endif /* XNU_HOSTED */
+ 								printf("CODE SIGNING: %s[%d]: invalid initial page at offset %lld validated:%d tainted:%d csflags:0x%x\n",
+ 								    vp->v_name, proc_getpid(p), (long long)(file_offset + off), valid, tainted, result->csflags);
+ 							}

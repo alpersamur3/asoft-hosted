@@ -1,0 +1,58 @@
+asoft hosted 0151 (iOS 16 userland): kern.bootargs is clipped to the reader's buffer with asoft-bootargs-clip=1.
+
+Ours. iOS 16's watchdogd reads kern.bootargs into a 608-byte buffer and, on ENOMEM, logs "could not retrieve device boot-args" and aborts; as
+a critical daemon its exit panics the system (boot i2). The hosted boot arguments are longer than 608 characters, so the line handed to a
+small reader is cut at a word. Off without the argument (iOS 27, macOS, watchOS pass nothing). Host test: hosttest/ios16.sh.
+
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2409,6 +2409,33 @@
+     &macosversion[0], MACOS_VERS_LEN, "The currently running macOS build version");
+ #endif
+ 
++#if XNU_HOSTED
++/*
++ * asoft hosted (0151): with asoft-bootargs-clip=1, kern.bootargs hands a reader whose buffer is too small the line cut at a word, not
++ * ENOMEM. iOS 16's watchdogd reads it into 608 bytes and aborts ("could not retrieve device boot-args", then its panic-on-exit takes the
++ * system down: boot i2 of the iOS 16 set, 903 characters), and the hosted boot arguments (the switches of every hosted patch) are longer
++ * than that. The kernel itself reads the whole line; only this sysctl is cut. Off without the argument: iOS 27, macOS and watchOS are as before.
++ */
++static int asoft_bootargs_clip = -1;
++
++static void
++asoft_bootargs_clip_to(char *buf, size_t oldlen)
++{
++	size_t n = strlen(buf);
++	if (oldlen == 0 || n + 1 <= oldlen) {
++		return;
++	}
++	n = oldlen - 1;
++	while (n > 0 && buf[n] != ' ') {
++		n--;
++	}
++	if (n == 0) {
++		n = oldlen - 1;
++	}
++	buf[n] = 0;
++}
++#endif /* XNU_HOSTED */
++
+ STATIC int
+ sysctl_sysctl_bootargs
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -2417,6 +2444,15 @@
+ 	char buf[BOOT_LINE_LENGTH];
+ 
+ 	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
++#if XNU_HOSTED
++	if (asoft_bootargs_clip < 0) {
++		uint32_t on = 0;
++		asoft_bootargs_clip = PE_parse_boot_argn("asoft-bootargs-clip", &on, sizeof(on)) && on;
++	}
++	if (asoft_bootargs_clip && req->oldptr != USER_ADDR_NULL) {
++		asoft_bootargs_clip_to(buf, req->oldlen);
++	}
++#endif
+ 	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
+ 	return error;
+ }

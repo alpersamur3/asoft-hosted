@@ -1,0 +1,19 @@
+asoft hosted 0183: the commpage's text page on a VM page boundary (macOS, 16 KiB VM pages).
+
+macOS's commpage has a page of code (CONFIG_ARM_PFZ), put at a random leaf entry of the commpage's table. With 0182's asoft-vm-16k=1 a VM page is
+four entries of the 4 KiB tables, and pmap_enter refuses a page that does not start on a multiple of four:
+  panic: write_pte_fast: PTE write is unaligned ... pmap_create_commpages, commpage_populate, vm_commpage_init
+Apple never builds the two together: its devices with 4 KiB tables have no such page, its Macs have 16 KiB tables. The random index is
+rounded down to a multiple of PAGE_RATIO; without asoft-vm-16k that is 1 and nothing changes. At 16 KiB 128 places are left of 512.
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -11645,6 +11645,9 @@
+ 	do {
+ 		int text_leaf_index = random() % num_ptes;
+ 
++		/* asoft hosted 0183: a VM page is PAGE_RATIO entries in a row, the first on a multiple of it (no change when the two sizes are equal) */
++		text_leaf_index &= ~(int)(PAGE_RATIO - 1);
++
+ 		// Generate a VA for the commpage text within the same nesting block as
+ 		// the data comm page, with a new leaf index we've just generated.
+ 		commpage_text_va = (_COMM_PAGE64_BASE_ADDRESS & ~text_index_mask);

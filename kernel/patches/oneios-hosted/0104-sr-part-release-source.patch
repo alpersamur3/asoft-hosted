@@ -1,0 +1,54 @@
+OneiOS hosted 0080: the shared region pager lets go of a 4 KiB part's source page before the part slide.
+
+Runs F/G (2026-12-02, macOS 26B131 on the S25): sharingd's shared-cache page-ins wait forever on their own source pages
+(shared_region_pager_slide_part peeks earlier parts while the source page is busy; apfs's compressed-file page-in waits
+on every busy page of the 64 KiB chunk), the auth remap waits for that paging, and every later launch for the region.
+
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -906,6 +906,25 @@
+ 			}
+ 			vm_object_offset_t offset_in_backing_object = offset + cur_offset + pager->srp_backing_offset;
+ 			bcopy((const char *)src_vaddr, (char *)dst_vaddr, PAGE_SIZE);
++			/*
++			 * OneiOS hosted 0080: the destination holds the source bytes now, so let go of the source page before the
++			 * part slide. shared_region_pager_slide_part peeks earlier 4 KiB parts of the same 16 KiB slide page; on a
++			 * compressed cache file (macOS) their page-in takes a UPL over the whole decmpfs chunk that sleeps on every
++			 * busy page in it, this source page too, and the thread would wait for itself forever.
++			 */
++			vm_object_lock(src_page_object);
++			vm_page_wakeup_done(src_page_object, src_page);
++			src_page = VM_PAGE_NULL;
++			vm_object_paging_end(src_page_object);
++			vm_object_unlock(src_page_object);
++			if (top_page != VM_PAGE_NULL) {
++				assert(VM_PAGE_OBJECT(top_page) == src_top_object);
++				vm_object_lock(src_top_object);
++				VM_PAGE_FREE(top_page);
++				vm_object_paging_end(src_top_object);
++				vm_object_unlock(src_top_object);
++				top_page = VM_PAGE_NULL;
++			}
+ 			if (offset_in_backing_object < pager->srp_slide_info->si_start ||
+ 			    offset_in_backing_object >= pager->srp_slide_info->si_end) {
+ 				shared_region_pager_copied++;
+@@ -921,7 +940,8 @@
+ 					shared_region_pager_slid++;
+ 				}
+ 			}
+-			goto part_done;
++			/* the source page is already released (above); a slide error has set retval, which ends the loop */
++			continue;
+ 		}
+ #endif
+ 		for (offset_in_page = 0;
+@@ -1006,9 +1026,6 @@
+ 			shared_region_pager_slid++;
+ 		}
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-part_done:
+-#endif
+ 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
+ 		assert(src_page->vmp_busy);
+ 		assert(src_page_object->paging_in_progress > 0);

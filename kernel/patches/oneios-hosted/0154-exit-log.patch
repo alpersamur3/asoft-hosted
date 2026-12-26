@@ -1,0 +1,121 @@
+asoft hosted 0154 (iOS 16 userland, a diagnostic): asoft-exit-log=1 says how a crashing process died.
+
+Ours. The widget extensions of the iOS 16 userland end in "Process[N] crashed: NAME. Too many corpses being created." with no breakpoint
+(0152 prints none for them); this prints the signal and the exit reason, with the printable text of its buffer. Off without the argument.
+
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2206,6 +2206,113 @@
+ 	}
+ 
+ 
++	/*
++	 * asoft hosted (0154): with asoft-exit-log=1, a process that dies from a crash (the exits that want a corpse) says how: the signal and the
++	 * exit reason (namespace, code, flags) with the printable runs of its buffer (the text of a dyld or libxpc abort). A diagnostic for the
++	 * iOS 16 userland; nothing without the argument.
++	 */
++	{
++		static uint32_t asoft_exit_log = (uint32_t)-1;
++		if (asoft_exit_log == (uint32_t)-1) {
++			uint32_t on = 0;
++			asoft_exit_log = PE_parse_boot_argn("asoft-exit-log", &on, sizeof(on)) && on;
++		}
++		if (asoft_exit_log && create_corpse == TRUE) {
++			char text[241];
++			size_t n = 0;
++			os_reason_t r = p->p_exit_reason;
++			bzero(text, sizeof(text));
++			if (r != OS_REASON_NULL && r->osr_kcd_buf != NULL) {
++				uint32_t size = r->osr_bufsize < 4096 ? r->osr_bufsize : 4096;
++				for (uint32_t i = 0; i < size && n < 240; i++) {
++					unsigned char ch = (unsigned char)r->osr_kcd_buf[i];
++					if (ch >= 0x20 && ch < 0x7f) {
++						text[n++] = (char)ch;
++					} else if (n > 0 && text[n - 1] != '|') {
++						text[n++] = '|';
++					}
++				}
++			}
++			struct timeval now;
++			uint64_t cpu_ns = 0;
++			microtime(&now);
++			absolutetime_to_nanoseconds(get_task_cpu_time(task), &cpu_ns);
++			printf("asoft-exit: %s[%d] lived %lld ms, cpu %llu ms, xstat 0x%x signal %d reason %s ns %u code 0x%llx flags 0x%llx buf %u text %s\n", p->p_comm, proc_getpid(p),
++			    (long long)((now.tv_sec - p->p_start.tv_sec) * 1000 + (now.tv_usec - p->p_start.tv_usec) / 1000), (unsigned long long)(cpu_ns / 1000000),
++			    p->p_xstat, p->p_xstat & 0x7f, r != OS_REASON_NULL ? "yes" : "none", r != OS_REASON_NULL ? r->osr_namespace : 0,
++			    r != OS_REASON_NULL ? (unsigned long long)r->osr_code : 0ULL, r != OS_REASON_NULL ? (unsigned long long)r->osr_flags : 0ULL,
++			    r != OS_REASON_NULL ? r->osr_bufsize : 0, text);
++			/* where the dying thread was: its user registers and frame chain (12 frames, 16-byte copyins, a rising 16-aligned chain) */
++			extern struct arm_saved_state *get_user_regs(thread_t);
++			arm_saved_state_t *uss = get_user_regs(current_thread());
++			if (uss != NULL && is_saved_state64(uss)) {
++				arm_saved_state64_t *s64 = saved_state64(uss);
++				char frames[12 * 20 + 1];
++				size_t fn = 0;
++				uint64_t fp = s64->fp, prev = s64->sp;
++				unsigned nf = 0;
++				frames[0] = 0;
++				while (nf < 12 && fp > prev && (fp & 0xf) == 0 && fn + 20 < sizeof(frames)) {
++					uint64_t rec[2];
++					if (copyin(fp, rec, sizeof(rec)) != 0) {
++						break;
++					}
++					fn += (size_t)snprintf(frames + fn, sizeof(frames) - fn, " 0x%llx", (unsigned long long)rec[1]);
++					nf++;
++					prev = fp;
++					fp = rec[0];
++				}
++				printf("asoft-exit-frames: %s[%d] pc 0x%llx lr 0x%llx sp 0x%llx x16 0x%llx x0 0x%llx: %u frames:%s\n", p->p_comm, proc_getpid(p),
++				    (unsigned long long)s64->pc, (unsigned long long)s64->lr, (unsigned long long)s64->sp, (unsigned long long)s64->x[16],
++				    (unsigned long long)s64->x[0], nf, frames);
++				if ((p->p_xstat & 0x7f) == SIGABRT) {
++					/*
++					 * An abort (an uncaught C++ or Objective-C exception, an assertion): the frames of the code that threw may still lie below the
++					 * stack pointer (the unwinder ran on top of them and the abort chain only overwrites the first kilobyte or two). The words
++					 * of the 6 KiB below sp that look like code addresses (a page of the shared cache or the main binary: 0x1_0000_0000..0x3_0000_0000,
++					 * 4-aligned), as offsets from sp in 8-byte words, so that they can be symbolized by hand, and the printable runs of 16
++					 * characters or more of the same bytes (an exception's reason text).
++					 */
++					static uint64_t stackbuf[(0x1800 + 0x200) / 8];
++					const uint64_t lo = s64->sp - 0x1800;
++					char words[48 * 24 + 1], strs[161];
++					size_t wn = 0, sn = 0;
++					unsigned nwords = 0;
++					words[0] = 0;
++					strs[0] = 0;
++					if (copyin(lo, stackbuf, sizeof(stackbuf)) == 0) {
++						const unsigned char *bytes = (const unsigned char *)stackbuf;
++						for (unsigned i = 0x300; i-- > 0 && nwords < 48 && wn + 24 < sizeof(words);) {
++							uint64_t w = stackbuf[i];
++							if (w >= 0x100000000ULL && w < 0x300000000ULL && (w & 3) == 0) {
++								wn += (size_t)snprintf(words + wn, sizeof(words) - wn, " %d:0x%llx", (int)i - 0x300, (unsigned long long)w);
++								nwords++;
++							}
++						}
++						for (size_t i = 0; i < sizeof(stackbuf) && sn + 40 < sizeof(strs);) {
++							size_t j = i;
++							while (j < sizeof(stackbuf) && bytes[j] >= 0x20 && bytes[j] < 0x7f) {
++								j++;
++							}
++							if (j - i >= 16) {
++								size_t m = j - i < 40 ? j - i : 40;
++								if (sn) {
++									strs[sn++] = '|';
++								}
++								memcpy(strs + sn, bytes + i, m);
++								sn += m;
++								strs[sn] = 0;
++							}
++							i = j + 1;
++						}
++					}
++					printf("asoft-exit-stale: %s[%d] sp 0x%llx words below sp (index 0 = sp, -1 = 8 bytes below):%s strings: %s\n", p->p_comm, proc_getpid(p),
++					    (unsigned long long)s64->sp, words, strs);
++				}
++			}
++		}
++	}
++
+ 	/* stash the usage into corpse data if making_corpse == true */
+ 	if (create_corpse == TRUE) {
+ 		kr = task_mark_corpse(task);

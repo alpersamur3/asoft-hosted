@@ -1,0 +1,33 @@
+OneiOS hosted 0087: lskdd joins the deny-exec default list.
+
+launchd started lskdd 82 times in 14 minutes (phone run L2, 2026-12-04), each start exiting with status 0xff595c00,
+although disabled.plist disabled it (0085). With the stand-in in the set it runs as unixnu-absentd, like
+mobileactivationd and cryptexd. deny-exec= still replaces the list.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7551,10 +7551,11 @@
+  *	vnode_authorize:???
+  */
+ /*
+- * deny-exec=PATH[,PATH...] (default /usr/libexec/mobileactivationd,/usr/libexec/cryptexd; macOS-DroidVM 0035): daemons that cannot
+- * run on this board. mobileactivationd validates the device identity from the Secure Enclave ("Failed to validate OIC: SEP
++ * deny-exec=PATH[,PATH...] (default /usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/System/Library/PrivateFrameworks/CoreLSKD.framework/Versions/A/lskdd; macOS-DroidVM
++ * 0035, OneiOS hosted 0087): daemons that cannot run on this board. mobileactivationd validates the device identity from the Secure Enclave ("Failed to validate OIC: SEP
+  * communication") and crashed every 10 to 15 s, each time with a crash report; cryptexd wants grafted cryptex volumes that this board's
+- * plain cryptex directories are not.
++ * plain cryptex directories are not. OneiOS hosted 0087: lskdd (CoreLSKD, macOS) exited at each start (status 0xff595c00) and
++ * launchd started it 82 times in 14 minutes (phone run L2, 2026-12-04) although disabled.plist disabled it.
+  *
+  * exec-stand-in=PATH (default /private/var/ngpu/bin/unixnu-absentd): when that program exists, a denied daemon's exec runs it instead
+  * (exec_activate_image), as the daemon's launchd job; it takes the job's Mach services and closes every connection, so a client gets
+@@ -7563,7 +7564,8 @@
+  * (-[MobileActivationMacOS getUCRTDEPEnrollmentState:]) and the login stopped in MCXMechanism:login (macOS run41/run42). Without
+  * the stand-in the exec fails with EPERM as before.
+  */
+-static TUNABLE_STR(native_deny_exec, 256, "deny-exec", "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd");
++static TUNABLE_STR(native_deny_exec, 256, "deny-exec", "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,"
++    "/System/Library/PrivateFrameworks/CoreLSKD.framework/Versions/A/lskdd");
+ static bool
+ native_exec_denied(struct vnode *vp)
+ {

@@ -1,0 +1,220 @@
+asoft hosted 0093 (iOS 27 24A446): a balloon: XNU gives memory back when the host is short of it.
+
+0058 returns only the pages XNU has freed, and XNU frees none while it has room. The engine names a target through the
+new host call ram_target (xnuhost src/pressure.c, at the end of struct xh_vector; an engine without it leaves the
+balloon empty); the free-page thread takes that many pages off the free queue, returns them with ram_discard and keeps
+them, so XNU's own pageout drops file cache and compresses. Limits: asoft-balloon-floor (600 MiB available),
+asoft-balloon-step (32 MiB a look). asoft-balloon=0 turns it off; asoft-balloon-test=MiB is a target without the host.
+
+--- a/osfmk/arm64/hosted/hostcall.h
++++ b/osfmk/arm64/hosted/hostcall.h
+@@ -219,6 +219,12 @@
+   // aperture or pc is not kernel text; -ENOTSUP: not a load or store the host emulates (SIMD,
+   // exclusive, atomics): the frame is unchanged. May be called with interrupts masked.
+   int64_t  (*mmio_emulate)(struct xh_cpu *, struct xh_frame *frame, uint64_t phys);
++
++  // Appended (check vector->size). The pressure bridge (asoft): the kernel reports the bytes it holds in its
++  // balloon (free pages it took off its free queue and gave back with ram_discard) and the bytes its
++  // memorystatus calls available; the host answers with the bytes it wants the balloon to hold (0: none).
++  // The kernel asks about once a second and moves toward the answer in steps, never under its own floor.
++  int64_t  (*ram_target)(struct xh_cpu *, uint64_t balloon_bytes, uint64_t available_bytes);
+ };
+ #define XH_PAC_ALL 0xfu          // APIA, APIB, APDA, APDB
+ 
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -2444,6 +2444,172 @@
+ 	    memstat_soft_threshold);
+ }
+ 
++/*
++ * asoft hosted 0093: the balloon, the guest's half of the pressure bridge (xnuhost's half: src/pressure.c).
++ *
++ * 0058 gives back only pages XNU has freed, and XNU frees none while it has room: its file cache fills the RAM. When
++ * the host is short it names a target (the ram_target host call, asked once a look of the free-page thread); this
++ * thread then takes pages off the free queue as any other user of memory would, gives them back with ram_discard and
++ * keeps them. XNU's own pageout answers the shortage: it drops clean file cache, compresses, and memorystatus tells
++ * the apps. No page is ever taken from a queue other than the free one.
++ *
++ *   - a look moves at most asoft-balloon-step MiB (32) toward the target, in batches of at most HOSTED_FR_BATCH_MAX
++ *     pages; a batch starts only while the free count is above vm_page_free_reserved plus a batch, else the thread
++ *     waits 20 ms for pageout, at most HOSTED_BL_WAITS times a look;
++ *   - it never grows while memorystatus has no more than asoft-balloon-floor MiB available, and shrinks by four steps a
++ *     look while that is under three quarters of the floor, whatever the host asks;
++ *   - a page put back goes to the free queue and is zero when it is used again (its hole in the memfd).
++ *
++ * asoft-balloon=0 turns it off; asoft-balloon-test=MiB is a target of its own (a check without the host's half).
++ *   asoft-balloon: holds H MiB (target T, most M), available A MiB (floor F); N pages taken, R put back, W waits,
++ *     S looks at the floor, X ms
++ */
++static TUNABLE(uint32_t, hosted_bl_on, "asoft-balloon", 1);
++static TUNABLE(uint32_t, hosted_bl_floor_mb, "asoft-balloon-floor", 600);
++static TUNABLE(uint32_t, hosted_bl_step_mb, "asoft-balloon-step", 32);
++static TUNABLE(uint32_t, hosted_bl_test_mb, "asoft-balloon-test", 0);
++#define HOSTED_BL_WAITS 25
++#define HOSTED_BL_PAGES(mb) ((uint32_t)(((uint64_t)(mb) << 20) / PAGE_SIZE))
++
++static vm_page_list_t hosted_bl_list;           /* the pages held; only the free-page thread touches it */
++static struct {
++	uint64_t taken, put, waits, at_floor, ticks;
++	uint32_t target, most;
++	bool     stopped;                       /* a ram_discard failed: no more growing this boot */
++} hosted_bl_stats;
++
++static uint32_t
++hosted_bl_available(void)
++{
++#if CONFIG_JETSAM
++	return os_atomic_load(&memorystatus_available_pages, relaxed);
++#else
++	return vm_page_pageable_external_count + vm_page_free_count;
++#endif
++}
++
++/* The target in pages: the host's, or the check's own. */
++static uint32_t
++hosted_bl_ask(uint32_t available)
++{
++	int64_t bytes = (int64_t)((uint64_t)hosted_bl_test_mb << 20);
++
++	if (HOSTED_HAS(ram_target)) {
++		uint32_t old = hosted_irq_mask();
++		int64_t rc = hosted_hc(HOSTED_FN(ram_target), hosted_cpu(), ptoa_64(hosted_bl_list.vmpl_count),
++		    ptoa_64(available), 0, 0, 0);
++		hosted_irq_restore(old);
++		if (rc > bytes) {
++			bytes = rc;
++		}
++	}
++	/* never more than half of the RAM, whatever was asked */
++	return (uint32_t)MIN((uint64_t)bytes / PAGE_SIZE, vm_page_pages / 2);
++}
++
++static void
++hosted_bl_shrink(uint32_t pages)
++{
++	vm_page_t mem;
++
++	while (pages-- > 0 && (mem = vm_page_list_pop(&hosted_bl_list)) != VM_PAGE_NULL) {
++		vm_page_release(mem, VMP_RELEASE_NONE);
++		hosted_bl_stats.put++;
++	}
++	VM_CHECK_MEMORYSTATUS;
++}
++
++static void
++hosted_bl_grow(vm_page_t *pages, uint32_t want, uint32_t floor)
++{
++	uint32_t waits = 0;
++
++	while (want > 0 && !hosted_bl_stats.stopped) {
++		uint32_t available = hosted_bl_available(), n = 0;
++		if (available <= floor) {
++			hosted_bl_stats.at_floor++;
++			return;
++		}
++		uint32_t batch = MIN(MIN(want, available - floor), HOSTED_FR_BATCH_MAX);
++		while (n < batch && vm_page_free_count > vm_page_free_reserved + HOSTED_FR_BATCH_MAX) {
++			vm_page_t mem = vm_page_grab_options(VM_PAGE_GRAB_NOPAGEWAIT);
++			if (mem == VM_PAGE_NULL) {
++				break;
++			}
++			pages[n++] = mem;
++		}
++		if (n > 0) {
++			bool ok = hosted_fr_give(pages, n);
++			for (uint32_t i = 0; i < n; i++) {
++				vm_page_list_push(&hosted_bl_list, pages[i]);
++			}
++			hosted_bl_stats.taken += n;
++			want -= n;
++			if (!ok) {
++				hosted_bl_stats.stopped = true;
++				printf("asoft-balloon: the host refused a page: the balloon is put back and stays empty\n");
++				return;
++			}
++		}
++		if (n < batch) {
++			if (++waits > HOSTED_BL_WAITS) {
++				return;
++			}
++			hosted_bl_stats.waits++;
++			/* the page the grab path wakes pageout for is one it takes itself: wake it here as well */
++			if (vm_page_free_count < vm_page_free_target) {
++				thread_wakeup((event_t)&vm_page_free_wanted);
++			}
++			assert_wait_timeout((event_t)&hosted_bl_stats, THREAD_UNINT, 20, NSEC_PER_MSEC);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++}
++
++/* Once a look of the free-page thread, with no lock held; `pages` is its batch array. */
++static void
++hosted_bl_look(vm_page_t *pages)
++{
++	if (!hosted_bl_on || !HOSTED_HAS(ram_discard)) {
++		return;
++	}
++	const uint32_t floor = HOSTED_BL_PAGES(hosted_bl_floor_mb), step = MAX(HOSTED_BL_PAGES(hosted_bl_step_mb), 1u);
++	uint32_t available = hosted_bl_available(), held = hosted_bl_list.vmpl_count;
++	uint32_t target = hosted_bl_stats.stopped ? 0 : hosted_bl_ask(available);
++
++	hosted_bl_stats.target = target;
++	if (held == 0 && target == 0) {
++		return;
++	}
++	uint64_t began = mach_absolute_time();
++	if (held > 0 && available < floor - floor / 4) {
++		hosted_bl_stats.at_floor++;
++		hosted_bl_shrink(MIN(held, step * 4));
++	} else if (held > target) {
++		hosted_bl_shrink(MIN(held - target, step));
++	} else if (held < target) {
++		hosted_bl_grow(pages, MIN(target - held, step), floor);
++	}
++	hosted_bl_stats.most = MAX(hosted_bl_stats.most, hosted_bl_list.vmpl_count);
++	hosted_bl_stats.ticks += mach_absolute_time() - began;
++}
++
++static void
++hosted_bl_log(void)
++{
++	uint64_t ns = 0;
++
++	if (!hosted_bl_on || hosted_bl_stats.taken == 0) {
++		return;
++	}
++	absolutetime_to_nanoseconds(hosted_bl_stats.ticks, &ns);
++	printf("asoft-balloon: holds %llu MiB (target %llu, most %llu), available %llu MiB (floor %u); %llu pages taken, "
++	    "%llu put back, %llu waits, %llu looks at the floor, %llu ms\n", HOSTED_FR_MIB(hosted_bl_list.vmpl_count),
++	    HOSTED_FR_MIB(hosted_bl_stats.target), HOSTED_FR_MIB(hosted_bl_stats.most), HOSTED_FR_MIB(hosted_bl_available()),
++	    hosted_bl_floor_mb, hosted_bl_stats.taken, hosted_bl_stats.put, hosted_bl_stats.waits, hosted_bl_stats.at_floor,
++	    ns / NSEC_PER_MSEC);
++}
++
+ static void
+ hosted_fr_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -2516,10 +2682,12 @@
+ 			hosted_fr_stats.ticks += end - began;
+ 			hosted_fr_stats.on_cpu += hosted_fr_cpu_now() - cpu_began;
+ 		}
++		hosted_bl_look(pages);                          /* asoft 0093 */
+ 		uint64_t now = mach_absolute_time();
+ 		if (hosted_fr_log_s != 0 && now - last_log >= log_every) {
+ 			last_log = now;
+ 			hosted_fr_log();
++			hosted_bl_log();
+ 		}
+ 		if (hosted_mr_every_s != 0 && now - last_mr >= mr_every) {
+ 			last_mr = now;
+@@ -2543,7 +2711,7 @@
+ 	    vm_page_free_target, hosted_fr_keep_mb, hosted_fr_hysteresis_mb, MAX(1u, MIN(hosted_fr_batch_pages, HOSTED_FR_BATCH_MAX)),
+ 	    MAX(1u, MIN(hosted_fr_run_pages, HOSTED_FR_RUN_MAX)), hosted_fr_period_ms, os_atomic_load(&hosted_fr_reported, relaxed),
+ 	    vm_page_free_count);
+-	if (!hosted_fr_on && hosted_fr_log_s == 0 && hosted_mr_every_s == 0) {
++	if (!hosted_fr_on && hosted_fr_log_s == 0 && hosted_mr_every_s == 0 && !hosted_bl_on) {
+ 		return;
+ 	}
+ 	if (kernel_thread_start_priority(hosted_fr_thread, NULL, BASEPRI_UTILITY, &thread) == KERN_SUCCESS) {

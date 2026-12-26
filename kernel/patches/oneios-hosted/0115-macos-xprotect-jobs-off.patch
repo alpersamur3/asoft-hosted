@@ -1,0 +1,50 @@
+OneiOS hosted 0101: the XProtect launchd jobs are off on macOS.
+
+Every start of a program of XProtect.app showed "XProtect is damaged and can't be opened. This file was downloaded
+on an unknown date." (CoreServicesUIAgent) and AppleSystemPolicy logged "ASP: Security policy would not allow
+process: PID, /Library/Apple/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtect" (phone run cmb14,
+2026-12-14: the daemon's start job at +29 s, the agent's at login, the scans again after 4 to 6 minutes; the dialog
+came back after OK). The two start jobs and the scan activities of both launchd domains, and the PluginService
+mach service, are added to macOS's default lists (disabled.plist, and disabled.501.plist for the first account).
+Applies to a Mac that exists: the lists are written by the kernel before launchd reads them, not by the seed.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9241,3 +9241,19 @@
+ static const char asoft_jobs_macos_default[] = "com.apple.usbmuxd,com.apple.mobileactivationd,"
+-    "com.apple.security.cryptexd,com.apple.lskdd,com.apple.accessibility.axassetsd";
++    "com.apple.security.cryptexd,com.apple.lskdd,com.apple.accessibility.axassetsd,"
++    "com.apple.XProtect.daemon.scan,com.apple.XProtect.daemon.scan.startup,com.apple.XprotectFramework.PluginService";
++/*
++ * OneiOS hosted 0101: the XProtect jobs, off on macOS (the system domain's list above, the first user's below).
++ * Every start of XProtect.app's programs (the two scan jobs of each domain, and XProtectPluginService) shows
++ * "XProtect is damaged and can't be opened" (CoreServicesUIAgent, for syspolicyd) and AppleSystemPolicy logs
++ * "ASP: Security policy would not allow process: PID, /Library/Apple/System/Library/CoreServices/XProtect.app/..."
++ * (phone run cmb14, 2026-12-14); the dialog came back every minute or so. The bundle is Apple's, its cdhashes are in
++ * the static trust cache and it sits on the Data volume; why the verdict is no is not found, and these jobs start it.
++ * Off here: com.apple.XProtect.daemon.scan, ...daemon.scan.startup
++ * (RunAtLoad), com.apple.XProtect.agent.scan, ...agent.scan.startup (RunAtLoad, at login) and
++ * com.apple.XprotectFramework.PluginService (a mach service that starts the same bundle). xprotectd, which syspolicyd
++ * uses for the Gatekeeper rule scan, stays. A user's launchd reads disabled.UID.plist: the first account is 501.
++ * oneios-disable-jobs= replaces the system list, asoft-disable-user-jobs= the user's ("-" for none).
++ */
++static const char asoft_jobs_macos_user_default[] = "com.apple.XProtect.agent.scan,com.apple.XProtect.agent.scan.startup,"
++    "com.apple.XprotectFramework.PluginService";
+ 
+@@ -9249,6 +9265,7 @@
+ 	    "<plist version=\"1.0\">\n<dict>\n</dict>\n</plist>\n";
+-	char labels[256];
++	char labels[512];
+ 	vfs_context_t ctx = vfs_context_current();
+ 	strlcpy(labels, defaults, sizeof(labels));
+-	(void)PE_parse_boot_argn("oneios-disable-jobs", labels, sizeof(labels));
++	(void)PE_parse_boot_argn(defaults == asoft_jobs_macos_user_default ? "asoft-disable-user-jobs" : "oneios-disable-jobs",
++	    labels, sizeof(labels));
+ 	if (labels[0] == 0 || !strcmp(labels, "-")) {
+@@ -9704,3 +9721,6 @@
+ 	static const char path[] = "/System/Volumes/Data/private/var/db/com.apple.xpc.launchd/disabled.plist";
++	static const char user_path[] = "/System/Volumes/Data/private/var/db/com.apple.xpc.launchd/disabled.501.plist";
+ 	printf("oneios-jobs: macOS Data volume mounted: %s\n", path);
++	printf("oneios-jobs: the first user's list: %s\n", user_path);
++	asoft_jobs_disable_at(user_path, asoft_jobs_macos_user_default);      /* 0101 */
+ 	asoft_jobs_enable_at(path);

@@ -1,0 +1,49 @@
+# iOS 27.0.1 (24A446): launchd jobs started only when a client asks for one of their MachServices.
+# Read by asoft-jobs.py. One label a line. "keep-events LABEL": RunAtLoad/KeepAlive go, the LaunchEvents stay.
+# Figures: footprint 5 minutes after the start, MiB (S25, notes/IOS27-RAM-OLCUM.md).
+
+# Stocks, sport, books, search suggestions
+com.apple.financed                          # 13.8
+com.apple.sportsd                           # 4.7
+com.apple.bookdatastored                    # 4.6
+com.apple.parsecd                           # 4.3
+com.apple.suggestd                          # 6.1
+
+# Fitness and Health: no sensor, no watch. Their apps look the services up.
+com.apple.fitcore                           # 9.3
+com.apple.fitcore.session
+com.apple.healthd                           # 11.9
+com.apple.healthappd                        # 7.2
+com.apple.activityawardsd                   # 5.9
+com.apple.activitysharingd                  # 3.3
+
+# Apple Intelligence, speech, on-device learning
+com.apple.generativeexperiencesd            # 5.0
+com.apple.privatecloudcomputed              # 1.9
+com.apple.mlhostd                           # 3.7
+com.apple.voiced                            # 4.7
+com.apple.sirittsd                          # 3.6
+
+# A paired watch
+com.apple.wcd                               # 1.9
+com.apple.appconduitd
+com.apple.magicswitchd.companion            # 0.9
+com.apple.nanomediaremotelinkagent
+com.apple.nanophone
+com.apple.nptocompaniond
+com.apple.pairedsyncd
+com.apple.brook.brookcompaniond
+
+# Syncing with a computer, parts repair, battery hardware
+com.apple.atc                               # 6.5
+com.apple.mobilerepaird                     # 2.7
+com.apple.batterytrapd                      # 0.9
+
+# Stores: the events that matter to a download stay
+keep-events com.apple.itunesstored          # 8.0
+com.apple.managedappdistributiond           # 5.7
+keep-events com.apple.amsaccountsd          # 4.3
+
+# Photos: the library opens at the first client; its change events stay
+keep-events com.apple.assetsd               # 12.6
+com.apple.assetsd.nebulad

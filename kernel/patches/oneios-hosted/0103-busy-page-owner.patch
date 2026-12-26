@@ -1,0 +1,488 @@
+OneiOS hosted 0079: who keeps a file page busy (asoft-upllog, and page/object decoding in the 0078 dumps).
+
+Run F (2026-12-02, macOS 26B131 on the S25): three sharingd page-ins of the shared cache sleep forever in
+vm_object_upl_request on busy pages, the shared region auth remap waits for that object's paging, and every later
+launch waits for the shared region. This names the page's object and state, the UPL that holds it and that UPL's maker.
+
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -6220,6 +6220,12 @@
+ 	if (upl->ext_ref_count) {
+ 		panic("upl(%p) ext_ref_count", upl);
+ 	}
++#if XNU_HOSTED
++	{
++		extern void hosted_upl_note_destroy_ext(upl_t upl);
++		hosted_upl_note_destroy_ext(upl);       /* 0079 */
++	}
++#endif /* XNU_HOSTED */
+ 
+ #if CONFIG_IOSCHED
+ 	if ((upl->flags & UPL_DECMP_REAL_IO) && upl->decmp_io_upl) {
+@@ -6576,6 +6582,308 @@
+  *
+  */
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted 0079: who keeps a file page busy. With asoft-upllog=1 every UPL that vm_object_upl_request makes over
++ * a file-backed (external) object is kept in a table until upl_destroy: object, range, flags, maker (thread, pid, name,
++ * kernel backtrace), age, and how many commits/aborts (vm_upl.c), buffers issued (VNOP_STRATEGY) and buffers completed
++ * (buf_biodone) it has seen. hosted_machine.c's thread dumps (0078, asoft-srlog) then call:
++ *   hosted_pg_describe_wait  for a thread asleep on a page (vm_page_sleep: the wait event is the page): the page's
++ *                            object, offset and state bits, the object, and every kept UPL that covers the page (its
++ *                            maker goes on the dump's list of threads to show); for a thread in vm_object_sleep (the
++ *                            event is the object plus a small code): that object
++ *   hosted_upl_dump_old      every kept UPL older than asoft-upllog-age ms (default 3000), makers listed likewise
++ * The page and object lines need only asoft-srlog; the UPL lines need asoft-upllog=1. Addresses are link addresses.
++ */
++#include <kern/backtrace.h>
++#include <pexpert/pexpert.h>
++extern int proc_selfpid(void);
++extern const char *proc_best_name(struct proc *p);
++extern vm_offset_t vm_kernel_slide;
++void hosted_upl_note_commit(upl_t upl, int abort);
++void hosted_upl_note_io(void *upl, int done);
++void hosted_pg_describe_wait(thread_t t, const uint64_t *frames, int n, thread_t *want, unsigned *nwant, unsigned maxwant);
++void hosted_upl_dump_old(thread_t *want, unsigned *nwant, unsigned maxwant);
++void hosted_upl_note_destroy_ext(upl_t upl);
++
++#define HOSTED_UPL_RECS   384
++#define HOSTED_UPL_FRAMES 14
++#define HOSTED_UPL_SHOW   24
++struct hosted_upl_rec {
++	upl_t           upl;
++	vm_object_t     object;
++	uint64_t        offset;         /* object offset of the UPL's first byte */
++	uint64_t        flags;          /* cntrl_flags */
++	uint64_t        since;          /* mach_absolute_time() at the make */
++	thread_t        thread;
++	uint32_t        size;
++	int             pid;
++	uint16_t        commits, aborts, issued, done;
++	uint32_t        nframes;
++	char            name[20];
++	uintptr_t       frames[HOSTED_UPL_FRAMES];
++};
++static struct hosted_upl_rec hosted_upl_recs[HOSTED_UPL_RECS];         /* under hosted_upl_lock */
++static struct hosted_upl_rec hosted_upl_show[HOSTED_UPL_SHOW];         /* copies to print; dumps run under tasks_threads_lock */
++static uint32_t hosted_upllog = UINT32_MAX, hosted_upllog_age = 3000, hosted_upl_dropped, hosted_upl_live;
++static LCK_GRP_DECLARE(hosted_upl_grp, "asoft-upl");
++static LCK_SPIN_DECLARE(hosted_upl_lock, &hosted_upl_grp);
++
++static bool
++hosted_upllog_on(void)
++{
++	if (hosted_upllog == UINT32_MAX) {
++		uint32_t on = 0;
++		(void)PE_parse_boot_argn("asoft-upllog-age", &hosted_upllog_age, sizeof(hosted_upllog_age));
++		(void)PE_parse_boot_argn("asoft-upllog", &on, sizeof(on));
++		hosted_upllog = on;
++	}
++	return hosted_upllog != 0;
++}
++
++static uint64_t
++hosted_upl_ms(uint64_t since)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++static struct hosted_upl_rec *
++hosted_upl_find(upl_t upl)
++{
++	for (int i = 0; i < HOSTED_UPL_RECS; i++) {
++		if (hosted_upl_recs[i].upl == upl) {
++			return &hosted_upl_recs[i];
++		}
++	}
++	return NULL;
++}
++
++static void
++hosted_upl_note_create(upl_t upl, vm_object_t object, upl_control_flags_t flags)
++{
++	struct hosted_upl_rec r = {};
++	struct hosted_upl_rec *slot;
++	struct proc *p;
++
++	if (!hosted_upllog_on() || upl == NULL || object == VM_OBJECT_NULL || object->internal) {
++		return;
++	}
++	p = (struct proc *)get_bsdtask_info(current_task());
++	r.upl = upl;
++	r.object = object;
++	r.offset = upl->u_offset - object->paging_offset;
++	r.size = upl->u_size;
++	r.flags = flags;
++	r.since = mach_absolute_time();
++	r.thread = current_thread();
++	r.pid = p != NULL ? proc_selfpid() : 0;
++	strlcpy(r.name, p != NULL ? proc_best_name(p) : "kernel", sizeof(r.name));
++	r.nframes = backtrace(r.frames, HOSTED_UPL_FRAMES, NULL, NULL);
++	lck_spin_lock(&hosted_upl_lock);
++	slot = hosted_upl_find(upl);    /* a stale entry for a reused address would mean a missed destroy: overwrite */
++	if (slot == NULL) {
++		slot = hosted_upl_find(NULL);
++	}
++	if (slot != NULL) {
++		if (slot->upl == NULL) {
++			hosted_upl_live++;
++		}
++		*slot = r;
++	} else {
++		hosted_upl_dropped++;
++	}
++	lck_spin_unlock(&hosted_upl_lock);
++}
++
++static void
++hosted_upl_note_destroy(upl_t upl)
++{
++	struct hosted_upl_rec *r;
++
++	if (hosted_upllog == 0 || hosted_upllog == UINT32_MAX || upl == NULL) {
++		return;
++	}
++	lck_spin_lock(&hosted_upl_lock);
++	if ((r = hosted_upl_find(upl)) != NULL) {
++		r->upl = NULL;
++		hosted_upl_live--;
++	}
++	lck_spin_unlock(&hosted_upl_lock);
++}
++
++void
++hosted_upl_note_commit(upl_t upl, int abort)
++{
++	struct hosted_upl_rec *r;
++
++	if (hosted_upllog == 0 || hosted_upllog == UINT32_MAX || upl == NULL) {
++		return;
++	}
++	lck_spin_lock(&hosted_upl_lock);
++	if ((r = hosted_upl_find(upl)) != NULL) {
++		if (abort) {
++			r->aborts++;
++		} else {
++			r->commits++;
++		}
++	}
++	lck_spin_unlock(&hosted_upl_lock);
++}
++
++void
++hosted_upl_note_io(void *upl, int done)
++{
++	struct hosted_upl_rec *r;
++
++	if (hosted_upllog == 0 || hosted_upllog == UINT32_MAX || upl == NULL) {
++		return;
++	}
++	lck_spin_lock(&hosted_upl_lock);
++	if ((r = hosted_upl_find((upl_t)upl)) != NULL) {
++		if (done) {
++			r->done++;
++		} else {
++			r->issued++;
++		}
++	}
++	lck_spin_unlock(&hosted_upl_lock);
++}
++
++void
++hosted_upl_note_destroy_ext(upl_t upl)
++{
++	hosted_upl_note_destroy(upl);
++}
++
++static void
++hosted_pg_want(thread_t t, thread_t *want, unsigned *nwant, unsigned maxwant)
++{
++	if (want == NULL || t == THREAD_NULL) {
++		return;
++	}
++	for (unsigned i = 0; i < *nwant; i++) {
++		if (want[i] == t) {
++			return;
++		}
++	}
++	if (*nwant < maxwant) {
++		want[(*nwant)++] = t;
++	}
++}
++
++static void
++hosted_upl_print(const char *what, const struct hosted_upl_rec *r)
++{
++	char line[320];
++	size_t used = 0;
++
++	line[0] = 0;
++	for (uint32_t i = 0; i < r->nframes && i < HOSTED_UPL_FRAMES; i++) {
++		used += (size_t)snprintf(line + used, sizeof(line) - used, " %llx",
++		    (unsigned long long)((uintptr_t)ptrauth_strip((void *)r->frames[i], ptrauth_key_return_address) - vm_kernel_slide));
++	}
++	printf("asoft-pg: %s upl %p object %p offset 0x%llx size 0x%x flags 0x%llx age %llu ms by pid %d (%s) thread %p "
++	    "commits %u aborts %u io %u done %u\n", what, r->upl, r->object, (unsigned long long)r->offset, r->size,
++	    (unsigned long long)r->flags, (unsigned long long)hosted_upl_ms(r->since), r->pid, r->name, r->thread,
++	    r->commits, r->aborts, r->issued, r->done);
++	printf("asoft-pg:  %s upl %p made at%s\n", what, r->upl, line);
++}
++
++static void
++hosted_pg_print_object(const char *what, vm_object_t o)
++{
++	memory_object_t pager = o->pager;
++	const char *pname = "-";
++
++	if (pager != MEMORY_OBJECT_NULL && pager->mo_pager_ops != NULL && pager->mo_pager_ops->memory_object_pager_name != NULL) {
++		pname = pager->mo_pager_ops->memory_object_pager_name;
++	}
++	printf("asoft-pg: %s object %p pager %p (%s) internal %d size 0x%llx resident %u pip %u aip %u copy %p shadow %p\n",
++	    what, o, pager, pname, o->internal, (unsigned long long)o->vo_size, o->resident_page_count,
++	    o->paging_in_progress, o->activity_in_progress, o->vo_copy, o->shadow);
++}
++
++void
++hosted_pg_describe_wait(thread_t t, const uint64_t *frames, int n, thread_t *want, unsigned *nwant, unsigned maxwant)
++{
++	uint64_t ev = (uint64_t)t->wait_event;
++	vm_page_t m = (vm_page_t)(uintptr_t)ev;
++	uint64_t vos = (uint64_t)((uintptr_t)ptrauth_strip((void *)&vm_object_sleep, ptrauth_key_function_pointer) - vm_kernel_slide);
++	unsigned shown = 0;
++
++	if (ev == 0) {
++		return;
++	}
++	if (vm_page_in_array(m)) {
++		vm_object_t o = VM_PAGE_OBJECT(m);
++		uint64_t off = m->vmp_offset;
++
++		printf("asoft-pg: thread %p waits on page %p object %p offset 0x%llx busy %d absent %d cleaning %d wanted %d "
++		    "error %d restart %d overwriting %d clustered %d laundry %d pmapped %d q %d\n", t, m, o,
++		    (unsigned long long)off, m->vmp_busy, m->vmp_absent, m->vmp_cleaning, m->vmp_wanted, m->vmp_error,
++		    m->vmp_restart, m->vmp_overwriting, m->vmp_clustered, m->vmp_laundry, m->vmp_pmapped, m->vmp_q_state);
++		if (o == VM_OBJECT_NULL) {
++			return;
++		}
++		hosted_pg_print_object("page's", o);
++		if (hosted_upllog == 0 || hosted_upllog == UINT32_MAX) {
++			return;
++		}
++		lck_spin_lock(&hosted_upl_lock);
++		for (int i = 0; i < HOSTED_UPL_RECS && shown < HOSTED_UPL_SHOW; i++) {
++			struct hosted_upl_rec *r = &hosted_upl_recs[i];
++			if (r->upl != NULL && r->object == o && off >= r->offset && off < r->offset + r->size) {
++				hosted_upl_show[shown++] = *r;
++			}
++		}
++		lck_spin_unlock(&hosted_upl_lock);
++		if (shown == 0) {
++			printf("asoft-pg: no kept UPL covers page %p (%u kept, %u dropped)\n", m, hosted_upl_live, hosted_upl_dropped);
++		}
++		for (unsigned i = 0; i < shown; i++) {
++			hosted_upl_print("covering", &hosted_upl_show[i]);
++			hosted_pg_want(hosted_upl_show[i].thread, want, nwant, maxwant);
++		}
++		return;
++	}
++	for (int i = 0; i < n && i < 8; i++) {
++		if (frames[i] - vos < 0x400) {
++			hosted_pg_print_object("waited", (vm_object_t)(uintptr_t)(ev & ~0xfULL));
++			return;
++		}
++	}
++}
++
++void
++hosted_upl_dump_old(thread_t *want, unsigned *nwant, unsigned maxwant)
++{
++	unsigned shown = 0, old = 0;
++
++	if (hosted_upllog == 0 || hosted_upllog == UINT32_MAX) {
++		return;
++	}
++	lck_spin_lock(&hosted_upl_lock);
++	for (int i = 0; i < HOSTED_UPL_RECS; i++) {
++		struct hosted_upl_rec *r = &hosted_upl_recs[i];
++		if (r->upl != NULL && hosted_upl_ms(r->since) >= hosted_upllog_age) {
++			old++;
++			if (shown < HOSTED_UPL_SHOW) {
++				hosted_upl_show[shown++] = *r;
++			}
++		}
++	}
++	lck_spin_unlock(&hosted_upl_lock);
++	printf("asoft-pg: %u kept UPL(s), %u older than %u ms, %u dropped (table full)\n", hosted_upl_live, old,
++	    hosted_upllog_age, hosted_upl_dropped);
++	for (unsigned i = 0; i < shown; i++) {
++		hosted_upl_print("old", &hosted_upl_show[i]);
++		hosted_pg_want(hosted_upl_show[i].thread, want, nwant, maxwant);
++	}
++}
++#endif /* XNU_HOSTED */
++
+ __private_extern__ kern_return_t
+ vm_object_upl_request(
+ 	vm_object_t             object,
+@@ -7399,6 +7707,9 @@
+ 	}
+ 	vm_object_unlock(object);
+ 
++#if XNU_HOSTED
++	hosted_upl_note_create(upl, object, cntrl_flags);       /* 0079 */
++#endif /* XNU_HOSTED */
+ 	return KERN_SUCCESS;
+ }
+ 
+--- a/osfmk/vm/vm_upl.c
++++ b/osfmk/vm/vm_upl.c
+@@ -38,6 +38,9 @@
+ #include <vm/vm_purgeable_internal.h>
+ #include <vm/vm_object_internal.h>
+ #include <vm/vm_ubc.h>
++#if XNU_HOSTED
++extern void hosted_upl_note_commit(upl_t upl, int abort);       /* 0079 (vm_pageout.c) */
++#endif /* XNU_HOSTED */
+ #include <sys/kdebug.h>
+ #include <sys/kdebug_kernel.h>
+ 
+@@ -186,6 +189,9 @@
+ 	kern_return_t           kr = KERN_SUCCESS;
+ 
+ //	DEBUG4K_UPL("upl %p (u_offset 0x%llx u_size 0x%llx) object %p offset 0x%llx size 0x%llx error 0x%x\n", upl, (uint64_t)upl->u_offset, (uint64_t)upl->u_size, upl->map_object, (uint64_t)offset, (uint64_t)size, error);
++#if XNU_HOSTED
++	hosted_upl_note_commit(upl, 1);
++#endif /* XNU_HOSTED */
+ 
+ 	dwp_start = dwp = NULL;
+ 
+@@ -632,6 +638,9 @@
+ 	kern_return_t           kr = KERN_SUCCESS;
+ 
+ //	DEBUG4K_UPL("upl %p (u_offset 0x%llx u_size 0x%llx) object %p offset 0x%llx size 0x%llx flags 0x%x\n", upl, (uint64_t)upl->u_offset, (uint64_t)upl->u_size, upl->map_object, (uint64_t)offset, (uint64_t)size, flags);
++#if XNU_HOSTED
++	hosted_upl_note_commit(upl, 0);
++#endif /* XNU_HOSTED */
+ 
+ 	dwp_start = dwp = NULL;
+ 
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -6633,6 +6633,12 @@
+ 	vnode_t vp = buf_vnode(bp);
+ 	a.a_desc = &vnop_strategy_desc;
+ 	a.a_bp = bp;
++#if XNU_HOSTED
++	{
++		extern void hosted_upl_note_io(void *upl, int done);    /* 0079 (vm_pageout.c) */
++		hosted_upl_note_io(buf_upl(bp), 0);
++	}
++#endif /* XNU_HOSTED */
+ 	_err = (*vp->v_op[vnop_strategy_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(strategy, vnode_t, vp);
+ 	return _err;
+--- a/bsd/vfs/vfs_bio.c
++++ b/bsd/vfs/vfs_bio.c
+@@ -4356,6 +4356,12 @@
+ 	if (ISSET(bp->b_flags, B_DONE)) {
+ 		panic("biodone already");
+ 	}
++#if XNU_HOSTED
++	{
++		extern void hosted_upl_note_io(void *upl, int done);    /* 0079 (vm_pageout.c) */
++		hosted_upl_note_io(bp->b_upl, 1);
++	}
++#endif /* XNU_HOSTED */
+ 
+ 	bap = &bp->b_attr;
+ 
+--- a/osfmk/arm64/hosted/hosted_machine.c
++++ b/osfmk/arm64/hosted/hosted_machine.c
+@@ -912,8 +912,11 @@
+  * that has gone is reported as gone instead of read.
+  */
+ #define HOSTED_SR_FRAMES 30
++#define HOSTED_SR_WANT   12
++extern void hosted_pg_describe_wait(thread_t t, const uint64_t *frames, int n, thread_t *want, unsigned *nwant, unsigned maxwant);
++extern void hosted_upl_dump_old(thread_t *want, unsigned *nwant, unsigned maxwant);
+ static void
+-hosted_sr_print_thread(thread_t t, const char *what)
++hosted_sr_print_thread(thread_t t, const char *what, thread_t *want, unsigned *nwant)
+ {
+ 	extern vm_offset_t vm_kernel_slide;
+ 	void *bsd = t->t_tro != NULL ? get_bsdtask_info(get_threadtask(t)) : NULL;
+@@ -946,27 +949,65 @@
+ 		}
+ 		printf("asoft-sr:  %s %p kstack%s\n", what, t, line);
+ 	}
++	hosted_pg_describe_wait(t, frames, n, want, nwant, HOSTED_SR_WANT);     /* 0079 */
+ }
+ 
+ void hosted_sr_dump_threads(thread_t holder, bool all_uninterruptible);
++/*
++ * 0079: waits on a page or an object are decoded (vm_pageout.c's hosted_pg_describe_wait), kept UPLs older than
++ * asoft-upllog-age are listed, and the makers of the UPLs named either way are shown last ("maker", whatever their
++ * state; a maker's own wait can add more makers). With asoft-srlog=3 a holder dump also shows every thread that sits
++ * on its kernel stack (no continuation: blocked inside a function, or running) as "stack".
++ */
+ void
+ hosted_sr_dump_threads(thread_t holder, bool all_uninterruptible)
+ {
++	static thread_t want[HOSTED_SR_WANT];   /* under tasks_threads_lock */
++	static uint32_t level = UINT32_MAX;
+ 	thread_t t;
+-	bool found = false;
+-	unsigned others = 0;
++	bool found = false, every;
++	unsigned others = 0, stacks = 0, nwant = 0;
+ 
++	if (level == UINT32_MAX) {
++		uint32_t l = 0;
++		(void)PE_parse_boot_argn("asoft-srlog", &l, sizeof(l));
++		level = l;
++	}
++	every = holder != THREAD_NULL && level >= 3;
+ 	lck_mtx_lock(&tasks_threads_lock);
+ 	queue_iterate(&threads, t, thread_t, threads) {
+ 		if (holder != THREAD_NULL && t == holder) {
+-			hosted_sr_print_thread(t, "holder");
++			hosted_sr_print_thread(t, "holder", want, &nwant);
+ 			found = true;
+-		} else if (all_uninterruptible && t != current_thread() && (t->state & (TH_WAIT | TH_UNINT)) == (TH_WAIT | TH_UNINT)) {
+-			hosted_sr_print_thread(t, "uninterruptible");
++		} else if (t == current_thread()) {
++			continue;
++		} else if (all_uninterruptible && (t->state & (TH_WAIT | TH_UNINT)) == (TH_WAIT | TH_UNINT)) {
++			hosted_sr_print_thread(t, "uninterruptible", want, &nwant);
+ 			others++;
++		} else if (every && t->kernel_stack != 0 && t->continuation == NULL) {
++			hosted_sr_print_thread(t, "stack", want, &nwant);
++			stacks++;
++		}
++	}
++	hosted_upl_dump_old(want, &nwant, HOSTED_SR_WANT);
++	for (unsigned w = 0; w < nwant; w++) {
++		bool seen = false;
++		queue_iterate(&threads, t, thread_t, threads) {
++			if (t == want[w]) {
++				seen = true;
++				break;
++			}
++		}
++		if (seen) {
++			hosted_sr_print_thread(want[w], "maker", want, &nwant);
++		} else {
++			printf("asoft-pg: maker thread %p is gone\n", want[w]);
+ 		}
+ 	}
+ 	lck_mtx_unlock(&tasks_threads_lock);
++	if (every) {
++		printf("asoft-sr: %u more thread(s) on their kernel stacks\n", stacks);
++	}
+ 	if (holder != THREAD_NULL && !found) {
+ 		printf("asoft-sr: holder thread %p is gone\n", holder);
+ 	}

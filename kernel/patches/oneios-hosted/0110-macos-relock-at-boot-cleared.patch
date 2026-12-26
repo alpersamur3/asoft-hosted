@@ -1,0 +1,254 @@
+OneiOS hosted 0086: macOS's relock at boot cleared (loginwindow autoLoginUserScreenLocked).
+
+loginwindow locks the auto-login user's screen at login while com.apple.loginwindow autoLoginUserScreenLocked (any
+user, current host) is true, and only a successful password unlock clears it. A guest stopped with its screen locked
+asked for the password at every later boot (phone run L2, 2026-12-04), with no keyboard on the phone in rooted mode.
+Before launchd the kernel sets the value to false in place in the ByHost binary plist (the true object when the key is
+its only user, else the key's reference pointed at the plist's false). asoft-mac-relock=1 keeps macOS's behaviour.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9335,6 +9335,235 @@
+ 
+ static const char asoft_jobs_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted 0086: macOS's relock at boot, cleared. loginwindow's -[Login1 lockScreenIfNeeded] locks the auto-login
++ * user's screen at login when com.apple.loginwindow autoLoginUserScreenLocked (any user, current host) is true, and only
++ * a successful password unlock sets it back to false. A guest stopped while its screen was locked (the app closed, a
++ * run ended) therefore asked for the account password at every later boot (phone run L2, 2026-12-04), and the phone has
++ * no keyboard for it in rooted mode. Before launchd, the value in cfprefsd's binary plist for that domain,
++ * /Library/Preferences/ByHost/com.apple.loginwindow.<platform UUID>.plist on the Data volume, becomes false in place:
++ * the true object itself when the key is its only user, else the key's value reference is pointed at the plist's false
++ * object; any other shape is left alone. asoft-mac-relock=1 keeps macOS's behaviour. One line:
++ *   asoft-relock: com.apple.loginwindow.UUID.plist: autoLoginUserScreenLocked true -> false (the true object flipped)
++ *   or: ... not set | false already | not opened (ERRNO): never locked | left alone: REASON
++ */
++extern kern_return_t IOBSDGetPlatformUUID(__darwin_uuid_t uuid, mach_timespec_t timeoutp);
++
++struct asoft_bplist {
++	const uint8_t *data;
++	size_t length;
++	unsigned offset_size, ref_size;
++	uint64_t objects, top, table;   /* object count, top object, offset table's offset */
++};
++
++static uint64_t
++asoft_bplist_uint(const uint8_t *p, unsigned n)
++{
++	uint64_t value = 0;
++	for (unsigned i = 0; i < n; i++) {
++		value = (value << 8) | p[i];
++	}
++	return value;
++}
++
++/* Object ref's offset, or 0 for a ref or offset out of range (no object starts inside the 8-byte header). */
++static size_t
++asoft_bplist_object(const struct asoft_bplist *bp, uint64_t ref)
++{
++	if (ref >= bp->objects) {
++		return 0;
++	}
++	uint64_t at = asoft_bplist_uint(bp->data + bp->table + ref * bp->offset_size, bp->offset_size);
++	return at >= 8 && at < bp->table ? (size_t)at : 0;
++}
++
++/* The count of the object at at: its marker's low nibble, or for 0xF the integer object after the marker. */
++static bool
++asoft_bplist_count(const struct asoft_bplist *bp, size_t at, uint64_t *count, size_t *body)
++{
++	uint8_t low = bp->data[at] & 0x0f;
++	if (low != 0x0f) {
++		*count = low;
++		*body = at + 1;
++		return true;
++	}
++	if (at + 2 > bp->table || (bp->data[at + 1] & 0xf0) != 0x10) {
++		return false;
++	}
++	unsigned size = 1u << (bp->data[at + 1] & 0x0f);
++	if (size > 8 || at + 2 + size > bp->table) {
++		return false;
++	}
++	*count = asoft_bplist_uint(bp->data + at + 2, size);
++	*body = at + 2 + size;
++	return true;
++}
++
++/* Where the change goes (*at, *bytes, *size) for the key's true value to read false, or the reason it does not. */
++static const char *
++asoft_bplist_false(const struct asoft_bplist *bp, const char *key, size_t *at, uint8_t bytes[8], unsigned *size)
++{
++	const uint8_t *data = bp->data;
++	size_t top = asoft_bplist_object(bp, bp->top), refs = 0;
++	uint64_t pairs = 0;
++	if (top == 0 || (data[top] & 0xf0) != 0xd0 || !asoft_bplist_count(bp, top, &pairs, &refs) ||
++	    pairs > bp->objects || refs + 2 * pairs * bp->ref_size > bp->table) {
++		return "left alone: its top object is not a dictionary";
++	}
++	size_t key_length = strlen(key), value_ref_at = 0;
++	uint64_t value_ref = ~0ULL;
++	for (uint64_t i = 0; i < pairs; i++) {
++		size_t k = asoft_bplist_object(bp, asoft_bplist_uint(data + refs + i * bp->ref_size, bp->ref_size)), text = 0;
++		uint64_t length = 0;
++		if (k && (data[k] & 0xf0) == 0x50 && asoft_bplist_count(bp, k, &length, &text) && length == key_length &&
++		    text + length <= bp->table && !memcmp(data + text, key, key_length)) {
++			value_ref_at = refs + (pairs + i) * bp->ref_size;
++			value_ref = asoft_bplist_uint(data + value_ref_at, bp->ref_size);
++			break;
++		}
++	}
++	if (value_ref == ~0ULL) {
++		return "not set";
++	}
++	size_t value = asoft_bplist_object(bp, value_ref);
++	if (value == 0) {
++		return "left alone: its value reference is out of range";
++	}
++	if (data[value] == 0x08) {
++		return "false already";
++	}
++	if (data[value] != 0x09) {
++		return "left alone: its value is not a boolean";
++	}
++	/* Booleans are unique objects in a binary plist: count the containers' references to this true, find a false. */
++	uint64_t users = 0, false_ref = ~0ULL;
++	for (uint64_t o = 0; o < bp->objects; o++) {
++		size_t object = asoft_bplist_object(bp, o), body = 0;
++		if (object == 0) {
++			return "left alone: an offset is out of range";
++		}
++		uint8_t kind = data[object] & 0xf0;
++		if (data[object] == 0x08 && false_ref == ~0ULL) {
++			false_ref = o;
++		}
++		if (kind != 0xa0 && kind != 0xc0 && kind != 0xd0) {
++			continue;
++		}
++		uint64_t count = 0;
++		if (!asoft_bplist_count(bp, object, &count, &body) || count > bp->objects) {
++			return "left alone: a container is not understood";
++		}
++		uint64_t total = kind == 0xd0 ? 2 * count : count;
++		if (body + total * bp->ref_size > bp->table) {
++			return "left alone: a container runs past the objects";
++		}
++		for (uint64_t j = 0; j < total; j++) {
++			users += asoft_bplist_uint(data + body + j * bp->ref_size, bp->ref_size) == value_ref;
++		}
++	}
++	if (users == 1) {
++		*at = value;
++		bytes[0] = 0x08;
++		*size = 1;
++		return "true -> false (the true object flipped)";
++	}
++	if (false_ref != ~0ULL) {
++		*at = value_ref_at;
++		for (unsigned i = 0; i < bp->ref_size; i++) {
++			bytes[i] = (uint8_t)(false_ref >> (8 * (bp->ref_size - 1 - i)));
++		}
++		*size = bp->ref_size;
++		return "true -> false (pointed at the plist's false)";
++	}
++	return "left alone: its true is shared and the plist has no false";
++}
++
++static void
++asoft_mac_relock_clear(void)
++{
++	static const char key[] = "autoLoginUserScreenLocked";
++	int keep = 0;
++	if (PE_parse_boot_argn("asoft-mac-relock", &keep, sizeof(keep)) && keep) {
++		printf("asoft-relock: asoft-mac-relock=%d: macOS's relock at boot kept\n", keep);
++		return;
++	}
++	unsigned char u[16];
++	mach_timespec_t wait = { 2, 0 };
++	if (IOBSDGetPlatformUUID(u, wait) != KERN_SUCCESS) {
++		printf("asoft-relock: no platform UUID: left alone\n");
++		return;
++	}
++	char path[192];
++	snprintf(path, sizeof(path), "/System/Volumes/Data/Library/Preferences/ByHost/com.apple.loginwindow."
++	    "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X.plist", u[0], u[1], u[2], u[3], u[4], u[5],
++	    u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
++	const char *name = strrchr(path, '/') + 1;
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (error) {
++		printf("asoft-relock: %s: not opened (%d): never locked\n", name, error);
++		return;
++	}
++	off_t size = -1;
++	(void)vnode_size(vp, &size, ctx);
++	const size_t cap = 64 * 1024;
++	uint8_t *data = size >= 40 && (size_t)size <= cap ? kalloc_data(cap, Z_WAITOK | Z_ZERO) : NULL;
++	int resid = 0;
++	error = data == NULL ? EFBIG : vn_rdwr(UIO_READ, vp, (caddr_t)data, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	vnode_close(vp, FREAD, ctx);
++	if (error || resid) {
++		printf("asoft-relock: %s: not read (%d, %lld bytes): left alone\n", name, error ? error : EIO, (long long)size);
++		if (data != NULL) {
++			kfree_data(data, cap);
++		}
++		return;
++	}
++	struct asoft_bplist bp = { .data = data, .length = (size_t)size };
++	const uint8_t *trailer = data + size - 32;
++	bp.offset_size = trailer[6];
++	bp.ref_size = trailer[7];
++	bp.objects = asoft_bplist_uint(trailer + 8, 8);
++	bp.top = asoft_bplist_uint(trailer + 16, 8);
++	bp.table = asoft_bplist_uint(trailer + 24, 8);
++	size_t at = 0;
++	uint8_t bytes[8];
++	unsigned change = 0;
++	const char *said;
++	if (memcmp(data, "bplist00", 8)) {
++		said = "left alone: not a binary plist";
++	} else if (bp.offset_size < 1 || bp.offset_size > 8 || bp.ref_size < 1 || bp.ref_size > 8 || bp.table < 9 ||
++	    bp.objects == 0 || bp.objects > (uint64_t)size || bp.table > (uint64_t)size ||
++	    bp.table + bp.objects * bp.offset_size > (uint64_t)size - 32) {
++		said = "left alone: its trailer is not understood";
++	} else {
++		said = asoft_bplist_false(&bp, key, &at, bytes, &change);
++	}
++	if (change) {
++		error = vnode_open(path, FWRITE | O_NOFOLLOW, 0, 0, &vp, ctx);
++		if (!error) {
++			error = vn_rdwr(UIO_WRITE, vp, (caddr_t)bytes, (int)change, (off_t)at, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			if (!error && resid) {
++				error = EIO;
++			}
++			if (!error) {
++				error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++			}
++			vnode_close(vp, FWRITE, ctx);
++		}
++		if (error) {
++			printf("asoft-relock: %s: %s true: not written (%d)\n", name, key, error);
++			kfree_data(data, cap);
++			return;
++		}
++	}
++	printf("asoft-relock: %s: %s %s\n", name, key, said);
++	kfree_data(data, cap);
++}
++#endif /* XNU_HOSTED */
+ /*
+  * OneiOS hosted 0082: the same two lists on macOS, whose Data volume is mounted at /System/Volumes/Data by
+  * native_owner_macos_data_prepare (in launchd's context, before launchd's first exec) instead of iOS's owner Data
+@@ -9351,6 +9580,7 @@
+ 	printf("oneios-jobs: macOS Data volume mounted: %s\n", path);
+ 	asoft_jobs_enable_at(path);
+ 	asoft_jobs_disable_at(path, asoft_jobs_macos_default);      /* 0085 */
++	asoft_mac_relock_clear();                                     /* 0086 */
+ }
+ #endif /* XNU_HOSTED */
+ #if XNU_HOSTED

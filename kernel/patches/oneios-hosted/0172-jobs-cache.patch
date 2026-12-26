@@ -1,0 +1,53 @@
+asoft hosted 0094 (iOS 27 24A446): launchd's job cache from the boot add-on, off by default.
+
+launchd reads its jobs from /System/Library/xpc/launchd.plist on the sealed OS volume. With asoft-jobs-cache=1 the
+add-on's xpc folder (written to /private/var/ngpu/xpc) is mounted over /System/Library/xpc, so an edited cache whose
+listed jobs lost RunAtLoad, KeepAlive and LaunchEvents takes its place; it needs launchd_unsecure_cache=1 as well.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10696,6 +10696,36 @@
+ 	}
+ }
+ #endif /* XNU_HOSTED */
++#if XNU_HOSTED
++/*
++ * asoft hosted 0094: launchd's job cache from the Data volume (asoft-jobs-cache=1; 0, the default: off).
++ * launchd reads its jobs from /System/Library/xpc/launchd.plist on the sealed OS volume, not from the plists under
++ * /System/Library/LaunchDaemons. A boot add-on (kernel.kc.gpuaddon) entry xpc/launchd.plist is written to
++ * /private/var/ngpu/xpc like the add-on's other files, and that folder is mounted over /System/Library/xpc as the
++ * other add-on folders are (a read-only bindfs union: a name in the folder hides the sealed one, the others stay
++ * visible). The edited cache is the sealed one with RunAtLoad/KeepAlive/LaunchEvents taken from the jobs the
++ * set's list names, so they start when asked for, not at boot; launchd loads it only with launchd_unsecure_cache=1.
++ * The folder must hold asoft-jobs.txt (the list's name and hash), which is also how stage 5 proves the union.
++ */
++static volatile int asoft_jobs_cache_stage, asoft_jobs_cache_status;
++static void
++asoft_jobs_cache_mount(proc_t p, user_addr_t scratch)
++{
++	static const char source[] = "/private/var/ngpu/xpc", point[] = "/System/Library/xpc";
++	uint32_t enabled = 0;
++	PE_parse_boot_argn("asoft-jobs-cache", &enabled, sizeof(enabled));
++	if (enabled == 0) {
++		return;
++	}
++	/* Scratch 0xa00..0xb28, after the camera's mount (also 0xa00, done by then) */
++	native_gpu_addon_mount(p, scratch, 0xa00, source, sizeof(source), point, sizeof(point),
++	    "/System/Library/xpc/extensions.plist", "/System/Library/xpc/asoft-jobs.txt", &asoft_jobs_cache_stage,
++	    &asoft_jobs_cache_status);
++	printf("asoft-jobs-cache: %s over %s: stage %d, status %d (stage 5 status 0: mounted, the sealed extensions.plist "
++	    "and asoft-jobs.txt both visible; stage 1 status 2: no xpc folder in this boot's add-on)\n", source, point,
++	    asoft_jobs_cache_stage, asoft_jobs_cache_status);
++}
++#endif
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -10776,6 +10806,7 @@
+ 	native_ls_store_drop(p, scratch);
+ #if XNU_HOSTED
+ 	oneios_camera_addon_mount(p, scratch);        /* 0056 */
++	asoft_jobs_cache_mount(p, scratch);          /* asoft 0094 */
+ 	oneios_icon_store_refresh(p, scratch);        /* 0036 */
+ 	oneios_lsd_first_boot_done(p, scratch);       /* 0037 */
+ 	oneios_store_report(p, scratch);              /* 0060 */
