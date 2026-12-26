@@ -1,0 +1,494 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 6fb17d6..edaeb73 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <errno.h>
+ #include <pthread.h>
++#include <sched.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -200,6 +201,26 @@ static struct {
+    NativeAdrenoAbiParams params;
+ } dw = { .lock = PTHREAD_MUTEX_INITIALIZER };
+ 
++/* WAIT_FENCE_ANY (the "any wait", below): what the process knows of the guest kernel's fences and wakes. */
++static struct {
++   uint64_t known_done;        /* every fence up to here has completed (the kernel said so; fences are one ring's, in order) */
++   uint64_t wake_seq;          /* numbers this process's wakes; a waiter samples it before it looks at the state it waits on */
++   int32_t waiters;            /* threads inside a kernel any-wait */
++   int32_t binary_waiters;     /* of them, those that wait on a binary sync (it resolves in darwin_queue_submit, not in an install) */
++   int32_t mode;               /* 0 not tried, 1 the kernel has the ops, -1 it has not: poll with backoff */
++   uint64_t slice_ns;          /* the longest one kernel any-wait (defence in depth: a wake that went missing costs this much) */
++   int32_t disabled;           /* TU_DARWIN_WAIT_ANY=0 */
++} dwa = {.slice_ns = 100000000ull};
++
++static void
++dwa_note_done(uint64_t fence)
++{
++   uint64_t old = __atomic_load_n(&dwa.known_done, __ATOMIC_RELAXED);
++   while (fence > old &&
++          !__atomic_compare_exchange_n(&dwa.known_done, &old, fence, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++      ;
++}
++
+ /* Preserve the native handle, CPU view and IOVA until the captured ring fence
+  * actually completed. An unrelated later submission never extends this lease.
+  * The queue grows with what is waiting; destruction never waits. */
+@@ -341,6 +362,7 @@ dw_open_virtgpu(struct tu_instance *instance)
+    dw.open = true;
+    dw.inflight_count = 0;
+    dw.last_fence = 0;
++   __atomic_store_n(&dwa.known_done, 0, __ATOMIC_RELEASE);
+    return VK_SUCCESS;
+ }
+ 
+@@ -394,12 +416,14 @@ dw_open_connection(struct tu_instance *instance)
+    dw.open = true;
+    dw.inflight_count = 0;
+    dw.last_fence = 0;
++   __atomic_store_n(&dwa.known_done, 0, __ATOMIC_RELEASE);
+    return VK_SUCCESS;
+ }
+ 
+ static void
+ dw_close_connection(void)
+ {
++   __atomic_store_n(&dwa.known_done, 0, __ATOMIC_RELEASE);   /* the next connection numbers its fences from 1 again */
+    if (dw.open) {
+       if (dw.virtgpu)
+          dwv_close();
+@@ -425,6 +449,10 @@ dw_status_to_vk(struct tu_device *dev, kern_return_t kr, const char *what)
+ static VkResult
+ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns)
+ {
++   /* A fence the kernel already said is done (a WAIT_FENCE that succeeded, or an any-wait that told the ring's last completed one)
++    * costs no call: the timeline emulation asks of every pending point on each poll. */
++   if (dw.virtgpu && fence <= __atomic_load_n(&dwa.known_done, __ATOMIC_ACQUIRE))
++      return VK_SUCCESS;
+    for (;;) {
+       uint64_t now = os_time_get_nano();
+       /* The rest of the wait, at most 100 ms a call: the kernel sleeps between fence interrupts until the fence or the
+@@ -434,8 +462,11 @@ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns
+          slice = abs_timeout_ns > now ? MIN2(abs_timeout_ns - now, slice) : 0;
+       NativeAdrenoAbiWaitFence req = {.fence = fence, .timeout_ns = slice};
+       kern_return_t kr = dw_call(NativeAdrenoMethodWaitFence, &req, sizeof(req), NULL, 0);
+-      if (kr == KERN_SUCCESS)
++      if (kr == KERN_SUCCESS) {
++         if (dw.virtgpu)
++            dwa_note_done(fence);
+          return VK_SUCCESS;
++      }
+       if (kr != kIOReturnTimeout)
+          return dw_status_to_vk(dev, kr, "wait fence");
+       if (slice == 0)
+@@ -1533,6 +1564,10 @@ vk_darwin_sync_move(struct vk_device *device, struct vk_sync *dst, struct vk_syn
+    return VK_SUCCESS;
+ }
+ 
++static void dwa_wake_binary(void);
++static VkResult dwa_wait_any(struct tu_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
++                             enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns);
++
+ static VkResult
+ darwin_sync_wait(struct tu_device *device, struct vk_darwin_sync *s, uint64_t abs_timeout_ns)
+ {
+@@ -1590,6 +1625,239 @@ vk_darwin_sync_wait(struct vk_device *_device, struct vk_sync *sync, uint64_t wa
+    return darwin_sync_wait(device, s, abs_timeout_ns);
+ }
+ 
++/* ---- the any-wait ----
++ *
++ * vkWaitSemaphores(ANY) over timeline semaphores (the Metal plug-in's completion thread: the GPU's progress, the events it watches and
++ * the semaphore that wakes it) had no wait_many on the emulated timeline type, so Mesa spun: one WAIT_FENCE with a timeout of 0, a call
++ * into the guest kernel of ~125 us, per pending point per round. Now one WAIT_FENCE_ANY sleeps until a listed fence completes, a
++ * wake comes, or the deadline.
++ *
++ * A round: count in as a waiter, sample the wake sequence, look at every sync under its own lock (done / pending on a fence / not
++ * submitted yet), and if none is done make ONE kernel call with the pending fences and the sampled sequence. What can change a sync
++ * without the kernel telling us is a wake, always after the change: a time point's install (vk_sync_timeline_install_hook), a CPU
++ * signal of a timeline, and (for binary syncs) the queue submit that resolves them. A wake raises the sequence, and sends WAKE only
++ * when a waiter is counted in; the waiter counted in before it sampled, so either it sees the change when it looks, or the waker
++ * sees it counted. The kernel ends the wait when its sequence is above the sampled one, so a wake that arrives before the wait call
++ * is not lost either. The kernel's op is per connection; on a kernel without it the first call says so and Mesa polls with backoff.
++ * Every fence is of the one ring, whose completion is in order: the smallest pending fence is the first to complete, and what the
++ * kernel answers as completed marks every fence below it done (dw_wait_fence_raw). */
++struct dwa_gather {
++   uint32_t count;
++   uint64_t fence[DWV_WAIT_ANY_MAX];
++};
++
++static void
++dwa_add_fence(struct dwa_gather *g, uint64_t fence)
++{
++   uint32_t at = 0;
++   while (at < g->count && g->fence[at] < fence)
++      at++;
++   if (at < g->count && g->fence[at] == fence)
++      return;
++   if (at == DWV_WAIT_ANY_MAX)
++      return;   /* the sixteen smallest: the others complete later, and the next round (a wake or the slice) looks again */
++   const uint32_t last = g->count < DWV_WAIT_ANY_MAX ? g->count : DWV_WAIT_ANY_MAX - 1;
++   memmove(&g->fence[at + 1], &g->fence[at], (last - at) * sizeof(g->fence[0]));
++   g->fence[at] = fence;
++   if (g->count < DWV_WAIT_ANY_MAX)
++      g->count++;
++}
++
++/* 1 the sync is done, 0 it waits on a fence (added to g), -1 it is not submitted yet (only a wake tells). */
++static int
++dwa_darwin_state(struct vk_darwin_sync *s, struct dwa_gather *g)
++{
++   const enum darwin_sync_state state = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
++   if (state == DARWIN_SYNC_SIGNALED)
++      return 1;
++   if (state != DARWIN_SYNC_FENCE)
++      return -1;
++   const uint64_t fence = __atomic_load_n(&s->fence, __ATOMIC_RELAXED);
++   if (fence <= __atomic_load_n(&dwa.known_done, __ATOMIC_ACQUIRE))
++      return 1;
++   dwa_add_fence(g, fence);
++   return 0;
++}
++
++/* True when the wait on this sync is satisfied. */
++static bool
++dwa_gather_one(struct vk_sync *sync, uint64_t value, bool pending_only, struct dwa_gather *g)
++{
++   struct vk_sync_timeline *timeline = vk_sync_as_timeline(sync);
++   if (!timeline)
++      return dwa_darwin_state(container_of(sync, struct vk_darwin_sync, vk), g) == 1;
++   if (value == 0)
++      return true;
++   struct vk_sync_timeline_state *state = timeline->state;
++   bool done = false;
++   mtx_lock(&state->mutex);
++   if (state->highest_past >= value) {
++      done = true;
++   } else if (pending_only) {
++      done = state->highest_pending >= value;
++   } else if (state->highest_pending >= value) {
++      /* As vk_sync_timeline_get_point_locked: the first pending point at or above the value. Its darwin sync was resolved before the
++       * install that made it pending, so the lock orders the reads below after the writes. */
++      list_for_each_entry(struct vk_sync_timeline_point, point, &state->pending_points, link) {
++         if (point->value >= value) {
++            done = dwa_darwin_state(container_of(&point->sync, struct vk_darwin_sync, vk), g) == 1;
++            break;
++         }
++      }
++   }
++   mtx_unlock(&state->mutex);
++   return done;
++}
++
++/* A wake: a state a waiter may be waiting on has changed. */
++static void
++dwa_wake_always(void)
++{
++   const uint64_t seq = __atomic_add_fetch(&dwa.wake_seq, 1, __ATOMIC_SEQ_CST);
++   if (__atomic_load_n(&dwa.waiters, __ATOMIC_SEQ_CST) > 0 && __atomic_load_n(&dwa.mode, __ATOMIC_RELAXED) >= 0)
++      (void)dwv_wake(seq);
++}
++
++static void
++dwa_wake_binary(void)
++{
++   if (__atomic_load_n(&dwa.binary_waiters, __ATOMIC_SEQ_CST) > 0)
++      dwa_wake_always();
++}
++
++static VkResult (*dwa_timeline_signal_orig)(struct vk_device *, struct vk_sync *, uint64_t);
++
++static VkResult
++dwa_timeline_signal(struct vk_device *device, struct vk_sync *sync, uint64_t value)
++{
++   VkResult result = dwa_timeline_signal_orig(device, sync, value);
++   dwa_wake_always();
++   return result;
++}
++
++/* No kernel op: poll every sync with a timeout of 0, yielding for a few rounds and then sleeping, until one is done. */
++static VkResult
++dwa_poll_any(struct tu_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
++             enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
++{
++   for (uint32_t round = 0;; round++) {
++      for (uint32_t i = 0; i < wait_count; i++) {
++         VkResult result = vk_sync_wait(&device->vk, waits[i].sync, waits[i].wait_value,
++                                        (enum vk_sync_wait_flags)(wait_flags & ~VK_SYNC_WAIT_ANY), 0);
++         if (result != VK_TIMEOUT)
++            return result;
++      }
++      if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)
++         return VK_TIMEOUT;
++      if (round < 4)
++         sched_yield();
++      else
++         usleep(300);
++   }
++}
++
++static VkResult
++dwa_wait_any(struct tu_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
++             enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
++{
++   if (!dw.virtgpu || dwa.disabled || __atomic_load_n(&dwa.mode, __ATOMIC_RELAXED) < 0)
++      return dwa_poll_any(device, wait_count, waits, wait_flags, abs_timeout_ns);
++
++   const bool pending_only = wait_flags & VK_SYNC_WAIT_PENDING;
++   bool binary = false;
++   for (uint32_t i = 0; i < wait_count; i++)
++      binary |= !vk_sync_type_is_vk_sync_timeline(waits[i].sync->type);
++
++   __atomic_add_fetch(&dwa.waiters, 1, __ATOMIC_SEQ_CST);
++   if (binary)
++      __atomic_add_fetch(&dwa.binary_waiters, 1, __ATOMIC_SEQ_CST);
++
++   VkResult result = VK_TIMEOUT;
++   for (;;) {
++      const uint64_t seq = __atomic_load_n(&dwa.wake_seq, __ATOMIC_SEQ_CST);   /* before the first look */
++      struct dwa_gather g;
++      g.count = 0;
++      bool done = false;
++      for (uint32_t i = 0; i < wait_count && !done; i++)
++         done = dwa_gather_one(waits[i].sync, waits[i].wait_value, pending_only, &g);
++      if (done) {
++         result = VK_SUCCESS;
++         break;
++      }
++
++      const uint64_t now = os_time_get_nano();
++      const uint64_t remaining = abs_timeout_ns == UINT64_MAX ? UINT64_MAX : abs_timeout_ns > now ? abs_timeout_ns - now : 0;
++      if (remaining == 0 && g.count == 0) {
++         result = VK_TIMEOUT;
++         break;
++      }
++
++      /* A poll (nothing left of the time) asks once with a sequence nothing is above, so only a fence ends it. */
++      const uint64_t slice = MIN2(remaining, dwa.slice_ns);
++      uint32_t reply = DWV_ANY_TIMEOUT;
++      uint64_t completed = 0;
++      kern_return_t kr = dwv_wait_any(g.fence, g.count, slice, remaining == 0 ? UINT64_MAX : seq, &reply, &completed);
++      if (kr == kIOReturnUnsupported && __atomic_load_n(&dwa.mode, __ATOMIC_RELAXED) == 0) {
++         /* An older kernel: no op 12. Say so once for the process and wait the old way. */
++         __atomic_store_n(&dwa.mode, -1, __ATOMIC_RELAXED);
++         result = dwa_poll_any(device, wait_count, waits, wait_flags, abs_timeout_ns);
++         break;
++      }
++      if (kr != KERN_SUCCESS) {
++         result = dw_status_to_vk(device, kr, "wait fence any");
++         break;
++      }
++      __atomic_store_n(&dwa.mode, 1, __ATOMIC_RELAXED);
++      if (reply == DWV_ANY_FENCE) {
++         dwa_note_done(completed);
++         result = VK_SUCCESS;
++         break;
++      }
++      if (reply == DWV_ANY_TIMEOUT && remaining <= slice) {
++         result = VK_TIMEOUT;   /* the whole of the time was spent (a slice shorter than it only makes another round) */
++         break;
++      }
++   }
++
++   if (binary)
++      __atomic_sub_fetch(&dwa.binary_waiters, 1, __ATOMIC_SEQ_CST);
++   __atomic_sub_fetch(&dwa.waiters, 1, __ATOMIC_SEQ_CST);
++   return result;
++}
++
++/* The timeline type's wait_many: ANY is the any-wait; ALL waits one after the other, as the generic code does. */
++static VkResult
++dwa_timeline_wait_many(struct vk_device *_device, uint32_t wait_count, const struct vk_sync_wait *waits,
++                       enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
++{
++   struct tu_device *device = container_of(_device, struct tu_device, vk);
++   if (wait_flags & VK_SYNC_WAIT_ANY)
++      return dwa_wait_any(device, wait_count, waits, wait_flags, abs_timeout_ns);
++   for (uint32_t i = 0; i < wait_count; i++) {
++      VkResult result = vk_sync_wait(_device, waits[i].sync, waits[i].wait_value, wait_flags, abs_timeout_ns);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   return VK_SUCCESS;
++}
++
++/* TU_DARWIN_WAIT_ANY=0 keeps the polling; TU_DARWIN_WAIT_ANY_SLICE_MS sets the longest kernel wait (default 100). */
++static void
++dwa_install(struct tu_physical_device *device)
++{
++   const char *off = getenv("TU_DARWIN_WAIT_ANY");
++   dwa.disabled = off && *off == '0';
++   const char *slice = getenv("TU_DARWIN_WAIT_ANY_SLICE_MS");
++   if (slice && atoi(slice) > 0)
++      dwa.slice_ns = (uint64_t)atoi(slice) * 1000000ull;
++   if (!dw.virtgpu || dwa.disabled)
++      return;
++   dwa_timeline_signal_orig = device->timeline_type.sync.signal;
++   device->timeline_type.sync.signal = dwa_timeline_signal;
++   device->timeline_type.sync.wait_many = dwa_timeline_wait_many;
++   vk_sync_timeline_install_hook = dwa_wake_always;
++}
++
+ static VkResult
+ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+                          const struct vk_sync_wait *waits,
+@@ -1600,21 +1868,8 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+    if (wait_flags & VK_SYNC_WAIT_PENDING)
+       return VK_SUCCESS;
+ 
+-   if (wait_flags & VK_SYNC_WAIT_ANY) {
+-      /* Poll every sync in turn until one is done or the deadline passes. */
+-      for (;;) {
+-         for (uint32_t i = 0; i < wait_count; i++) {
+-            struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
+-            if (darwin_sync_wait(device, s, 0) == VK_SUCCESS ||
+-                (s->state == DARWIN_SYNC_FENCE &&
+-                 dw_wait_fence_locked_free(device, s->fence, 0) == VK_SUCCESS))
+-               return VK_SUCCESS;
+-         }
+-         if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)
+-            return VK_TIMEOUT;
+-         usleep(200);
+-      }
+-   }
++   if (wait_flags & VK_SYNC_WAIT_ANY)
++      return dwa_wait_any(device, wait_count, waits, wait_flags, abs_timeout_ns);
+ 
+    for (uint32_t i = 0; i < wait_count; i++) {
+       struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
+@@ -1771,9 +2026,11 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+ 
+    for (uint32_t i = 0; i < signal_count; i++) {
+       struct vk_darwin_sync *s = container_of(signals[i].sync, struct vk_darwin_sync, vk);
+-      s->fence = fence;
+-      s->state = fence ? DARWIN_SYNC_FENCE : DARWIN_SYNC_SIGNALED;
++      __atomic_store_n(&s->fence, fence, __ATOMIC_RELAXED);
++      __atomic_store_n(&s->state, fence ? DARWIN_SYNC_FENCE : DARWIN_SYNC_SIGNALED, __ATOMIC_RELEASE);
+    }
++   if (signal_count)
++      dwa_wake_binary();
+ 
+    if (u_trace_submission_data)
+       u_trace_submission_data->gpu_ts_offset = 0;
+@@ -2011,6 +2268,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
+       info->macrotile_mode ? FDL_MACROTILE_8_CHANNEL : FDL_MACROTILE_4_CHANNEL;
+ 
+    device->timeline_type = vk_sync_timeline_get_type(&vk_darwin_sync_type);
++   dwa_install(device);
+    device->sync_types[0] = &vk_darwin_sync_type;
+    device->sync_types[1] = &device->timeline_type.sync;
+    device->sync_types[2] = NULL;
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+index 2e285bf..d3d301a 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+@@ -163,6 +163,48 @@ vg_call(uint32_t op, const void *in, size_t in_size, void *out, size_t out_size)
+    return kr;
+ }
+ 
++/* WAIT_FENCE_ANY and WAKE: ops past DROIDVM_VIRTGPU_OPS (DroidVMVirtgpuABI.h lists up to the surface access; the kernel's
++ * WaitAny3D.inc defines these two). The ABI header is not changed. */
++#define DWV_OP_WAIT_FENCE_ANY (DROIDVM_VIRTGPU_OPS + 2)
++#define DWV_OP_WAKE (DROIDVM_VIRTGPU_OPS + 3)
++
++kern_return_t
++dwv_wait_any(const uint64_t *fences, uint32_t count, uint64_t timeout_ns, uint64_t wake_seq, uint32_t *result, uint64_t *completed)
++{
++   if (count > DWV_WAIT_ANY_MAX)
++      return kIOReturnBadArgument;
++   struct {
++      uint32_t count, flags;
++      uint64_t timeout_ns, wake_seq;
++   } head = {count, 0, timeout_ns, wake_seq};
++   struct entry {
++      uint32_t ring, pad;
++      uint64_t fence;
++   };
++   uint8_t request[sizeof(head) + DWV_WAIT_ANY_MAX * sizeof(struct entry)];
++   memcpy(request, &head, sizeof(head));
++   for (uint32_t i = 0; i < count; i++) {
++      const struct entry e = {dwv.ring, 0, fences[i]};
++      memcpy(request + sizeof(head) + i * sizeof(e), &e, sizeof(e));
++   }
++   struct {
++      uint32_t result, index;
++      uint64_t wake_seq, completed;
++   } reply = {};
++   kern_return_t kr = vg_call(DWV_OP_WAIT_FENCE_ANY, request, sizeof(head) + count * sizeof(struct entry), &reply, sizeof(reply));
++   if (kr == KERN_SUCCESS) {
++      *result = reply.result;
++      *completed = reply.completed;
++   }
++   return kr;
++}
++
++kern_return_t
++dwv_wake(uint64_t seq)
++{
++   return vg_call(DWV_OP_WAKE, &seq, sizeof(seq), NULL, 0);
++}
++
+ /* One ccmd through EXECBUFFER (no fence), its response in the shmem: the response's length is written first (the host copies back
+  * at most that much), then the host's seqno must reach the request's. Called with the lock held. */
+ static kern_return_t
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
+index 18a3a49..5b7b875 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
++++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
+@@ -26,4 +26,15 @@ kern_return_t dwv_map(uint64_t handle, void **address, uint64_t *bytes);
+ /* Marks a cached BO idle (true: "idl") or active again (false: "act") for hosts that track live CPU-mapped BOs. */
+ void tu_darwin_virtgpu_set_idle(uint32_t handle, bool idle);
+ 
++/* WAIT_FENCE_ANY and WAKE (the kernel's ops 12 and 13). Both answer kIOReturnUnsupported on a kernel that has not got them; the caller
++ * then keeps to WAIT_FENCE. */
++#define DWV_WAIT_ANY_MAX 16
++enum { DWV_ANY_FENCE = 0, DWV_ANY_WOKEN = 1, DWV_ANY_TIMEOUT = 2 };
++/* Waits until one of `fences` (this connection's ring) has completed (*result DWV_ANY_FENCE, *completed the ring's last completed
++ * fence), the kernel's wake sequence is above `wake_seq` (DWV_ANY_WOKEN), or `timeout_ns` passed (DWV_ANY_TIMEOUT). */
++kern_return_t dwv_wait_any(const uint64_t *fences, uint32_t count, uint64_t timeout_ns, uint64_t wake_seq, uint32_t *result,
++                           uint64_t *completed);
++/* Raises the kernel's wake sequence to `seq` and ends the waits that sampled less. */
++kern_return_t dwv_wake(uint64_t seq);
++
+ #endif
+diff --git a/src/vulkan/runtime/vk_sync_timeline.c b/src/vulkan/runtime/vk_sync_timeline.c
+index 4df11d8..85041c9 100644
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -374,6 +374,8 @@ vk_sync_timeline_gc_locked(struct vk_device *device,
+    return VK_SUCCESS;
+ }
+ 
++void (*vk_sync_timeline_install_hook)(void);
++
+ VkResult
+ vk_sync_timeline_point_install(struct vk_device *device,
+                                struct vk_sync_timeline_point *point)
+@@ -396,6 +398,9 @@ vk_sync_timeline_point_install(struct vk_device *device,
+ 
+    mtx_unlock(&state->mutex);
+ 
++   if (vk_sync_timeline_install_hook)
++      vk_sync_timeline_install_hook();
++
+    if (ret == thrd_error)
+       return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_broadcast failed");
+ 
+diff --git a/src/vulkan/runtime/vk_sync_timeline.h b/src/vulkan/runtime/vk_sync_timeline.h
+index 50642ef..d2eb77e 100644
+--- a/src/vulkan/runtime/vk_sync_timeline.h
++++ b/src/vulkan/runtime/vk_sync_timeline.h
+@@ -111,6 +111,10 @@ VkResult vk_sync_timeline_alloc_point(struct vk_device *device,
+ void vk_sync_timeline_point_unref(struct vk_device *device,
+                                   struct vk_sync_timeline_point *point);
+ 
++/* Called, with no lock held, after a time point is installed (it became pending). A driver whose waits sleep outside the process's
++ * own condition variables (the Darwin backend's kernel waits) sets it to wake them. */
++extern void (*vk_sync_timeline_install_hook)(void);
++
+ /* This consumes the reference to point */
+ VkResult vk_sync_timeline_point_install(struct vk_device *device,
+                                         struct vk_sync_timeline_point *point);

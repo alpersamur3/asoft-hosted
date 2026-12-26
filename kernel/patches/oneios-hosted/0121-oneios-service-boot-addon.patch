@@ -1,0 +1,382 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8367,6 +8367,21 @@
+  */
+ static volatile int oneios_addon_metal_files = 0;
+ static volatile int oneios_addon_camera_files = 0;
++/*
++ * 0121: an explicitly namespaced OneiOS service addon. Entries are counted during the whole-addon validation; the
++ * per-kind counts below include only files written or already equal. A bad path refuses the whole addon before any
++ * write, and a service write failure suppresses all four service mounts (Metal/camera keep their own policy).
++ */
++static volatile int oneios_service_addon_entries = 0;
++static volatile int oneios_service_addon_invalid = 0;
++static volatile int oneios_service_addon_failed = 0;
++static volatile int oneios_service_conf_files = 0;
++static volatile int oneios_service_enabled_files = 0;
++static volatile int oneios_service_manager_files = 0;
++static volatile int oneios_service_payload_files = 0;
++static char oneios_service_conf_name[56];
++static char oneios_service_enabled_name[48];
++static char oneios_service_bin_name[32];
+ #endif
+ volatile int native_gpu_addon_written = 0;
+ volatile int native_gpu_addon_same = 0;
+@@ -8458,6 +8472,116 @@
+ 	}
+ 	return 0;
+ }
++#if XNU_HOSTED
++/* A service name accepted by oneios-init (NAME_MAX_LEN is 48 there), checked without a temporary copy. */
++static int
++oneios_service_leaf(const char *name, size_t length)
++{
++	if (length == 0 || length >= 48 || name[0] == '.') {
++		return 0;
++	}
++	for (size_t i = 0; i < length; ++i) {
++		const char c = name[i];
++		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++/* 0121: only these four OneiOS-owned areas, with modes oneios-init and the payload loader can safely use. */
++static int
++oneios_service_addon_valid(const char *name, uint32_t mode, uint64_t size)
++{
++	const char *relative = name + sizeof("oneios/") - 1;
++	if (!strncmp(relative, "services.d/", sizeof("services.d/") - 1)) {
++		const char *leaf = relative + sizeof("services.d/") - 1;
++		const size_t length = strlen(leaf);
++		if (length <= sizeof(".conf") - 1 || strcmp(leaf + length - (sizeof(".conf") - 1), ".conf") ||
++		    !oneios_service_leaf(leaf, length - (sizeof(".conf") - 1))) {
++			return 0;
++		}
++		return mode == 0644 && size != 0;
++	}
++	if (!strncmp(relative, "enabled/", sizeof("enabled/") - 1)) {
++		const char *leaf = relative + sizeof("enabled/") - 1;
++		return oneios_service_leaf(leaf, strlen(leaf)) && mode == 0644 && size == 0;
++	}
++	if (!strcmp(relative, "bin/oneios-init") || !strcmp(relative, "bin/oneios-oslog")) {
++		return mode == 0755 && size != 0;
++	}
++
++	if (!strncmp(relative, "sapd/", sizeof("sapd/") - 1)) {
++		const char *part = relative + sizeof("sapd/") - 1;
++		if (!*part || (mode != 0644 && mode != 0755)) {
++			return 0;
++		}
++		for (const char *c = part;; ++c) {
++			if (*c != '/' && *c != 0) {
++				if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
++				    *c == '-' || *c == '_' || *c == '.')) {
++					return 0;
++				}
++				continue;
++			}
++			if (c == part || part[0] == '.') {
++				return 0;
++			}
++			if (*c == 0) {
++				return 1;
++			}
++			part = c + 1;
++		}
++	}
++	return 0;
++}
++
++/*
++ * Refuse to traverse an existing symlink or non-directory below root. A missing tail is allowed: the installer's
++ * ordinary parent creation makes it, after which this check runs again. Thus even a pre-existing Data-store symlink
++ * cannot redirect a service addon write or mount outside the two exact OneiOS directory trees.
++ */
++static int
++oneios_service_addon_directories(const char *root, const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int error = vnode_lookup(root, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error == ENOENT) {
++		return 0;
++	}
++	if (error) {
++		return error;
++	}
++	const int directory = vnode_isdir(vp);
++	vnode_put(vp);
++	if (!directory) {
++		return ENOTDIR;
++	}
++	char parent[192];
++	strlcpy(parent, path, sizeof(parent));
++	for (size_t i = strlen(root); parent[i]; ++i) {
++		if (parent[i] != '/') {
++			continue;
++		}
++		parent[i] = 0;
++		vp = NULLVP;
++		error = vnode_lookup(parent, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++		parent[i] = '/';
++		if (error == ENOENT) {
++			return 0;
++		}
++		if (error) {
++			return error;
++		}
++		const int directory = vnode_isdir(vp);
++		vnode_put(vp);
++		if (!directory) {
++			return ENOTDIR;
++		}
++	}
++	return 0;
++}
++#endif
+ static void
+ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ {
+@@ -8499,6 +8623,17 @@
+ 			native_gpu_addon_error = EINVAL;
+ 			return;
+ 		}
++#if XNU_HOSTED
++		/* 0121: validate every service path and mode before this addon writes anything at all. */
++		if (!strncmp(name, "oneios/", 7)) {
++			oneios_service_addon_entries++;
++			if (!oneios_service_addon_valid(name, mode, size)) {
++				oneios_service_addon_invalid = EINVAL;
++				native_gpu_addon_error = EINVAL;
++				return;
++			}
++		}
++#endif
+ 		for (uint32_t k = 0; k + 1 < name_bytes - 1; ++k) {
+ 			if (name[k] == '.' && name[k + 1] == '.') {
+ 				native_gpu_addon_error = EINVAL;
+@@ -8526,12 +8661,26 @@
+ 		const char *name = (const char *)(addon + at);
+ 		at += (name_bytes + 7) & ~7ULL;
+ 		snprintf(path, sizeof(path), "/private/var/ngpu/%s", name);
++#if XNU_HOSTED
++		const int service = !strncmp(name, "oneios/", 7);       /* 0121 */
++#endif
+ 		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
+ 		int error = data ? native_gpu_addon_inflate(addon + at, packed, data, size) : ENOMEM;
++#if XNU_HOSTED
++		if (!error && service) {
++			error = oneios_service_addon_directories("/private/var/ngpu", path, ctx);
++		}
++#endif
+ 		if (!error) {
+ 			error = native_gpu_addon_write(path, data, size, mode, ctx);
+ 			if (error == ENOENT && !(error = native_gpu_addon_parents(p, scratch, path))) {
++#if XNU_HOSTED
++				if (!service || !(error = oneios_service_addon_directories("/private/var/ngpu", path, ctx))) {
++					error = native_gpu_addon_write(path, data, size, mode, ctx);
++				}
++#else
+ 				error = native_gpu_addon_write(path, data, size, mode, ctx);
++#endif
+ 			}
+ 		}
+ 		if (data) {
+@@ -8551,6 +8700,28 @@
+ 		} else if (error <= 0 && !strncmp(name, "camera/", 7)) {
+ 			oneios_addon_camera_files++;          /* 0090 */
+ 		}
++		if (service) {                                      /* 0121 */
++			if (error > 0) {
++				oneios_service_addon_failed++;
++			} else if (!strncmp(name, "oneios/services.d/", 18)) {
++				oneios_service_conf_files++;
++				if (!oneios_service_conf_name[0]) {
++					strlcpy(oneios_service_conf_name, name + 18, sizeof(oneios_service_conf_name));
++				}
++			} else if (!strncmp(name, "oneios/enabled/", 15)) {
++				oneios_service_enabled_files++;
++				if (!oneios_service_enabled_name[0]) {
++					strlcpy(oneios_service_enabled_name, name + 15, sizeof(oneios_service_enabled_name));
++				}
++			} else if (!strcmp(name, "oneios/bin/oneios-init") || !strcmp(name, "oneios/bin/oneios-oslog")) {
++				oneios_service_manager_files++;
++				if (!oneios_service_bin_name[0]) {
++					strlcpy(oneios_service_bin_name, name + 11, sizeof(oneios_service_bin_name));
++				}
++			} else {
++				oneios_service_payload_files++;
++			}
++		}
+ #endif
+ 		at += (packed + 7) & ~7ULL;
+ 	}
+@@ -10317,6 +10489,158 @@
+ 	oneios_disable_allowed_data = NULL;
+ }
+ #endif /* XNU_HOSTED */
++#if XNU_HOSTED
++/* 0121's four mounts, all below OneiOS's own /private/var/oneios (never an Apple OS directory). */
++static volatile int oneios_service_conf_stage = 0, oneios_service_conf_status = -1;
++static volatile int oneios_service_enabled_stage = 0, oneios_service_enabled_status = -1;
++static volatile int oneios_service_manager_stage = 0, oneios_service_manager_status = -1;
++static volatile int oneios_service_payload_stage = 0, oneios_service_payload_status = -1;
++static void
++oneios_service_addon_mount_one(proc_t p, user_addr_t scratch, const char *source, const char *point, const char *leaf,
++    volatile int *stage, volatile int *status)
++{
++	char own[192];
++	snprintf(own, sizeof(own), "%s/%s", point, leaf);
++	vfs_context_t ctx = vfs_context_current();
++	int error = oneios_service_addon_directories("/private/var/oneios", own, ctx);
++	if (!error) {
++		error = native_gpu_addon_parents(p, scratch, own);
++	}
++	if (!error) {
++		error = oneios_service_addon_directories("/private/var/oneios", own, ctx);
++	}
++	if (error) {
++		*stage = 1;
++		*status = error;
++	} else {
++		native_gpu_addon_mount(p, scratch, 0xa00, source, strlen(source) + 1, point, strlen(point) + 1, point, own, stage, status);
++	}
++	printf("oneios-service-addon: %s over %s: stage %d, status %d (stage 5 status 0: %s visible)\n", source, point, *stage,
++	    *status, own);
++}
++
++/*
++ * OneiOS hosted (0121): a boot addon's oneios/services.d, oneios/enabled, oneios/bin/{oneios-init,oneios-oslog} and
++ * oneios/sapd files reach an existing Data store without replacing data.seed. native_gpu_addon_install wrote them only
++ * below /private/var/ngpu/oneios after validating the whole sidecar. These read-only unions preserve the seed's other
++ * service files and binaries beside the addon's. Enabled by default when such an addon is present;
++ * oneios-service-addon=0 suppresses all four mounts. A rejected path or any failed service-file write means no
++ * service mounts at all. Metal (0090's addons/) and camera (camera/) counts and mounts are independent and unchanged.
++ */
++static int
++oneios_service_addon_has_enabled(const uint8_t *addon, uint32_t count, const char *name)
++{
++	char wanted[80];
++	snprintf(wanted, sizeof(wanted), "oneios/enabled/%s", name);
++	uint64_t at = 24;
++	for (uint32_t i = 0; i < count; ++i) {
++		uint32_t name_bytes = 0;
++		uint64_t packed = 0;
++		memcpy(&name_bytes, addon + at, 4);
++		memcpy(&packed, addon + at + 16, 8);
++		at += 24;
++		const char *candidate = (const char *)(addon + at);
++		if (!strcmp(candidate, wanted)) {
++			return 1;
++		}
++		at += ((name_bytes + 7) & ~7ULL) + ((packed + 7) & ~7ULL);
++	}
++	return 0;
++}
++
++/* The upper enabled directory is addon-owned. Remove only markers absent from this complete sidecar, so --disable-sapd
++ * and removal of another service stay removed even when a different enabled marker still needs the union. */
++static void
++oneios_service_addon_prune_enabled(vfs_context_t ctx)
++{
++	const uint8_t *addon = NULL;
++	uint64_t bytes __unused = 0;
++	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &bytes)) {
++		return;
++	}
++	uint32_t count = 0;
++	memcpy(&count, addon + 8, 4);
++	char (*names)[64] = kalloc_data(4096 * 64, Z_WAITOK);
++	if (!names) {
++		printf("oneios-service-addon: no memory to prune stale enabled markers: no service mounts\n");
++		oneios_service_addon_failed++;
++		return;
++	}
++	unsigned found = 0;
++	int error = oneios_service_addon_directories("/private/var/ngpu", "/private/var/ngpu/oneios/enabled/marker", ctx);
++	if (!error) {
++		error = native_ls_store_names("/private/var/ngpu/oneios/enabled", "", names, 4096, &found);
++		if (error == ENOENT) {
++			error = 0;
++		} else if (!error && found == 4096) {
++			error = EOVERFLOW;             /* never mount with a marker we did not examine */
++		}
++	}
++	unsigned removed = 0;
++	for (unsigned i = 0; !error && i < found; ++i) {
++		if (oneios_service_addon_has_enabled(addon, count, names[i])) {
++			continue;
++		}
++		char path[128];
++		snprintf(path, sizeof(path), "/private/var/ngpu/oneios/enabled/%s", names[i]);
++		const int unlinked = oneios_kern_unlink(path, ctx);
++		if (unlinked && unlinked != ENOENT) {
++			error = unlinked;
++		} else {
++			removed++;
++		}
++	}
++	kfree_data(names, 4096 * 64);
++	if (removed || error) {
++		printf("oneios-service-addon: %u stale enabled markers pruned, last error %d\n", removed, error);
++	}
++	if (error) {
++		oneios_service_addon_failed++;
++	}
++}
++
++static void
++oneios_service_addon_mount(proc_t p, user_addr_t scratch)
++{
++	if (!oneios_service_addon_entries) {
++		return;
++	}
++	uint32_t enabled = 1;
++	PE_parse_boot_argn("oneios-service-addon", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("oneios-service-addon: off (oneios-service-addon=0): %d service files not mounted\n", oneios_service_addon_entries);
++		return;
++	}
++	if (oneios_service_addon_invalid || oneios_service_addon_failed) {
++		printf("oneios-service-addon: refused: %d entries, invalid %d, failed writes %d: no service mounts\n",
++		    oneios_service_addon_entries, oneios_service_addon_invalid, oneios_service_addon_failed);
++		return;
++	}
++	oneios_service_addon_prune_enabled(vfs_context_current());
++	if (oneios_service_addon_failed) {
++		printf("oneios-service-addon: stale enabled markers could not be pruned: no service mounts\n");
++		return;
++	}
++	printf("oneios-service-addon: %d service files: %d configurations, %d enabled markers, %d managers, %d sapd payload files\n",
++	    oneios_service_addon_entries, oneios_service_conf_files, oneios_service_enabled_files, oneios_service_manager_files, oneios_service_payload_files);
++	if (oneios_service_conf_files && oneios_service_conf_name[0]) {
++		oneios_service_addon_mount_one(p, scratch, "/private/var/ngpu/oneios/services.d", "/private/var/oneios/services.d",
++		    oneios_service_conf_name, &oneios_service_conf_stage, &oneios_service_conf_status);
++	}
++	if (oneios_service_enabled_files && oneios_service_enabled_name[0]) {
++		oneios_service_addon_mount_one(p, scratch, "/private/var/ngpu/oneios/enabled", "/private/var/oneios/enabled",
++		    oneios_service_enabled_name, &oneios_service_enabled_stage, &oneios_service_enabled_status);
++	}
++	if (oneios_service_manager_files && oneios_service_bin_name[0]) {
++		oneios_service_addon_mount_one(p, scratch, "/private/var/ngpu/oneios/bin", "/private/var/oneios/bin",
++		    oneios_service_bin_name, &oneios_service_manager_stage, &oneios_service_manager_status);
++	}
++	if (oneios_service_payload_files) {
++		oneios_service_addon_mount_one(p, scratch, "/private/var/ngpu/oneios/sapd", "/private/var/oneios/sapd", "sapd-ios",
++		    &oneios_service_payload_stage, &oneios_service_payload_status);
++	}
++}
++#endif /* XNU_HOSTED */
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -10340,6 +10664,7 @@
+ #endif
+ 	native_gpu_addon_install(p, scratch);
+ #if XNU_HOSTED
++	oneios_service_addon_mount(p, scratch);       /* 0121: existing Data, only OneiOS-owned service directories */
+ 	oneios_disable_allowed(p, scratch);           /* 0098: before the daemons mount below */
+ #endif
+ 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";

@@ -1,0 +1,297 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -122,12 +122,172 @@ hosted_errno_note(struct proc *p, unsigned short code, int error)
+ 	}
+ }
+ 
++/*
++ * OneiOS hosted (0114, ported from YMGPwcca/OneiOS 81617086, 43676bb5 and 964c36af), oneios-cpu-diag=1 (off by
++ * default): the calls that fail or repeat where the guest's kernel time goes, without a trace. Kinds:
++ *   1  madvise (selector: the advice; result: 0 or the errno; last_len: the length)
++ *   2  a Mach trap that returned an error (selector: the trap number; result: the kern_return_t, all 32 bits)
++ *   3  the same, returned by a continuation (thread_syscall_return, sleh.c)
++ *   4  a Mach trap number with no trap (out of the table or kern_invalid: an EXC_SYSCALL follows)
++ *   5  a trap that returns a port and returned MACH_PORT_NULL; 6: the same from a continuation
++ * Counted by pid, selector and result in a fixed table per kind (1024 keys, 16 probes, no allocation, no user memory
++ * read, no result changed); a line at a key's 64th, 128th, 256th, ... (kinds 4-6: also its first), at most 384 a kind:
++ *   oneios-cpu-diag: kind=2 backboardd[53] selector=31 result=0x10004003 count=1024 last_len=0
++ * Mach receive and send timeouts and KERN_OPERATION_TIMED_OUT are only counted (an IPC outcome, the commonest one).
++ * With oneios-perf, each report adds the window lines (hosted_cpu_diag_report, from 0101's block in hosted_user.c).
++ * Every hook checks hosted_diag_enabled() before it evaluates an argument: a register, a trap table entry,
++ * current_proc() (kernel/tests/host.sh checks the call sites).
++ */
++#include <mach/message.h>
++extern uint32_t hosted_cpu_diag;       /* bsd_arm64.c, sleh.c and hosted_user.c read it */
++TUNABLE(uint32_t, hosted_cpu_diag, "oneios-cpu-diag", 0);
++static inline bool
++hosted_diag_enabled(void)
++{
++	return __improbable(hosted_cpu_diag != 0);
++}
++
++#define HOSTED_CPU_DIAG_KINDS  6u
++#define HOSTED_CPU_DIAG_SLOTS  1024u
++#define HOSTED_CPU_DIAG_PROBES 16u
++#define HOSTED_CPU_DIAG_LINES  384u
++#define HOSTED_MADVISE_ADVICES 17u      /* 0-15, and 16: any other */
++static struct {
++	uint64_t key, count;
++} hosted_cpu_diag_table[HOSTED_CPU_DIAG_KINDS][HOSTED_CPU_DIAG_SLOTS];
++static uint32_t hosted_cpu_diag_lines[HOSTED_CPU_DIAG_KINDS];
++static uint64_t hosted_cpu_diag_total[HOSTED_CPU_DIAG_KINDS], hosted_cpu_diag_dropped[HOSTED_CPU_DIAG_KINDS];
++static uint64_t hosted_mach_timeouts[2][3];     /* direct, continuation x receive, send, operation */
++static uint64_t hosted_madvise_calls[HOSTED_MADVISE_ADVICES], hosted_madvise_bytes[HOSTED_MADVISE_ADVICES];
++static uint64_t hosted_madvise_errors[HOSTED_MADVISE_ADVICES];
++
++void hosted_cpu_diag_event(struct proc *p, unsigned kind, unsigned selector, uint32_t result, uint64_t last_len);
++void
++hosted_cpu_diag_event(struct proc *p, unsigned kind, unsigned selector, uint32_t result, uint64_t last_len)
++{
++	if (!hosted_diag_enabled() || p == NULL || kind < 1 || kind > HOSTED_CPU_DIAG_KINDS) {
++		return;
++	}
++	const unsigned k = kind - 1;
++	__atomic_add_fetch(&hosted_cpu_diag_total[k], 1, __ATOMIC_RELAXED);
++	if (kind == 1) {
++		const unsigned a = selector < HOSTED_MADVISE_ADVICES - 1 ? selector : HOSTED_MADVISE_ADVICES - 1;
++		__atomic_add_fetch(&hosted_madvise_calls[a], 1, __ATOMIC_RELAXED);
++		__atomic_add_fetch(&hosted_madvise_bytes[a], last_len, __ATOMIC_RELAXED);
++		if (result != 0) {
++			__atomic_add_fetch(&hosted_madvise_errors[a], 1, __ATOMIC_RELAXED);
++		}
++	}
++	if (kind == 2 || kind == 3) {
++		const unsigned t = result == MACH_RCV_TIMED_OUT ? 0 : result == MACH_SEND_TIMED_OUT ? 1 :
++		    result == KERN_OPERATION_TIMED_OUT ? 2 : 3;
++		if (t < 3) {
++			__atomic_add_fetch(&hosted_mach_timeouts[kind - 2][t], 1, __ATOMIC_RELAXED);
++			return;
++		}
++	}
++	const unsigned pid = (unsigned)proc_pid(p);
++	if (pid >= (1u << 23)) {
++		return;
++	}
++	if (selector > 255) {
++		selector = 255;         /* the bucket of the others */
++	}
++	const uint64_t key = (1ULL << 63) | ((uint64_t)pid << 40) | ((uint64_t)selector << 32) | result;
++	const uint64_t hash = hosted_errno_hash(key);
++	for (unsigned i = 0; i < HOSTED_CPU_DIAG_PROBES; i++) {
++		const unsigned slot = (unsigned)(hash + i) & (HOSTED_CPU_DIAG_SLOTS - 1);
++		uint64_t *word = &hosted_cpu_diag_table[k][slot].key;
++		uint64_t old = __atomic_load_n(word, __ATOMIC_RELAXED);
++		if (old == 0 && __atomic_compare_exchange_n(word, &old, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			old = key;
++		}
++		if (old != key) {
++			continue;
++		}
++		const uint64_t n = __atomic_add_fetch(&hosted_cpu_diag_table[k][slot].count, 1, __ATOMIC_RELAXED);
++		if (((kind >= 4 && n == 1) || (n >= 64 && (n & (n - 1)) == 0)) &&
++		    __atomic_fetch_add(&hosted_cpu_diag_lines[k], 1, __ATOMIC_RELAXED) < HOSTED_CPU_DIAG_LINES) {
++			printf("oneios-cpu-diag: kind=%u %s[%u] selector=%u result=0x%x count=%llu last_len=%llu\n", kind,
++			    proc_best_name(p), pid, selector, result, (unsigned long long)n, (unsigned long long)last_len);
++		}
++		return;
++	}
++	const uint64_t n = __atomic_add_fetch(&hosted_cpu_diag_dropped[k], 1, __ATOMIC_RELAXED);
++	if ((n & (n - 1)) == 0 && __atomic_fetch_add(&hosted_cpu_diag_lines[k], 1, __ATOMIC_RELAXED) < HOSTED_CPU_DIAG_LINES) {
++		printf("oneios-cpu-diag: kind=%u overflow=%llu (keys with no slot)\n", kind, (unsigned long long)n);
++	}
++}
++
++/*
++ * The window lines, from the oneios-perf report thread (hosted_user.c, only with oneios-cpu-diag): the events of each
++ * kind since the last report and those that found no slot, the Mach timeouts, madvise by advice, and with
++ * oneios-errno-summary the failed BSD calls. Three or four lines.
++ */
++void hosted_cpu_diag_report(void);
++void
++hosted_cpu_diag_report(void)
++{
++	if (!hosted_diag_enabled()) {
++		return;
++	}
++	static uint64_t total_last[HOSTED_CPU_DIAG_KINDS], dropped_last[HOSTED_CPU_DIAG_KINDS], timeouts_last[2][3];
++	static uint64_t calls_last[HOSTED_MADVISE_ADVICES], bytes_last[HOSTED_MADVISE_ADVICES], errors_last[HOSTED_MADVISE_ADVICES];
++	static uint64_t errno_last[2];
++	uint64_t d[HOSTED_CPU_DIAG_KINDS], dropped = 0, t[2][3];
++	for (unsigned i = 0; i < HOSTED_CPU_DIAG_KINDS; i++) {
++		const uint64_t n = __atomic_load_n(&hosted_cpu_diag_total[i], __ATOMIC_RELAXED);
++		const uint64_t x = __atomic_load_n(&hosted_cpu_diag_dropped[i], __ATOMIC_RELAXED);
++		d[i] = n - total_last[i];
++		dropped += x - dropped_last[i];
++		total_last[i] = n;
++		dropped_last[i] = x;
++	}
++	for (unsigned i = 0; i < 2; i++) {
++		for (unsigned j = 0; j < 3; j++) {
++			const uint64_t n = __atomic_load_n(&hosted_mach_timeouts[i][j], __ATOMIC_RELAXED);
++			t[i][j] = n - timeouts_last[i][j];
++			timeouts_last[i][j] = n;
++		}
++	}
++	printf("oneios-cpu-diag: window: madvise %llu, mach errors %llu (continuation %llu), invalid traps %llu, null ports %llu "
++	    "(continuation %llu), with no slot %llu; mach timeouts receive/send/operation %llu/%llu/%llu (continuation "
++	    "%llu/%llu/%llu)\n", d[0], d[1], d[2], d[3], d[4], d[5], dropped, t[0][0], t[0][1], t[0][2], t[1][0], t[1][1], t[1][2]);
++	char line[224];
++	int at = 0;
++	for (unsigned a = 0; a < HOSTED_MADVISE_ADVICES; a++) {
++		const uint64_t n = __atomic_load_n(&hosted_madvise_calls[a], __ATOMIC_RELAXED);
++		const uint64_t b = __atomic_load_n(&hosted_madvise_bytes[a], __ATOMIC_RELAXED);
++		const uint64_t e = __atomic_load_n(&hosted_madvise_errors[a], __ATOMIC_RELAXED);
++		if (n != calls_last[a] && at >= 0 && at < (int)sizeof(line)) {
++			at += snprintf(line + at, sizeof(line) - (size_t)at, "%s%u: %llu (%llu KiB, %llu failed)", at ? ", " : "", a,
++			    n - calls_last[a], (b - bytes_last[a]) >> 10, e - errors_last[a]);
++		}
++		calls_last[a] = n;
++		bytes_last[a] = b;
++		errors_last[a] = e;
++	}
++	if (at > 0) {
++		printf("oneios-cpu-diag: madvise by advice: %s\n", line);
++	}
++	if (hosted_errno_summary != 0) {
++		const uint64_t n = __atomic_load_n(&hosted_errno_total, __ATOMIC_RELAXED);
++		const uint64_t x = __atomic_load_n(&hosted_errno_overflow, __ATOMIC_RELAXED);
++		printf("oneios-errno: window: %llu failed BSD calls, %llu with no slot\n", n - errno_last[0], x - errno_last[1]);
++		errno_last[0] = n;
++		errno_last[1] = x;
++	}
++}
++
+ static void
+ hosted_sysfail(struct proc *p, unsigned short code, int error, const uint64_t *args)
+ {
+ 	if (__improbable(hosted_errno_summary != 0) && error > 0) {
+ 		hosted_errno_note(p, code, error);      /* gate first: off, nothing else is read */
+ 	}
++	if (hosted_diag_enabled() && code == SYS_madvise && args != NULL) {
++		hosted_cpu_diag_event(p, 1, (unsigned)args[2], (uint32_t)error, args[1]);    /* 0114: gate first */
++	}
+ 	if (hosted_sysfail_state < 0) {
+ 		(void)PE_parse_boot_argn("oneios-sysfail-enoent", &hosted_sysfail_enoent, sizeof(hosted_sysfail_enoent));
+ 		(void)PE_parse_boot_argn("oneios-sysfail-max", &hosted_sysfail_max, sizeof(hosted_sysfail_max));
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -190,6 +190,35 @@ extern int debug_syscall_rejection_mode;
+ extern bool debug_syscall_rejection_handle(int syscall_mach_trap_number);
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
++#if XNU_HOSTED
++/*
++ * 0114 (bsd/dev/arm/systemcalls.c): oneios-cpu-diag, the Mach traps that fail. Each hook checks hosted_diag_enabled()
++ * before it evaluates an argument (current_proc(), the trap table); off, a trap costs one load and a branch.
++ */
++extern uint32_t hosted_cpu_diag;
++extern void hosted_cpu_diag_event(struct proc *p, unsigned kind, unsigned selector, uint32_t result, uint64_t last_len);
++static inline bool
++hosted_diag_enabled(void)
++{
++	return __improbable(hosted_cpu_diag != 0);
++}
++
++/* A trap's return (number: the trap, positive): an error, or MACH_PORT_NULL from a trap that returns a port. */
++void hosted_mach_diag_return(int number, uint32_t result, bool continuation);
++void
++hosted_mach_diag_return(int number, uint32_t result, bool continuation)
++{
++	if (!hosted_diag_enabled() || number <= 0 || number >= MACH_TRAP_TABLE_COUNT) {
++		return;
++	}
++	const bool port = mach_trap_table[number].mach_trap_returns_port;
++	if (port ? result != MACH_PORT_NULL : result == KERN_SUCCESS) {
++		return;         /* a port name is a success, not a kern_return_t */
++	}
++	hosted_cpu_diag_event(current_proc(), port ? (continuation ? 6 : 5) : (continuation ? 3 : 2), (unsigned)number, result, 0);
++}
++#endif /* XNU_HOSTED */
++
+ void
+ mach_syscall(struct arm_saved_state *state)
+ {
+@@ -241,6 +270,11 @@ mach_syscall(struct arm_saved_state *state)
+ 	if (argc) {
+ 		retval = arm_get_mach_syscall_args(state, &args, &mach_trap_table[call_number]);
+ 		if (retval != KERN_SUCCESS) {
++#if XNU_HOSTED
++			if (hosted_diag_enabled()) {
++				hosted_cpu_diag_event(current_proc(), 2, (unsigned)call_number, (uint32_t)retval, 0);   /* 0114 */
++			}
++#endif /* XNU_HOSTED */
+ 			arm_set_mach_syscall_ret(state, retval);
+ 
+ 			DEBUG_KPRINT_SYSCALL_MACH(
+@@ -298,6 +332,11 @@ mach_syscall(struct arm_saved_state *state)
+ 	retval = mach_call(&args);
+ 
+ skip_machcall:
++#if XNU_HOSTED
++	if (hosted_diag_enabled()) {
++		hosted_mach_diag_return(call_number, (uint32_t)retval, false);      /* 0114 */
++	}
++#endif /* XNU_HOSTED */
+ 
+ 	DEBUG_KPRINT_SYSCALL_MACH("mach_syscall: retval=0x%x (pid %d, tid %lld)\n", retval,
+ 	    proc_pid(current_proc()), thread_tid(current_thread()));
+@@ -320,6 +359,11 @@ skip_machcall:
+ 	return;
+ 
+ bad:
++#if XNU_HOSTED
++	if (hosted_diag_enabled()) {
++		hosted_cpu_diag_event(current_proc(), 4, (unsigned)call_number, 0, 0);       /* 0114: no such trap */
++	}
++#endif /* XNU_HOSTED */
+ 	exc_code = call_number;
+ 	exception_triage(EXC_SYSCALL, &exc_code, 1);
+ 	/* NOTREACHED */
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1404,6 +1404,14 @@ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
+ 			fast_last[0] = fast[0];
+ 			fast_last[1] = fast[1];
+ 		}
++		{
++			/* 0114 (bsd/dev/arm/systemcalls.c): oneios-cpu-diag's window lines, with it on only (the gate first) */
++			extern uint32_t hosted_cpu_diag;
++			extern void hosted_cpu_diag_report(void);
++			if (hosted_cpu_diag != 0) {
++				hosted_cpu_diag_report();
++			}
++		}
+ #undef D
+ #undef KN
+ #undef KT
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3189,6 +3189,12 @@ mach_syscall_trace_exit(unsigned int retval,
+ 	    DBG_FUNC_END, retval, 0, 0, 0, 0);
+ }
+ 
++#if XNU_HOSTED
++/* 0114 (bsd_arm64.c, systemcalls.c): oneios-cpu-diag, the Mach traps that fail in a continuation */
++extern uint32_t hosted_cpu_diag;
++extern void hosted_mach_diag_return(int number, uint32_t result, bool continuation);
++#endif /* XNU_HOSTED */
++
+ __attribute__((noreturn))
+ void
+ thread_syscall_return(kern_return_t error)
+@@ -3200,6 +3206,11 @@ thread_syscall_return(kern_return_t error)
+ 	state = get_user_regs(thread);
+ 
+ 	assert(is_saved_state64(state));
++#if XNU_HOSTED
++	if (__improbable(hosted_cpu_diag != 0)) {      /* 0114: the gate before the register is read */
++		hosted_mach_diag_return(-get_saved_state_svc_number(state), (uint32_t)error, true);
++	}
++#endif /* XNU_HOSTED */
+ 	saved_state64(state)->x[0] = error;
+ 
+ #if MACH_ASSERT

@@ -1,0 +1,17 @@
+# onecell-parse: pure, zero-dependency parser for Android's telephony text (getprop, `dumpsys telephony.registry`,
+# `dumpsys isub`, `dumpsys econtroller`, `ip -4 route get`) and the `wifi=cell` verdict (docs/cellular.md).
+# Shared by `onecell` (runtime/) and `oneios-phone` (tools/oneios-tool/) on Linux, Android, and macOS.
+# Its package fields are written out, not inherited from runtime/'s workspace, so tools/oneios-tool can build it too.
+[package]
+name = "onecell-parse"
+description = "Pure Android telephony state parser and wifi=cell uplink verdict (no I/O, no dependencies)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[lints]

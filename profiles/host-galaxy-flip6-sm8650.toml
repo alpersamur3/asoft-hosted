@@ -1,0 +1,71 @@
+# Host profile for OneiOS on the Galaxy Z Flip6 (SM-F741B, Qualcomm SM8650 / Snapdragon 8 Gen 3).
+# Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently
+# on this phone comes from its row in runtime/bridges/hw/host_device.rs (galaxy-flip6, the source of truth).
+#
+# All facts [F] from the probe run on the owner's SM-F741B on 2026-12-08
+# (oneios-s25-probe-20261208-102445, s25-probe.sh). Marks: [F] read on the phone, [I] inferred, [U] unknown.
+
+[host]
+name = "galaxy-flip6"
+label = "Galaxy Z Flip6 (SM-F741, SM8650)"
+models = ["SM-F741"]                  # [F] ro.product.model SM-F741B
+devices = ["b6q"]                     # [F] ro.product.device
+socs = ["SM8650"]                     # [F] ro.soc.model
+platforms = ["pineapple"]             # [F] ro.board.platform
+takeover = false                      # first port: hosted sessions only
+form = "flip"
+android_os = "Android 17 One UI 9 (F741BXXU4EZJC)"   # [F]
+kernel = "6.1.162-android14-11-34343818-abF741BXXU4EZJC"  # [F] same kernel build as the S24 Ultra record
+root = "KernelSU"                     # [F] probe ran as uid=0, context u:r:ksu:s0
+
+[cpu]
+# [F] MIDR: cpu0-1 Cortex-A520 (0x410fd801) 2.27 GHz, cpu2-6 Cortex-A720 (0x410fd811) 3.15/2.96 GHz,
+# cpu7 Cortex-X4 (0x410fd821) 3.40 GHz — the SM8650 topology, same as the S24 Ultra.
+topology = "x4-1 + a720-5 + a520-2"
+nvcpu_default = 8
+isa = "armv9"                         # [F] PAC/LSE present (kernel_ptrauth, cpuinfo Features)
+pac = true
+
+[memory]
+mem_total_gb = 12                     # [F] MemTotal 11381276 kB
+usable_gb = 11.1                      # [F]
+
+[gpu]
+chip_name = "Adreno 750 v2"           # [F] gpu_model, max 1000 MHz
+kgsl_device = "/dev/kgsl-3d0"         # [F]
+dri_device = "/dev/dri/card0+renderD128"  # [F]
+backend = "auto"
+udmabuf = "[F] /dev/udmabuf present, CONFIG_UDMABUF=y"
+
+[panel]
+# [F] DRM: card0-DSI-1 (main) 1080x2640 command-mode at 120/96/60/48/30/24/10 Hz;
+# card0-DSI-2 (cover) 720x748@60. SurfaceFlinger: main display 1080x2640, default mode 60 Hz,
+# active 120 Hz; cover display 748x720@60.
+native_resolution = "1080x2640"
+refresh_hz = 120
+fallback = "1080x2640@120"
+modes_hz = "120/96/60/48/30/24/10"
+cover_resolution = "720x748"
+backlight = "[F] panel0-backlight (main, max_brightness 12750); panel1* = cover"
+
+[input]
+# [F] /proc/bus/input/devices
+touch = "sec_touchscreen (event8, main panel)"
+touch_cover = "sec_touchscreen2 (event11, cover panel) — must not be taken as the iOS touch device [U]"
+touchpad = "sec_touchpad (event9)"
+lid = "flip (event6) + certify_hall / akm-digital-hall — fold state [U for the runtime]"
+volume = "gpio_keys_flex (event0)"
+power = "pmic_pwrkey (event2)"
+volume_down = "pmic_resin_flex (event3)"
+pen = "none (no S Pen on the Flip6)"
+
+[peripherals]
+wifi_bt = "[U] not yet measured with OneiOS"
+audio = "[U]"
+charger = "[U]"
+vibrator = "[F] sec_vibrator_inputff (event5) present; bridge behaviour [U]"
+camera = "[U]"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1

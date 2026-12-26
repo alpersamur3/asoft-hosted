@@ -1,0 +1,987 @@
+# OneiOS rt 0023: dynamic attachment feedback loop state and in-pass dynamic rendering feedback barriers.
+# On Galaxy S24 Ultra (v0.1.55, Adreno 750 under Turnip), backboardd spent 14.7-16.6 ms/frame during 120 Hz swipes
+# and logged `RP enc +2272 inst +31956 split +29684 barrier +28437` (~14x splits/encoder) for two causes:
+# 1. render.rs statically set VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT on every graphics pipeline
+#    whenever feedback_loop was enabled, forcing Turnip's cmd->state.rp.disable_gmem = true on 100% of render passes.
+#    Probe and enable VK_EXT_attachment_feedback_loop_dynamic_state (attachmentFeedbackLoopDynamicState) when
+#    feedback_loop is enabled, omit the static pipeline create flag, add VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT
+#    to every graphics pipeline, and call vkCmdSetAttachmentFeedbackLoopEnableEXT(COLOR or empty) per draw in
+#    RenderCommandEncoder::record_state (resetting tracked state at render pass begin/interrupt/feedback_moves).
+# 2. render_encoder.rs split the dynamic render pass (vkCmdEndRendering + global barrier + vkCmdBeginRendering) on every
+#    owed feedback-loop barrier (found.reads && self.owed) for [[color(n)]] framebuffer fetch or textureBarrier draws.
+#    Probe and enable VK_KHR_dynamic_rendering_local_read (dynamicRenderingLocalRead) and, when enabled and no draw since
+#    the rendering began wrote storage memory (!self.wrote), emit an in-renderpass BY_REGION vkCmdPipelineBarrier2
+#    (COLOR_ATTACHMENT_OUTPUT/COLOR_ATTACHMENT_WRITE -> FRAGMENT_SHADER/SHADER_SAMPLED_READ|INPUT_ATTACHMENT_READ)
+#    without ending/restarting dynamic rendering or counting RenderPassSplits/RenderPassBarrierSplits, and update
+#    ends_rendering() accordingly.
+#    Cross-pixel sampled attachment reads (`!(table == FRAGMENT && draws.own_pixel.contains(&slot))`) set
+#    `cross_pixel_reads = true` and fall back to full `ordered()` splits since `BY_REGION` only guarantees
+#    same-pixel visibility (fixes Liquid Glass 9:01 speckles and cross-pixel feedback hazards on Adreno 750).
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 52fbb38af..81a820d6b 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -5497,6 +5497,8 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_KHR_portability_enumeration` | instance, where offered | listing portability devices, each checked against the floor as any other |
+ | `VK_KHR_portability_subset` | device, where listed | Vulkan requires it enabled where a device lists it; the device is asked for the portability features below |
+ | `VK_EXT_attachment_feedback_loop_layout` | device, with the feedback loop | a draw's read of an attachment of its own pass through a texture, in the feedback layout, with the colour flag every render pipeline takes (below) |
++| `VK_EXT_attachment_feedback_loop_dynamic_state` | device, with dynamic feedback loop | dynamic per-draw attachment feedback loop enable (`VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT`), omitting the static colour feedback loop pipeline flag so draws without attachment reads keep tile-based rendering |
++| `VK_KHR_dynamic_rendering_local_read` | device, with local read | in-renderpass `BY_REGION` feedback-loop barriers inside dynamic rendering after draws that wrote no storage memory, avoiding render-pass splits |
+ | `VK_KHR_vertex_attribute_divisor` | device, where listed | a vertex layout stepped per instance at a rate above 1, through the step-rate feature below |
+ | `VK_EXT_vertex_attribute_divisor` | device, where listed | the same, on a device that lists only this extension, which the KHR was promoted from with the same feature and pipeline structures |
+ | `VK_EXT_external_memory_host` | device, where listed | importing host memory by its address (`Device::import_host_memory`) |
+@@ -5851,6 +5853,14 @@ is expected to take the loop, not verified in the lab (public reports of it list
+ |---|---|---|
+ | `attachmentFeedbackLoopLayout` | `VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT` | the feedback layout and usage |
+ 
++| Feedback-loop-dynamic feature | Structure | Used for |
++|---|---|---|
++| `attachmentFeedbackLoopDynamicState` | `VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT` | dynamic per-draw attachment feedback loop enable |
++
++| Local-read feature | Structure | Used for |
++|---|---|---|
++| `dynamicRenderingLocalRead` | `VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR` | in-renderpass `BY_REGION` feedback barriers inside dynamic rendering |
++
+ ### Bound kernel buffers
+ 
+ Where the device lists `VK_EXT_pipeline_robustness`, reports the feature below, and its
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 9d31ef177..c3702ca12 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -272,9 +272,19 @@ pub(crate) struct Core {
+     /// [`floor::TIME_DOMAINS`].
+     pub(crate) calibrated: Option<ash::ext::calibrated_timestamps::Device>,
+     /// Device creation enabled the attachment feedback loop (`floor::Capabilities::feedback_loop`):
+-    /// every render pipeline takes its colour flag, and a draw reads an attachment of its pass
+-    /// with the image in the feedback layout.
++    /// every render pipeline takes its colour flag (unless `feedback_loop_dynamic` is enabled),
++    /// and a draw reads an attachment of its pass with the image in the feedback layout.
+     pub(crate) feedback_loop: bool,
++    /// `VK_EXT_attachment_feedback_loop_dynamic_state`, where enabled
++    /// (`floor::Capabilities::feedback_loop_dynamic`): render pipelines omit the static
++    /// `COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT` flag and take dynamic feedback-loop state per draw.
++    pub(crate) feedback_loop_dynamic:
++        Option<ash::ext::attachment_feedback_loop_dynamic_state::Device>,
++    /// Device creation enabled `VK_KHR_dynamic_rendering_local_read`
++    /// (`floor::Capabilities::dynamic_rendering_local_read`): an owed feedback-loop barrier after
++    /// draws that wrote no storage memory records an in-renderpass `BY_REGION` barrier instead of
++    /// splitting dynamic rendering.
++    pub(crate) dynamic_rendering_local_read: bool,
+     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
+     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
+     pub(crate) fault: Option<ash::ext::device_fault::Device>,
+@@ -630,6 +640,8 @@ impl Device {
+             mut robustness2,
+             mut portability,
+             mut feedback_loop,
++            mut feedback_loop_dynamic,
++            mut dynamic_rendering_local_read,
+             mut divisor,
+             mut border_swizzle,
+             mut linear_attachment,
+@@ -686,6 +698,12 @@ impl Device {
+         if capabilities.feedback_loop {
+             features = features.push_next(&mut feedback_loop);
+         }
++        if capabilities.feedback_loop_dynamic {
++            features = features.push_next(&mut feedback_loop_dynamic);
++        }
++        if capabilities.dynamic_rendering_local_read {
++            features = features.push_next(&mut dynamic_rendering_local_read);
++        }
+         if enabled(ash::khr::vertex_attribute_divisor::NAME)
+             || enabled(ash::ext::vertex_attribute_divisor::NAME)
+         {
+@@ -816,6 +834,9 @@ impl Device {
+         let calibrated = capabilities
+             .calibrated_timestamps
+             .then(|| ash::ext::calibrated_timestamps::Device::new(vk_instance, &device));
++        let feedback_loop_dynamic = capabilities.feedback_loop_dynamic.then(|| {
++            ash::ext::attachment_feedback_loop_dynamic_state::Device::new(vk_instance, &device)
++        });
+         // SAFETY: the device was made from `raw` with `capabilities.extensions`.
+         let imports = unsafe {
+             Imports::new(
+@@ -911,6 +932,8 @@ impl Device {
+             ticks,
+             calibrated,
+             feedback_loop: capabilities.feedback_loop,
++            feedback_loop_dynamic,
++            dynamic_rendering_local_read: capabilities.dynamic_rendering_local_read,
+             fault,
+             indirect,
+             attachment_reads: capabilities.attachment_reads,
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index e7790f18b..51f1ea994 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -151,6 +151,26 @@ const _: () = {
+ /// (`Capabilities::feedback_loop`).
+ pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback_loop_layout::NAME];
+ 
++/// The device extension of the attachment feedback loop's dynamic state
++/// (`VK_EXT_attachment_feedback_loop_dynamic_state`): device creation enables it, with its
++/// feature `attachmentFeedbackLoopDynamicState`, where the device enables the feedback loop
++/// (`Capabilities::feedback_loop`), lists it and reports the feature, and neither otherwise
++/// (`Capabilities::feedback_loop_dynamic`). With it, render pipelines omit the static
++/// `VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT` flag and take
++/// `VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT` instead, so draws that do not read an
++/// attachment keep feedback loops disabled.
++pub const FEEDBACK_LOOP_DYNAMIC_EXTENSIONS: &[&CStr] =
++    &[ash::ext::attachment_feedback_loop_dynamic_state::NAME];
++
++/// The device extension of local reads inside dynamic rendering
++/// (`VK_KHR_dynamic_rendering_local_read`): device creation enables it, with its feature
++/// `dynamicRenderingLocalRead`, where the device lists it and reports the feature, and neither
++/// otherwise (`Capabilities::dynamic_rendering_local_read`). With it, an owed feedback-loop
++/// barrier after draws that wrote no storage memory records an in-renderpass `BY_REGION`
++/// pipeline barrier instead of ending and restarting dynamic rendering.
++pub const DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS: &[&CStr] =
++    &[ash::khr::dynamic_rendering_local_read::NAME];
++
+ /// The device extension of a sampler's border colour through a view's component mapping
+ /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
+ /// which no feature is enabled: device creation enables both, with the border swizzle's two
+@@ -232,6 +252,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+         Some(VkExtension::ExtLineRasterization)
+     } else if name == ash::ext::attachment_feedback_loop_layout::NAME {
+         Some(VkExtension::ExtAttachmentFeedbackLoopLayout)
++    } else if name == ash::khr::dynamic_rendering_local_read::NAME {
++        Some(VkExtension::KhrDynamicRenderingLocalRead)
+     } else if name == ash::ext::border_color_swizzle::NAME {
+         Some(VkExtension::ExtBorderColorSwizzle)
+     } else if name == ash::ext::custom_border_color::NAME {
+@@ -407,6 +429,17 @@ pub struct Features {
+     /// `VK_EXT_attachment_feedback_loop_layout`: read where the device lists it, and enabled where
+     /// the device reads attachments through the feedback loop alone.
+     pub feedback_loop: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>,
++    /// `VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT`, of
++    /// `VK_EXT_attachment_feedback_loop_dynamic_state`: read where the device lists it, and
++    /// enabled where the device enables the feedback loop and reports
++    /// `attachmentFeedbackLoopDynamicState` ([`FEEDBACK_LOOP_DYNAMIC_EXTENSIONS`]).
++    pub feedback_loop_dynamic:
++        vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static>,
++    /// `VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR`, of
++    /// `VK_KHR_dynamic_rendering_local_read`: read where the device lists it, and enabled where
++    /// the device reports `dynamicRenderingLocalRead` ([`DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS`]).
++    pub dynamic_rendering_local_read:
++        vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
+     /// `VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR`, of `VK_KHR_vertex_attribute_divisor`
+     /// and `VK_EXT_vertex_attribute_divisor` (the same structure): read and enabled only where the
+     /// device lists one of them, and then only the step-rate feature.
+@@ -485,6 +518,12 @@ macro_rules! feature {
+     (@structure feedback_loop) => {
+         "VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT"
+     };
++    (@structure feedback_loop_dynamic) => {
++        "VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT"
++    };
++    (@structure dynamic_rendering_local_read) => {
++        "VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR"
++    };
+     (@structure divisor) => {
+         "VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR"
+     };
+@@ -732,6 +771,17 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+ pub(crate) const ATTACHMENT_READS: &[Feature] =
+     &[feature!(feedback_loop.attachment_feedback_loop_layout => AttachmentFeedbackLoopLayout)];
+ 
++/// The feature of [`FEEDBACK_LOOP_DYNAMIC_EXTENSIONS`]: enabled where the device enables the
++/// feedback loop, lists the extension and reports it, and not otherwise.
++pub(crate) const FEEDBACK_LOOP_DYNAMIC: &[Feature] =
++    &[feature!(feedback_loop_dynamic.attachment_feedback_loop_dynamic_state)];
++
++/// The feature of [`DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS`]: enabled where the device lists the
++/// extension and reports it, and not otherwise.
++pub(crate) const DYNAMIC_RENDERING_LOCAL_READ: &[Feature] = &[feature!(
++    dynamic_rendering_local_read.dynamic_rendering_local_read => DynamicRenderingLocalRead
++)];
++
+ /// The features device creation enables where the device reports them, for Metal's per-instance
+ /// step at a rate above 1, which the translator builds in one form, a binding's divisor, and
+ /// refuses on a device without them (`Feature::VertexStepRate`). No answer chooses a second form.
+@@ -842,6 +892,8 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     PORTABILITY,
+     OPTIONAL,
+     ATTACHMENT_READS,
++    FEEDBACK_LOOP_DYNAMIC,
++    DYNAMIC_RENDERING_LOCAL_READ,
+     STEP_RATES,
+     MIN_LOD_CLAMPS,
+     FILL_MODES,
+@@ -868,6 +920,8 @@ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
+     (DEVICE_EXTENSIONS.iter())
+         .chain(OPTIONAL_EXTENSIONS)
+         .chain(ATTACHMENT_READ_EXTENSIONS)
++        .chain(FEEDBACK_LOOP_DYNAMIC_EXTENSIONS)
++        .chain(DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS)
+         .chain(BORDER_SWIZZLE_EXTENSIONS)
+         .chain(BARYCENTRIC_EXTENSIONS)
+         .chain(INDIRECT_COMMANDS)
+@@ -1098,6 +1152,14 @@ pub struct Capabilities {
+     /// [`ATTACHMENT_READ_EXTENSIONS`]: a draw reads an attachment through the attachment feedback
+     /// loop, the feedback layout its image moves to and the flag every render pipeline takes.
+     pub feedback_loop: bool,
++    /// The feedback loop holds, and so does `VK_EXT_attachment_feedback_loop_dynamic_state` with
++    /// its `attachmentFeedbackLoopDynamicState` feature: render pipelines use dynamic attachment
++    /// feedback loop state instead of the static colour feedback loop pipeline create flag.
++    pub feedback_loop_dynamic: bool,
++    /// `VK_KHR_dynamic_rendering_local_read` is listed and `dynamicRenderingLocalRead` is
++    /// reported: an owed feedback-loop barrier after draws that wrote no storage memory records an
++    /// in-renderpass `BY_REGION` barrier instead of splitting the dynamic rendering.
++    pub dynamic_rendering_local_read: bool,
+     /// The features device creation enables: every one the floor requires, each of the optional,
+     /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
+     /// and fault-report ones the device reports, the attachment-read ones where
+@@ -1143,6 +1205,11 @@ impl std::fmt::Debug for Capabilities {
+             .field("calibrated_timestamps", &self.calibrated_timestamps)
+             .field("attachment_reads", &self.attachment_reads)
+             .field("feedback_loop", &self.feedback_loop)
++            .field("feedback_loop_dynamic", &self.feedback_loop_dynamic)
++            .field(
++                "dynamic_rendering_local_read",
++                &self.dynamic_rendering_local_read,
++            )
+             .field("extensions", &self.extensions)
+             .field("queue_family", &self.queue_family)
+             .field("indirect_commands", &self.indirect_commands)
+@@ -1253,6 +1320,10 @@ unsafe fn query(
+         let robustness2_listed = listed(ash::ext::robustness2::NAME);
+         let portability_listed = listed(ash::khr::portability_subset::NAME);
+         let feedback_loop_listed = listed(ash::ext::attachment_feedback_loop_layout::NAME);
++        let feedback_loop_dynamic_listed =
++            listed(ash::ext::attachment_feedback_loop_dynamic_state::NAME);
++        let dynamic_rendering_local_read_listed =
++            listed(ash::khr::dynamic_rendering_local_read::NAME);
+         let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
+             || listed(ash::ext::vertex_attribute_divisor::NAME);
+         let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
+@@ -1276,6 +1347,8 @@ unsafe fn query(
+             robustness2,
+             portability,
+             feedback_loop,
++            feedback_loop_dynamic,
++            dynamic_rendering_local_read,
+             divisor,
+             border_swizzle,
+             linear_attachment,
+@@ -1314,6 +1387,12 @@ unsafe fn query(
+         if feedback_loop_listed {
+             features = features.push_next(&mut *feedback_loop);
+         }
++        if feedback_loop_dynamic_listed {
++            features = features.push_next(&mut *feedback_loop_dynamic);
++        }
++        if dynamic_rendering_local_read_listed {
++            features = features.push_next(&mut *dynamic_rendering_local_read);
++        }
+         if divisor_listed {
+             features = features.push_next(&mut *divisor);
+         }
+@@ -1354,6 +1433,8 @@ unsafe fn query(
+         robustness2.p_next = std::ptr::null_mut();
+         portability.p_next = std::ptr::null_mut();
+         feedback_loop.p_next = std::ptr::null_mut();
++        feedback_loop_dynamic.p_next = std::ptr::null_mut();
++        dynamic_rendering_local_read.p_next = std::ptr::null_mut();
+         divisor.p_next = std::ptr::null_mut();
+         border_swizzle.p_next = std::ptr::null_mut();
+         linear_attachment.p_next = std::ptr::null_mut();
+@@ -1466,6 +1547,27 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
++    let feedback_loop_dynamic = feedback_loop
++        && FEEDBACK_LOOP_DYNAMIC_EXTENSIONS
++            .iter()
++            .all(|&name| listed(name))
++        && (FEEDBACK_LOOP_DYNAMIC.iter())
++            .all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
++    if feedback_loop_dynamic {
++        for feature in FEEDBACK_LOOP_DYNAMIC {
++            *(feature.field)(&mut features) = vk::TRUE;
++        }
++    }
++    let dynamic_rendering_local_read = DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS
++        .iter()
++        .all(|&name| listed(name))
++        && (DYNAMIC_RENDERING_LOCAL_READ.iter())
++            .all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
++    if dynamic_rendering_local_read {
++        for feature in DYNAMIC_RENDERING_LOCAL_READ {
++            *(feature.field)(&mut features) = vk::TRUE;
++        }
++    }
+     let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
+         && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if border_swizzle {
+@@ -1515,6 +1617,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+         calibrated_timestamps,
+         attachment_reads,
+         feedback_loop,
++        feedback_loop_dynamic,
++        dynamic_rendering_local_read,
+         features,
+         extensions: DEVICE_EXTENSIONS
+             .iter()
+@@ -1526,6 +1630,16 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+                 }
+             }))
+             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
++            .chain(
++                FEEDBACK_LOOP_DYNAMIC_EXTENSIONS
++                    .iter()
++                    .filter(|_| feedback_loop_dynamic),
++            )
++            .chain(
++                DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS
++                    .iter()
++                    .filter(|_| dynamic_rendering_local_read),
++            )
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+             .chain(
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 723bd569f..61fb54e10 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1370,10 +1370,10 @@ impl RenderCompiled {
+             core: Arc::clone(core),
+             stages,
+             fixed: Fixed::of(&pipeline),
+-            flags: match core.feedback_loop {
+-                true => vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT,
+-                false => vk::PipelineCreateFlags::empty(),
+-            },
++            flags: feedback_pipeline_flags(
++                core.feedback_loop,
++                core.feedback_loop_dynamic.is_some(),
++            ),
+             primary: Main::default(),
+             named: named.map(|list| (list, Main::default())),
+             later: Mutex::new(Vec::new()),
+@@ -1603,14 +1603,10 @@ impl RenderCompiled {
+         // A state without rasterization takes its discard as dynamic state, which the encoder sets
+         // at each bind: a static discard would leave the fragment shader and output state out of
+         // the pipeline, its attachment formats and the dynamic depth, stencil and blend state above
+-        // with them, which every draw records and its pass renders into.
+-        let states: Vec<vk::DynamicState> = (DYNAMIC.iter().copied())
+-            .chain(
+-                fixed
+-                    .discard
+-                    .then_some(vk::DynamicState::RASTERIZER_DISCARD_ENABLE),
+-            )
+-            .collect();
++        // with them, which every draw records and its pass renders into. Where dynamic attachment
++        // feedback loop state is enabled, every pipeline also takes
++        // `ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT` dynamically instead of the static pipeline flag.
++        let states = pipeline_dynamic_states(fixed.discard, core.feedback_loop_dynamic.is_some());
+         let dynamic_states = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+         let mut rendering = vk::PipelineRenderingCreateInfo::default()
+             .color_attachment_formats(&fixed.colors)
+@@ -1649,6 +1645,35 @@ fn release(core: &Core, stages: &[Module]) {
+     }
+ }
+ 
++/// The `VkPipelineCreateFlags` of a render pipeline for the device's feedback-loop capabilities:
++/// static `COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT` when the feedback loop is enabled without dynamic
++/// state, and empty when dynamic feedback-loop state is enabled (the encoder sets it per draw)
++/// or when the feedback loop is absent.
++pub(crate) fn feedback_pipeline_flags(
++    feedback_loop: bool,
++    feedback_loop_dynamic: bool,
++) -> vk::PipelineCreateFlags {
++    match feedback_loop && !feedback_loop_dynamic {
++        true => vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT,
++        false => vk::PipelineCreateFlags::empty(),
++    }
++}
++
++/// The `VkDynamicState`s of a render pipeline: the floor's [`DYNAMIC`], plus
++/// `RASTERIZER_DISCARD_ENABLE` where rasterization is disabled, plus
++/// `ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT` where dynamic feedback-loop state is enabled.
++pub(crate) fn pipeline_dynamic_states(
++    discard: bool,
++    feedback_loop_dynamic: bool,
++) -> Vec<vk::DynamicState> {
++    (DYNAMIC.iter().copied())
++        .chain(discard.then_some(vk::DynamicState::RASTERIZER_DISCARD_ENABLE))
++        .chain(
++            feedback_loop_dynamic.then_some(vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT),
++        )
++        .collect()
++}
++
+ #[cfg(test)]
+ thread_local! {
+     /// The calls of [`RenderPipelineState::without_colors`] on this thread, each of which takes the
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 8fc36188a..82ea117f7 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -435,6 +435,11 @@ fn shared_writes<'a>(
+ struct AttachmentReads {
+     /// Through the feedback loop: a texture reaches an attachment's level and layer.
+     reads: bool,
++    /// Through the feedback loop: a sampled texture reads an attachment at coordinates not proven
++    /// to be the fragment's own pixel (`!(table == FRAGMENT && draws.own_pixel.contains(&slot))`).
++    /// `VK_DEPENDENCY_BY_REGION_BIT` only guarantees same-pixel visibility, so cross-pixel reads
++    /// must take a full render-pass split (`ordered()`) instead of an in-pass barrier.
++    cross_pixel_reads: bool,
+     /// The images the draw moves to the feedback layout first.
+     moves: Vec<Move>,
+     /// Without the feedback loop: each texture that reads a shadow, and what the draw reads
+@@ -724,6 +729,10 @@ pub struct RenderCommandEncoder {
+     dirty: u32,
+     /// The topology and primitive restart the last draw set.
+     topology: Option<(vk::PrimitiveTopology, bool)>,
++    /// The dynamic attachment feedback loop aspects last recorded in the current rendering
++    /// (`VK_EXT_attachment_feedback_loop_dynamic_state`), reset to `None` whenever a rendering
++    /// begins or restarts (`render_command_encoder`, `interrupt`, `feedback_moves`).
++    feedback_enabled: Option<vk::ImageAspectFlags>,
+     /// The pass's visibility result buffer and its `visibilityResultType`.
+     visibility: Option<Visibility>,
+     /// The visibility results' segments and their queries.
+@@ -816,6 +825,7 @@ impl CommandBuffer {
+                     recorded: None,
+                     dirty: ALL,
+                     topology: None,
++                    feedback_enabled: None,
+                     visibility,
+                     results: Results::default(),
+                     wrote: false,
+@@ -1824,6 +1834,35 @@ impl RenderCommandEncoder {
+         })
+     }
+ 
++    /// Records an in-renderpass `BY_REGION` feedback barrier (`VK_KHR_dynamic_rendering_local_read`)
++    /// ordering prior colour attachment writes before subsequent fragment shader reads of the
++    /// attachment, without ending or restarting dynamic rendering (no `RenderPassSplits` or
++    /// `RenderPassBarrierSplits`).
++    fn feedback_in_pass_barrier(&mut self) {
++        (self.drew, self.owed) = (false, false);
++        let barrier = [vk::MemoryBarrier2::default()
++            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
++            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
++            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
++            .dst_access_mask(
++                vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::INPUT_ATTACHMENT_READ,
++            )];
++        let dependency = vk::DependencyInfo::default()
++            .dependency_flags(vk::DependencyFlags::BY_REGION)
++            .memory_barriers(&barrier);
++        // SAFETY: the command buffer is inside the pass's dynamic rendering, and device creation
++        // enabled `VK_KHR_dynamic_rendering_local_read` (`dynamicRenderingLocalRead`), which
++        // permits framebuffer-space `BY_REGION` barriers inside dynamic rendering.
++        unsafe {
++            self.core
++                .device
++                .cmd_pipeline_barrier2(self.command, &dependency)
++        };
++        if let Some(building) = self.building.as_mut() {
++            building.count(Metric::OtherBarriers);
++        }
++    }
++
+     /// Moves each image of `moves` whole to the feedback layout: the rendering ends, one barrier
+     /// orders every earlier command before every later one and moves them, and the rendering
+     /// begins again with their attachments in that layout.
+@@ -1849,6 +1888,7 @@ impl RenderCommandEncoder {
+         self.declared.held |= held;
+         self.moved.extend(moves.into_iter().map(|m| m.moved));
+         self.push_filled = false;
++        self.feedback_enabled = None;
+         (self.drew, self.owed) = (false, false);
+         self.interrupt(|building, core| {
+             let command = building.ordered_command()?;
+@@ -2551,6 +2591,7 @@ impl RenderCommandEncoder {
+             true => Some(self.attachment_reads(draws)?),
+             false => None,
+         };
++        let reads_attachment = reads.as_ref().is_some_and(|r| r.reads);
+         if !self.facts.held {
+             // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
+             // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
+@@ -2826,7 +2867,7 @@ impl RenderCommandEncoder {
+                     core.device.cmd_set_rasterizer_discard_enable(command, true);
+                 }
+             }
+-            self.record_state(topology, restart, hidden);
++            self.record_state(topology, restart, hidden, reads_attachment);
+             // A mode's query begins at its first draw, after what that draw ended the rendering
+             // to record first: the command buffer is inside the pass's rendering, and keeps the
+             // query's pool until it retires.
+@@ -3207,6 +3248,7 @@ impl RenderCommandEncoder {
+         let tables = &self.tables;
+         let mut found = AttachmentReads {
+             reads: false,
++            cross_pixel_reads: false,
+             moves: Vec::new(),
+             shadow_reads: Vec::new(),
+             shadow_slots: Vec::new(),
+@@ -3256,7 +3298,13 @@ impl RenderCommandEncoder {
+                 found.shadow_slots.push((table, slot));
+                 continue;
+             }
+-            found.reads |= reaches;
++            if reaches {
++                found.reads = true;
++                let own_px = table == FRAGMENT && draws.own_pixel.binary_search(&slot).is_ok();
++                if !own_px {
++                    found.cross_pixel_reads = true;
++                }
++            }
+             if !moved {
+                 found.moves.push(Move {
+                     moved: Moved {
+@@ -3357,8 +3405,18 @@ impl RenderCommandEncoder {
+             Some(found) => {
+                 if !found.moves.is_empty() {
+                     self.feedback_moves(found.moves)?;
+-                } else if found.reads && self.owed {
+-                    self.ordered()?;
++                } else {
++                    match feedback_barrier_plan(
++                        found.reads,
++                        self.owed,
++                        found.cross_pixel_reads,
++                        self.core.dynamic_rendering_local_read,
++                        self.wrote,
++                    ) {
++                        FeedbackBarrierPlan::None => {}
++                        FeedbackBarrierPlan::InPass => self.feedback_in_pass_barrier(),
++                        FeedbackBarrierPlan::Split => self.ordered()?,
++                    }
+                 }
+                 if !found.shadow_reads.is_empty() {
+                     self.shadow_copies(&found.shadow_reads)?;
+@@ -3518,8 +3576,18 @@ impl RenderCommandEncoder {
+                     .find(|s| s.hazard == hazard)
+                     .map_or_else(|| Held::default().holds(areas), |s| s.held.holds(areas))
+             };
++            let feedback_splits = matches!(
++                feedback_barrier_plan(
++                    found.reads,
++                    self.owed,
++                    found.cross_pixel_reads,
++                    self.core.dynamic_rendering_local_read,
++                    self.wrote,
++                ),
++                FeedbackBarrierPlan::Split
++            );
+             if !found.moves.is_empty()
+-                || (found.reads && self.owed)
++                || feedback_splits
+                 || !found.shadow_reads.iter().all(held)
+             {
+                 return true;
+@@ -3570,6 +3638,7 @@ impl RenderCommandEncoder {
+         topology: vk::PrimitiveTopology,
+         restart: bool,
+         hidden: bool,
++        reads_attachment: bool,
+     ) {
+         let device = &self.core.device;
+         let command = self.command;
+@@ -3645,6 +3714,13 @@ impl RenderCommandEncoder {
+                 device.cmd_set_primitive_restart_enable(command, restart);
+                 self.topology = Some((topology, restart));
+             }
++            if let Some(ext) = &self.core.feedback_loop_dynamic {
++                let want = feedback_aspect_mask(reads_attachment);
++                if self.feedback_enabled != Some(want) {
++                    (ext.fp().cmd_set_attachment_feedback_loop_enable_ext)(command, want);
++                    self.feedback_enabled = Some(want);
++                }
++            }
+         }
+     }
+ 
+@@ -3712,6 +3788,7 @@ impl RenderCommandEncoder {
+         // barriers of its own.
+         unsafe { self.pass.begin(&core.device, self.command, true) };
+         self.wrote = false;
++        self.feedback_enabled = None;
+         recorded
+     }
+ 
+@@ -4140,6 +4217,51 @@ pub(crate) fn barrier_plan(render_targets: bool, wrote: bool, drew: bool, moved:
+     }
+ }
+ 
++/// How a render encoder pays an owed feedback-loop barrier before a draw that reads an attachment
++/// through a texture (`found.reads && self.owed`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum FeedbackBarrierPlan {
++    /// No barrier is needed: either the draw does not read an attachment or no barrier is owed.
++    None,
++    /// Record an in-renderpass `BY_REGION` memory barrier (`COLOR_ATTACHMENT_OUTPUT` /
++    /// `COLOR_ATTACHMENT_WRITE` -> `FRAGMENT_SHADER` / `SHADER_SAMPLED_READ |
++    /// INPUT_ATTACHMENT_READ`) without ending or restarting dynamic rendering
++    /// (`VK_KHR_dynamic_rendering_local_read`).
++    InPass,
++    /// End dynamic rendering, record a global memory barrier, and begin it again (`ordered`).
++    Split,
++}
++
++/// Decides how a draw that may read an attachment (`reads`) pays an owed feedback-loop barrier
++/// (`owed`): an in-pass `BY_REGION` barrier where `VK_KHR_dynamic_rendering_local_read` is enabled,
++/// no draw since the rendering began wrote storage memory (`!wrote`), and every feedback-loop read
++/// is framebuffer-local (`!cross_pixel_reads`), else a full render-pass split (`ordered`).
++pub(crate) fn feedback_barrier_plan(
++    reads: bool,
++    owed: bool,
++    cross_pixel_reads: bool,
++    dynamic_rendering_local_read: bool,
++    wrote: bool,
++) -> FeedbackBarrierPlan {
++    if !reads || !owed {
++        return FeedbackBarrierPlan::None;
++    }
++    if dynamic_rendering_local_read && !wrote && !cross_pixel_reads {
++        FeedbackBarrierPlan::InPass
++    } else {
++        FeedbackBarrierPlan::Split
++    }
++}
++
++/// The `VkImageAspectFlags` passed to `vkCmdSetAttachmentFeedbackLoopEnableEXT` for a draw:
++/// `COLOR` when the draw reads an attachment through the feedback loop, empty otherwise.
++pub(crate) fn feedback_aspect_mask(reads_attachment: bool) -> vk::ImageAspectFlags {
++    match reads_attachment {
++        true => vk::ImageAspectFlags::COLOR,
++        false => vk::ImageAspectFlags::empty(),
++    }
++}
++
+ /// A store action an encoder sets for an attachment its pass left unknown, `target` where the
+ /// pass has that attachment: the pass stores it whatever the action, and resolves it where it
+ /// names a resolve texture, so only an action the rendering could not have begun with is
+diff --git a/crates/metal2vulkan-runtime/src/tests/device.rs b/crates/metal2vulkan-runtime/src/tests/device.rs
+index d4c020e6f..430c800cf 100644
+--- a/crates/metal2vulkan-runtime/src/tests/device.rs
++++ b/crates/metal2vulkan-runtime/src/tests/device.rs
+@@ -435,6 +435,12 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
+         if device.core().feedback_loop {
+             expected.extend(floor::ATTACHMENT_READ_EXTENSIONS);
+         }
++        if device.core().feedback_loop_dynamic.is_some() {
++            expected.extend(floor::FEEDBACK_LOOP_DYNAMIC_EXTENSIONS);
++        }
++        if device.core().dynamic_rendering_local_read {
++            expected.extend(floor::DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS);
++        }
+         // The border swizzle's, where the device reports it from the image.
+         if from_image {
+             expected.extend(floor::BORDER_SWIZZLE_EXTENSIONS);
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index 7db1fcc02..073ea0c7d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -3080,7 +3080,6 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+     /// second's.
+     #[test]
+     fn every_device_makes_every_render_pipeline_with_the_loop_s_flag_where_it_has_the_loop() {
+-        use ash::vk;
+         let Some(library) = examples() else {
+             return;
+         };
+@@ -3088,10 +3087,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
+         each_device("loop_flags", |name, _, device| {
+             let looped = device.core().feedback_loop;
+-            let want = match looped {
+-                true => vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT,
+-                false => vk::PipelineCreateFlags::empty(),
+-            };
++            let dynamic_loop = device.core().feedback_loop_dynamic.is_some();
++            let want = crate::render::feedback_pipeline_flags(looped, dynamic_loop);
+             let plain = state(name, &device, &plain);
+             let reading = state(name, &device, &own);
+             for (what, state) in [("reading no texture", &plain), ("reading one", &reading)] {
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 52dcfeee7..3d2ecc898 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -8,11 +8,12 @@ use crate::floor::{
+     choose, decide, flag_names, limits, vulkan_name, BelowFloor, Features, IndirectCommandLimits,
+     MemoryTypes, Missing, Queried, ALPHA_TO_ONE, ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS,
+     BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS,
+-    DEVICE_EXTENSIONS, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS,
+-    LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL, OPTIONAL_EXTENSIONS,
+-    OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
+-    PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TIMESTAMP_BITS,
+-    TIME_DOMAINS, VERSION,
++    DEVICE_EXTENSIONS, DYNAMIC_RENDERING_LOCAL_READ, DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS,
++    FAULT_REPORTS, FEEDBACK_LOOP_DYNAMIC, FEEDBACK_LOOP_DYNAMIC_EXTENSIONS, FILL_MODES,
++    INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS,
++    OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS,
++    PIXEL_INTERLOCK, PORTABILITY, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY,
++    SHARED_MEMORY, STEP_RATES, TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
+ };
+ use ash::vk;
+ use std::collections::BTreeSet;
+@@ -416,6 +417,8 @@ fn a_device_at_the_floor_is_above_it() {
+     assert!(!capabilities.storage_buffer_16bit);
+     assert!(!capabilities.storage_buffer_8bit);
+     assert!(!capabilities.calibrated_timestamps);
++    assert!(!capabilities.feedback_loop_dynamic);
++    assert!(!capabilities.dynamic_rendering_local_read);
+     assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
+     assert_eq!(capabilities.queue_family, 0);
+     assert_eq!(
+@@ -1901,9 +1904,91 @@ fn the_attachment_reads_take_the_feedback_loop_where_reported_and_a_copy_elsewhe
+     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+     assert!(capabilities.feedback_loop);
+     assert!(
+-        !capabilities.extensions.contains(&dynamic),
+-        "the loop's dynamic state is never enabled"
++        !capabilities.feedback_loop_dynamic && !capabilities.extensions.contains(&dynamic),
++        "dynamic feedback loop requires its feature"
+     );
++    device
++        .features
++        .feedback_loop_dynamic
++        .attachment_feedback_loop_dynamic_state = vk::TRUE;
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(capabilities.feedback_loop);
++    assert!(capabilities.feedback_loop_dynamic);
++    assert!(capabilities.extensions.contains(&dynamic));
++    assert_eq!(
++        capabilities
++            .features
++            .feedback_loop_dynamic
++            .attachment_feedback_loop_dynamic_state,
++        vk::TRUE
++    );
++    // Without the feedback loop itself (no room or no layout extension), dynamic state stays off.
++    let mut no_loop = at_the_floor();
++    no_loop.extensions.push(dynamic.to_owned());
++    no_loop
++        .features
++        .feedback_loop_dynamic
++        .attachment_feedback_loop_dynamic_state = vk::TRUE;
++    let capabilities = decide(&no_loop).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!capabilities.feedback_loop);
++    assert!(!capabilities.feedback_loop_dynamic);
++    assert!(!capabilities.extensions.contains(&dynamic));
++    assert_eq!(
++        capabilities
++            .features
++            .feedback_loop_dynamic
++            .attachment_feedback_loop_dynamic_state,
++        vk::FALSE
++    );
++}
++
++/// `VK_KHR_dynamic_rendering_local_read` and its `dynamicRenderingLocalRead` feature are enabled
++/// together where listed and reported, and neither otherwise; the translator sees both when
++/// enabled.
++#[test]
++fn dynamic_rendering_local_read_is_enabled_where_listed_and_reported() {
++    use crate::floor::shader_enables;
++    use metal2vulkan::device::{VkExtension, VkFeature};
++    let extension = ash::khr::dynamic_rendering_local_read::NAME;
++    let answer = |device: &Queried| {
++        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
++        let enables = shader_enables(&capabilities);
++        let enabled = capabilities.extensions.contains(&extension);
++        let feature = capabilities
++            .features
++            .dynamic_rendering_local_read
++            .dynamic_rendering_local_read
++            == vk::TRUE;
++        assert_eq!(capabilities.dynamic_rendering_local_read, enabled);
++        assert_eq!(
++            enables
++                .extensions
++                .contains(&VkExtension::KhrDynamicRenderingLocalRead),
++            enabled
++        );
++        assert_eq!(
++            enables
++                .features
++                .contains(&VkFeature::DynamicRenderingLocalRead),
++            feature
++        );
++        (enabled, feature)
++    };
++    let mut device = at_the_floor();
++    assert_eq!(answer(&device), (false, false), "at the floor");
++    device.extensions.push(extension.to_owned());
++    assert_eq!(answer(&device), (false, false), "listed, not reported");
++    device
++        .features
++        .dynamic_rendering_local_read
++        .dynamic_rendering_local_read = vk::TRUE;
++    assert_eq!(answer(&device), (true, true), "listed and reported");
++    let mut device = at_the_floor();
++    device
++        .features
++        .dynamic_rendering_local_read
++        .dynamic_rendering_local_read = vk::TRUE;
++    assert_eq!(answer(&device), (false, false), "reported, not listed");
+ }
+ 
+ /// A set layout the created device does not support is named by its set.
+@@ -2069,6 +2154,16 @@ fn the_readme_states_the_floor() {
+                 .iter()
+                 .map(|name| (name, "device, with the feedback loop")),
+         )
++        .chain(
++            FEEDBACK_LOOP_DYNAMIC_EXTENSIONS
++                .iter()
++                .map(|name| (name, "device, with dynamic feedback loop")),
++        )
++        .chain(
++            DYNAMIC_RENDERING_LOCAL_READ_EXTENSIONS
++                .iter()
++                .map(|name| (name, "device, with local read")),
++        )
+         .chain(
+             BORDER_SWIZZLE_EXTENSIONS
+                 .iter()
+@@ -2099,6 +2194,14 @@ fn the_readme_states_the_floor() {
+             ["Attachment-read feature", "Structure", "Used for"],
+             ATTACHMENT_READS,
+         ),
++        (
++            ["Feedback-loop-dynamic feature", "Structure", "Used for"],
++            FEEDBACK_LOOP_DYNAMIC,
++        ),
++        (
++            ["Local-read feature", "Structure", "Used for"],
++            DYNAMIC_RENDERING_LOCAL_READ,
++        ),
+         (["Step-rate feature", "Structure", "Used for"], STEP_RATES),
+         (["Min-LOD feature", "Structure", "Used for"], MIN_LOD_CLAMPS),
+         (["Fill-mode feature", "Structure", "Used for"], FILL_MODES),
+@@ -2310,6 +2413,8 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+             mut robustness2,
+             mut portability,
+             mut feedback_loop,
++            mut feedback_loop_dynamic,
++            mut dynamic_rendering_local_read,
+             mut divisor,
+             mut border_swizzle,
+             mut linear_attachment,
+@@ -2349,6 +2454,12 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+         if capabilities.feedback_loop {
+             features = features.push_next(&mut feedback_loop);
+         }
++        if capabilities.feedback_loop_dynamic {
++            features = features.push_next(&mut feedback_loop_dynamic);
++        }
++        if capabilities.dynamic_rendering_local_read {
++            features = features.push_next(&mut dynamic_rendering_local_read);
++        }
+         if enabled(ash::khr::vertex_attribute_divisor::NAME)
+             || enabled(ash::ext::vertex_attribute_divisor::NAME)
+         {
+diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+index f3afb8bc8..b505f16e5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
++++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+@@ -5,7 +5,11 @@
+ //! while a visibility result's query counts, where a memory barrier after the same draw splits the
+ //! pass once.
+ 
+-use crate::render_encoder::{barrier_plan, BarrierPlan};
++use crate::render::{feedback_pipeline_flags, pipeline_dynamic_states};
++use crate::render_encoder::{
++    barrier_plan, feedback_aspect_mask, feedback_barrier_plan, BarrierPlan, FeedbackBarrierPlan,
++};
++use ash::vk;
+ 
+ #[test]
+ fn a_texture_barrier_never_splits_the_pass() {
+@@ -45,6 +49,87 @@ fn a_memory_barrier_splits_after_a_draw_that_wrote_memory_as_before() {
+     assert!(!plan.split && !plan.clear_shadows && !plan.owe, "no draw: nothing");
+ }
+ 
++#[test]
++fn dynamic_feedback_loop_omits_static_pipeline_flag_and_adds_dynamic_state() {
++    assert_eq!(
++        feedback_pipeline_flags(false, false).as_raw(),
++        vk::PipelineCreateFlags::empty().as_raw()
++    );
++    assert_eq!(
++        feedback_pipeline_flags(false, true).as_raw(),
++        vk::PipelineCreateFlags::empty().as_raw()
++    );
++    assert_eq!(
++        feedback_pipeline_flags(true, false).as_raw(),
++        vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT.as_raw()
++    );
++    assert_eq!(
++        feedback_pipeline_flags(true, true).as_raw(),
++        vk::PipelineCreateFlags::empty().as_raw(),
++        "dynamic feedback loop must omit the static flag"
++    );
++
++    for discard in [false, true] {
++        let without = pipeline_dynamic_states(discard, false);
++        assert!(
++            !without.contains(&vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT),
++            "discard={discard} without dynamic feedback loop"
++        );
++        assert_eq!(
++            without.contains(&vk::DynamicState::RASTERIZER_DISCARD_ENABLE),
++            discard
++        );
++
++        let with = pipeline_dynamic_states(discard, true);
++        assert!(
++            with.contains(&vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT),
++            "discard={discard} with dynamic feedback loop"
++        );
++        assert_eq!(
++            with.contains(&vk::DynamicState::RASTERIZER_DISCARD_ENABLE),
++            discard
++        );
++        assert_eq!(with.len(), without.len() + 1);
++    }
++
++    assert_eq!(
++        feedback_aspect_mask(false).as_raw(),
++        vk::ImageAspectFlags::empty().as_raw()
++    );
++    assert_eq!(
++        feedback_aspect_mask(true).as_raw(),
++        vk::ImageAspectFlags::COLOR.as_raw()
++    );
++}
++
++#[test]
++fn owed_feedback_barrier_stays_in_pass_with_local_read_when_no_storage_written() {
++    for reads in [false, true] {
++        for owed in [false, true] {
++            for cross_pixel in [false, true] {
++                for local_read in [false, true] {
++                    for wrote in [false, true] {
++                        let plan =
++                            feedback_barrier_plan(reads, owed, cross_pixel, local_read, wrote);
++                        let expected = if !reads || !owed {
++                            FeedbackBarrierPlan::None
++                        } else if local_read && !wrote && !cross_pixel {
++                            FeedbackBarrierPlan::InPass
++                        } else {
++                            FeedbackBarrierPlan::Split
++                        };
++                        assert_eq!(
++                            plan, expected,
++                            "reads={reads} owed={owed} cross_pixel={cross_pixel} \
++                             local_read={local_read} wrote={wrote}"
++                        );
++                    }
++                }
++            }
++        }
++    }
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::tests::command::on_device::each_device;

@@ -1,0 +1,26 @@
+[package]
+name = "oneios-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+libc.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# log-bundle's streamed zip: the bundle in ~64 KiB base64 chunks, one row each
+base64 = "0.22"
+# zip-ls's pattern
+regex = "1"
+oneios-common.workspace = true
+oneios-image.workspace = true
+oneios-prelink.workspace = true
+oneios-ioslog.workspace = true
+oneios-log.workspace = true
+oneios-phone.workspace = true
+oneios-package.workspace = true
+# `tweaks`: the root tweaks and the userland hook
+oneios-tweaks.workspace = true
+oneios-imagebuild.workspace = true

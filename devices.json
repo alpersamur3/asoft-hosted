@@ -1,0 +1,333 @@
+{
+  "devices": [
+    {
+      "devices": [
+        "e3q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S24 Ultra (SM-S928, SM8650)",
+      "models": [
+        "SM-S928"
+      ],
+      "name": "galaxy-s24-ultra",
+      "platforms": [
+        "pineapple"
+      ],
+      "socs": [
+        "SM8650"
+      ],
+      "takeover": true,
+      "tested": true
+    },
+    {
+      "devices": [
+        "pa3q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S25 Ultra (SM-S938, SM8750)",
+      "models": [
+        "SM-S938"
+      ],
+      "name": "galaxy-s25-ultra",
+      "note": "On the Galaxy S25 Ultra this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25-ultra host row; another fork reports sessions and a return in place on an SM-S938B, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25 Ultra here. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "sun"
+      ],
+      "socs": [
+        "SM8750"
+      ],
+      "takeover": true,
+      "tested": false
+    },
+    {
+      "devices": [
+        "pa1q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S25 (SM-S931, SM8750)",
+      "models": [
+        "SM-S931"
+      ],
+      "name": "galaxy-s25",
+      "note": "On the Galaxy S25 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25 host row (1080x2340@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25 here. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "sun"
+      ],
+      "socs": [
+        "SM8750"
+      ],
+      "takeover": true,
+      "tested": false
+    },
+    {
+      "devices": [
+        "pa2q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S25+ (SM-S936, SM8750)",
+      "models": [
+        "SM-S936"
+      ],
+      "name": "galaxy-s25-plus",
+      "note": "On the Galaxy S25+ this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25-plus host row (1440x3120@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25+ here. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "sun"
+      ],
+      "socs": [
+        "SM8750"
+      ],
+      "takeover": true,
+      "tested": false
+    },
+    {
+      "devices": [
+        "m3q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S26 Ultra (SM-S948, SM8850)",
+      "models": [
+        "SM-S948"
+      ],
+      "name": "galaxy-s26-ultra",
+      "note": "On the Galaxy S26 Ultra iOS ran only in another fork's root-only test, never through this switch; its watchdog hand-off and the return to One UI in place are not verified there. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "canoe"
+      ],
+      "socs": [
+        "SM8850"
+      ],
+      "takeover": true,
+      "tested": false
+    },
+    {
+      "devices": [
+        "m1q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S26 (SM-S942 / SM-S941 / SC-51G, SM8850)",
+      "models": [
+        "SM-S942",
+        "SM-S941",
+        "SC-51G",
+        "SCG36"
+      ],
+      "name": "galaxy-s26",
+      "note": "On the Galaxy S26 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s26 / galaxy-s26-exynos host row (1080x2340@120 fallback); another fork reports a session and a return in place on the SC-51G, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S26 here. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "canoe"
+      ],
+      "socs": [
+        "SM8850"
+      ],
+      "takeover": true,
+      "tested": false
+    },
+    {
+      "devices": [
+        "m1s"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S26 (SM-S942 / SM-S941, s5e9965)",
+      "models": [
+        "SM-S942",
+        "SM-S941"
+      ],
+      "name": "galaxy-s26-exynos",
+      "note": "On the Galaxy S26 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s26 / galaxy-s26-exynos host row (1080x2340@120 fallback); another fork reports a session and a return in place on the SC-51G, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S26 here. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "s5e9965",
+        "erd9965"
+      ],
+      "socs": [
+        "s5e9965"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "a56x"
+      ],
+      "images": [
+        "20F66"
+      ],
+      "label": "Galaxy A56 (SM-A566, Exynos 1580)",
+      "models": [
+        "SM-A566"
+      ],
+      "name": "galaxy-a56",
+      "note": "On the Galaxy A56 this app makes and starts iOS 16.5 (20F66), not iOS 27. iOS 16.5 reached the lock screen there only in another fork (Musicalista/OneiOS-A56), and touch did not work there; this app's A56 path has not run on an A56 yet. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "s5e8855"
+      ],
+      "socs": [
+        "s5e8855"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "a55x"
+      ],
+      "images": [
+        "20F66"
+      ],
+      "label": "Galaxy A55 (SM-A556, Exynos 1480)",
+      "models": [
+        "SM-A556"
+      ],
+      "name": "galaxy-a55",
+      "platforms": [
+        "s5e8845"
+      ],
+      "socs": [
+        "s5e8845"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "laurel_sprout"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Xiaomi Mi A3 (laurel_sprout, SM6125)",
+      "models": [
+        "Mi A3"
+      ],
+      "name": "xiaomi-mi-a3",
+      "platforms": [
+        "trinket"
+      ],
+      "socs": [
+        "SM6125",
+        "Trinket"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "b6q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy Z Flip6 (SM-F741, SM8650)",
+      "models": [
+        "SM-F741"
+      ],
+      "name": "galaxy-flip6",
+      "note": "Galaxy Z Flip6 is an experimental hosted profile (1080x2640@120 main-panel fallback). An iOS boot, main-panel touch and in-place return to One UI are not verified. The cover screen and takeover are not supported.",
+      "platforms": [
+        "pineapple"
+      ],
+      "socs": [
+        "SM8650"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "dm1q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S23 (SM-S911, SM8550)",
+      "models": [
+        "SM-S911"
+      ],
+      "name": "galaxy-s23",
+      "note": "On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550 — the S23+ and S23 Ultra have no OneiOS host row yet); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
+      "takeover": true,
+      "tested": false
+    },
+    {
+      "devices": [
+        "g0q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S22+ (SM-S906, SM8450)",
+      "models": [
+        "SM-S906"
+      ],
+      "name": "galaxy-s22-plus",
+      "note": "The Snapdragon Galaxy S22+ (SM-S906 / g0q / SM8450) has an experimental hosted-only profile. Boot and graphics are unverified on hardware; takeover is not supported.",
+      "platforms": [
+        "taro"
+      ],
+      "socs": [
+        "SM8450"
+      ],
+      "takeover": false,
+      "tested": false
+    }
+  ],
+  "images": [
+    {
+      "build": "24B156",
+      "download_bytes": 11718249424,
+      "kernel_build": "24B156",
+      "not_booted": false,
+      "profile": "runtime/lib/profiles/ios-27.2.1-iPhone18-2.toml",
+      "room_bytes": 38654705664,
+      "version": "27.2.1"
+    },
+    {
+      "build": "24A446",
+      "download_bytes": 11382548957,
+      "kernel_build": "24A446",
+      "not_booted": false,
+      "profile": "runtime/lib/profiles/ios-27.0.1-iPhone18-2.toml",
+      "room_bytes": 36507222016,
+      "version": "27.0.1"
+    },
+    {
+      "build": "20F66",
+      "download_bytes": 5825842914,
+      "kernel_build": "24A446",
+      "not_booted": true,
+      "profile": "runtime/lib/profiles/ios-16.5-a56.toml",
+      "room_bytes": 25769803776,
+      "version": "16.5"
+    }
+  ]
+}

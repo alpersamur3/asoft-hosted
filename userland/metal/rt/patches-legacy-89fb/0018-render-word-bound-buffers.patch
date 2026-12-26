@@ -1,0 +1,362 @@
+# Support 4-byte-aligned buffer offsets below declared 8/16-byte alignment on render
+# pipelines via on-demand word_bound_buffers variants (matching compute pipelines).
+# Live iOS 27.2.1 backboardd binds buffer index 9 at 4-byte-aligned offsets (stride 176)
+# which plain Metal runs; refusing them dropped 62 backboardd command buffers in 2 minutes.
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index f485d8e0f..723bd569f 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -114,6 +114,9 @@ pub struct RenderPipelineState {
+ pub(crate) struct RenderInner {
+     /// What the state's content compiles to, shared with every state of that content.
+     pub(crate) compiled: Arc<RenderCompiled>,
++    /// On-demand word-bound buffer variants keyed by `[vertex_slots, fragment_slots]` bitmasks,
++    /// kept alive on the state for every command buffer that draws through them.
++    variants: Mutex<Vec<([u32; 2], Arc<RenderCompiled>)>>,
+     /// The samplers the state numbers and the indices the consumer gave them.
+     pub(crate) numbered: Numbered,
+     /// The descriptor the state was made of, whose functions keep their library: the content of
+@@ -122,6 +125,87 @@ pub(crate) struct RenderInner {
+     descriptor: RenderPipelineDescriptor,
+ }
+ 
++impl RenderInner {
++    /// The word-bound variant of this render pipeline for `[vertex_slots, fragment_slots]` whose
++    /// buffers are bound at a multiple of 4 below their declared argument alignment (matching
++    /// compute's `LoweringInputs::word_bound_buffers`), cached on the state and in `core.kernels`.
++    pub(crate) fn word_bound_variant(
++        &self,
++        words: [u32; 2],
++    ) -> Result<Option<Arc<RenderCompiled>>, Error> {
++        if words == [0, 0] {
++            return Ok(None);
++        }
++        if (words[VERTEX] != 0 && !matches!(self.descriptor.vertex, StageSource::Function(_)))
++            || (words[FRAGMENT] != 0
++                && !matches!(self.descriptor.fragment, Some(StageSource::Function(_))))
++        {
++            return Ok(None);
++        }
++        if let Some((_, existing)) = lock(&self.variants).iter().find(|&&(w, _)| w == words) {
++            return Ok(Some(Arc::clone(existing)));
++        }
++        let core = &self.compiled.core;
++        let key = KernelKey {
++            pipeline: core
++                .translator
++                .queried_render_descriptor_key(&self.descriptor),
++            required: None,
++            srgb: 0,
++            words: words[VERTEX],
++            storage_sint: u128::from(words[FRAGMENT]),
++            storage_uint: 0,
++        };
++        let compiled = match core.kernels.find_render(&key) {
++            Some(compiled) => compiled,
++            None => {
++                let budget = Budget::standard();
++                let entries = &core.entries;
++                let mut keys = translating(core, || {
++                    core.translator.render_variant_key(
++                        &self.descriptor,
++                        &VariantKey::new(),
++                        &budget,
++                        entries,
++                    )
++                })
++                .map_err(Error::translation)?;
++                if let Some(inputs) = keys.vertex_inputs.as_mut() {
++                    inputs.word_bound_buffers = (0..crate::encoder::BUFFER_SLOTS)
++                        .filter(|&index| words[VERTEX] >> index & 1 == 1)
++                        .map(|index| SlotRef {
++                            stage: Stage::Vertex,
++                            class: SlotClass::Buffer,
++                            index,
++                        })
++                        .collect();
++                }
++                if let Some(inputs) = keys.fragment_inputs.as_mut() {
++                    inputs.word_bound_buffers = (0..crate::encoder::BUFFER_SLOTS)
++                        .filter(|&index| words[FRAGMENT] >> index & 1 == 1)
++                        .map(|index| SlotRef {
++                            stage: Stage::Fragment,
++                            class: SlotClass::Buffer,
++                            index,
++                        })
++                        .collect();
++                }
++                let (lowered, _) = lower_stages(core, &self.descriptor, &keys, &budget, entries)?;
++                core.note_entries();
++                let compiled = RenderCompiled::of(core, &lowered, &budget)?;
++                core.kernels
++                    .keep_render(key, Arc::new(compiled), &core.counters)
++            }
++        };
++        let mut variants = lock(&self.variants);
++        if let Some((_, existing)) = variants.iter().find(|&&(w, _)| w == words) {
++            return Ok(Some(Arc::clone(existing)));
++        }
++        variants.push((words, Arc::clone(&compiled)));
++        Ok(Some(compiled))
++    }
++}
++
+ /// The vertex function's index in a draw's tables, and the fragment function's.
+ pub(crate) const VERTEX: usize = 0;
+ pub(crate) const FRAGMENT: usize = 1;
+@@ -591,6 +675,7 @@ impl crate::Device {
+         Ok(RenderPipelineState {
+             inner: Arc::new(RenderInner {
+                 compiled,
++                variants: Mutex::new(Vec::new()),
+                 numbered,
+                 descriptor: descriptor.clone(),
+             }),
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 82abbdae3..6ecf316ae 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -107,7 +107,9 @@ use crate::pass::{
+ };
+ use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
+ use crate::record::{memory_barrier, Reach};
+-use crate::render::{DrawPlace, Draws, Raster, RenderPipelineState, FRAGMENT, VERTEX};
++use crate::render::{
++    DrawPlace, Draws, Raster, RenderCompiled, RenderPipelineState, FRAGMENT, VERTEX,
++};
+ use crate::ring::{Placed, CHUNK};
+ use crate::sampler::SamplerState;
+ use crate::shadow::{self, Area, Held};
+@@ -282,6 +284,9 @@ struct Facts {
+     /// The draw's push carries a storage texture's level count or first level element
+     /// ([`FieldValue::TextureLevels`], [`FieldValue::TextureLevelBase`]).
+     levels: bool,
++    /// Word-bound variant of the bound render pipeline when a buffer argument is bound at a
++    /// multiple of 4 below its declared 8/16-byte alignment (`LoweringInputs::word_bound_buffers`).
++    variant: Option<Arc<RenderCompiled>>,
+ }
+ 
+ impl Facts {
+@@ -952,6 +957,7 @@ impl RenderCommandEncoder {
+     /// bytes again.
+     fn changed(&mut self) {
+         self.facts.held = false;
++        self.facts.variant = None;
+         self.push_filled = false;
+     }
+ 
+@@ -2524,15 +2530,22 @@ impl RenderCommandEncoder {
+             // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
+             // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
+             // their own slots, so the encoder's bindings are neither read nor checked for it, and
+-            // the next draw checks them.
++            // the next draw checks them. A buffer bound at a multiple of 4 below an 8/16-byte
++            // alignment takes a word-bound render variant (matching compute's `word_bound_buffers`).
+             let executes = matches!(call, Call::Commands { .. });
+             let (mut nil, mut zero, mut whole) = (0, 0, 0);
++            let mut words = [0u32; 2];
+             for &(_, table, value) in &draws.fields {
+                 match value {
+                     FieldValue::BufferAddress { slot, mask } => {
+                         match self.tables[table].buffers.get(slot as usize) {
+                             Some(Bound::Buffer { buffer, offset }) if !executes => {
+-                                check_alignment(slot, mask, buffer, *offset)?
++                                let at = buffer.gpu_address().wrapping_add(*offset);
++                                if mask > 3 && at & mask != 0 && at & 3 == 0 {
++                                    words[table] |= 1 << slot;
++                                } else {
++                                    check_alignment(slot, mask, buffer, *offset)?;
++                                }
+                             }
+                             Some(Bound::Buffer { .. } | Bound::Bytes(..)) => {}
+                             Some(Bound::Empty) | None => nil = self.core.ring.nil(&self.core)?,
+@@ -2543,9 +2556,41 @@ impl RenderCommandEncoder {
+                     _ => {}
+                 }
+             }
++            self.facts.variant = if words != [0, 0] {
++                match state.inner.word_bound_variant(words)? {
++                    Some(variant) => {
++                        for &(_, table, value) in &variant.draws.fields {
++                            if let FieldValue::BufferAddress { slot, mask } = value {
++                                if let Some(Bound::Buffer { buffer, offset }) =
++                                    self.tables[table].buffers.get(slot as usize)
++                                {
++                                    check_alignment(slot, mask, buffer, *offset)?;
++                                }
++                            }
++                        }
++                        Some(variant)
++                    }
++                    None => {
++                        for &(_, table, value) in &draws.fields {
++                            if let FieldValue::BufferAddress { slot, mask } = value {
++                                if let Some(Bound::Buffer { buffer, offset }) =
++                                    self.tables[table].buffers.get(slot as usize)
++                                {
++                                    check_alignment(slot, mask, buffer, *offset)?;
++                                }
++                            }
++                        }
++                        None
++                    }
++                }
++            } else {
++                None
++            };
+             self.facts.nil = (nil, zero, whole);
+             self.facts.held = !executes;
+         }
++        let compiled = self.facts.variant.as_deref().unwrap_or(&state.inner.compiled);
++        let draws = &compiled.draws;
+         let count = match call {
+             Call::Direct { vertex_count, .. } => Some(vertex_count),
+             Call::Indexed { index_count, .. } => Some(index_count),
+@@ -2655,8 +2700,13 @@ impl RenderCommandEncoder {
+         // the moves are made, so a draw tests it alone.
+         let unslotted = self.declared.held
+             && (commands
+-                || (self.pipeline.as_ref())
+-                    .is_some_and(|state| state.inner.compiled.draws.reads_unbound));
++                || self.facts.variant.as_deref().map_or_else(
++                    || {
++                        (self.pipeline.as_ref())
++                            .is_some_and(|state| state.inner.compiled.draws.reads_unbound)
++                    },
++                    |v| v.draws.reads_unbound,
++                ));
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         if unslotted {
+@@ -2675,6 +2725,12 @@ impl RenderCommandEncoder {
+         let (bind, first) = building.bind_graphics(pipeline);
+         if !self.push_filled || commands {
+             if let Some(state) = &self.pipeline {
++                let draws = &self
++                    .facts
++                    .variant
++                    .as_deref()
++                    .unwrap_or(&state.inner.compiled)
++                    .draws;
+                 let factors = (self.factors.as_ref()).map_or(0, |(buffer, offset)| {
+                     buffer.gpu_address().wrapping_add(*offset)
+                 });
+@@ -2683,7 +2739,8 @@ impl RenderCommandEncoder {
+                     (&self.tables, self.facts.nil, factors),
+                     [self.alpha_test, self.viewport_count as u32],
+                     (&self.moved, &self.shadow_slots, &self.pass),
+-                    state,
++                    draws,
++                    &state.inner.numbered.ids,
+                 );
+                 // An execution's commands bind their own slots, which go unchecked, and read their
+                 // range where it lies.
+@@ -2697,12 +2754,11 @@ impl RenderCommandEncoder {
+                     let range = range.map_or(self.facts.nil.2, |(buffer, offset)| {
+                         BufferObject::gpu_address(buffer).wrapping_add(offset)
+                     });
+-                    let draws = &state.inner.compiled.draws;
+                     let places = (&mut self.push, &mut self.blocks);
+                     commands_push(places, draws, (buffer, first), range);
+                 }
+                 // Each spilled function's block into the ring, and its address into the range.
+-                let made = &state.inner.compiled.draws.blocks;
++                let made = &draws.blocks;
+                 for (block, made) in self.blocks.iter().zip(made) {
+                     if let Some((_, at)) = *made {
+                         let address = building.write_ring(block)?;
+@@ -3300,7 +3356,12 @@ impl RenderCommandEncoder {
+         let Some(state) = &self.pipeline else {
+             return Err(Error::Refused(Refusal::NoPipeline));
+         };
+-        let draws = &state.inner.compiled.draws;
++        let draws = &self
++            .facts
++            .variant
++            .as_deref()
++            .unwrap_or(&state.inner.compiled)
++            .draws;
+         let tables = &self.tables;
+         let factors = (self.factors.as_ref())
+             .filter(|_| draws.patches)
+@@ -3365,7 +3426,12 @@ impl RenderCommandEncoder {
+         let Some(state) = &self.pipeline else {
+             return Ok(());
+         };
+-        let draws = &state.inner.compiled.draws;
++        let draws = &self
++            .facts
++            .variant
++            .as_deref()
++            .unwrap_or(&state.inner.compiled)
++            .draws;
+         let tables = &self.tables;
+         let bound = (draws.buffers.iter()).map(|&(table, slot, access)| {
+             (
+@@ -3447,7 +3513,12 @@ impl RenderCommandEncoder {
+         let Some(state) = &self.pipeline else {
+             return false;
+         };
+-        let draws = &state.inner.compiled.draws;
++        let draws = &self
++            .facts
++            .variant
++            .as_deref()
++            .unwrap_or(&state.inner.compiled)
++            .draws;
+         let tables = &self.tables;
+         let managed = |buffer: &Arc<BufferInner>| buffer.managed_overs().is_some();
+         let factors = (self.factors.as_ref())
+@@ -3468,7 +3539,12 @@ impl RenderCommandEncoder {
+         let Some(state) = &self.pipeline else {
+             return;
+         };
+-        let draws = &state.inner.compiled.draws;
++        let draws = &self
++            .facts
++            .variant
++            .as_deref()
++            .unwrap_or(&state.inner.compiled)
++            .draws;
+         (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends")
+             .overs_after(
+@@ -3836,10 +3912,9 @@ fn fill_push(
+     (tables, (nil, zero, whole), factors): (&[Tables; 2], (u64, u64, u64), u64),
+     [alpha_test, viewports]: [u32; 2],
+     (moved, shadow_slots, pass): (&[Moved], &[(usize, u32)], &Pass),
+-    state: &RenderPipelineState,
++    draws: &Draws,
++    ids: &[u32],
+ ) {
+-    let draws = &state.inner.compiled.draws;
+-    let ids = &state.inner.numbered.ids;
+     push.clear();
+     push.resize(draws.push_len.next_multiple_of(4) as usize, 0);
+     for (block, made) in blocks.iter_mut().zip(&draws.blocks) {
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index 406179311..7db1fcc02 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -2653,7 +2653,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+             draw(encoder.set_render_pipeline_state(&state));
+-            for (positions_at, colors_at, index, alignment) in [(20, 16, 0, 8), (16, 24, 1, 16)] {
++            for (positions_at, colors_at, index, alignment) in [(18, 16, 0, 8), (16, 22, 1, 16)] {
+                 draw(encoder.set_vertex_buffer(Some(&positions), positions_at, 0));
+                 draw(encoder.set_vertex_buffer(Some(&colors), colors_at, 1));
+                 let at = [positions_at, colors_at][index as usize];
+@@ -2670,6 +2670,12 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                     other => panic!("{name}: buffer {index} bound at {at}: {other:?}"),
+                 }
+             }
++            // Multiples of 4 below the declared 8/16-byte alignment succeed via the word-bound
++            // render variant, matching plain Metal and compute's word_bound_buffers.
++            draw(encoder.set_vertex_buffer(Some(&positions), 20, 0));
++            draw(encoder.set_vertex_buffer(Some(&colors), 24, 1));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            draw(encoder.set_vertex_buffer(Some(&positions), 16, 0));
+             draw(encoder.set_vertex_buffer(Some(&colors), 16, 1));
+             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+             encoder.end_encoding();

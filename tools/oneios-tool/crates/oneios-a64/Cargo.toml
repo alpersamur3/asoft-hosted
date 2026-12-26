@@ -1,0 +1,15 @@
+[package]
+name = "oneios-a64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# `oneios-tool a64`: ARM64 arm64e (PAC / LSE / RCpc / FP16 / DIT) -> arm64 (ARMv8.0) binary & dyld-shared-cache
+# census, lowering, verification, preflight, and QEMU self-test for non-PAC Project Treble targets.
+# Ported from akshaynexus/iOSPlus10 (branch `laurel-sprout`, MIT license).
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+rayon.workspace = true
+sha2.workspace = true

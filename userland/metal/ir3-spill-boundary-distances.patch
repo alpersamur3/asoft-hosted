@@ -1,0 +1,143 @@
+Turnip/ir3: next-use distances only for the values that are live across a block boundary.
+
+ir3_spill keeps a distance for every value at the start and the end of every block, and copies both arrays on each pass of
+compute_next_distance. A value whose uses are all in its own block has none there. QuartzCore's render function with a two-plane
+texture bound (the camera's preview; 1.3 MB of SPIR-V) took 951 MB to compile on the PC, 285 MB with this; without the planes 576
+and 217 MB. In the iPhone Duo guest (4 GiB) backboardd did not finish it in 90 s: the memory compressor thrashed and the screen
+stood still. The disassembly of both functions is the same before and after.
+
+diff --git a/src/freedreno/ir3/ir3_spill.c b/src/freedreno/ir3/ir3_spill.c
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -67,6 +67,7 @@
+ };
+ 
+ struct ra_spill_block_state {
++   /* Indexed by ra_spill_ctx::boundary_index, not by the name of the def. */
+    unsigned *next_use_end;
+    unsigned *next_use_start;
+ 
+@@ -125,6 +126,16 @@
+ 
+    struct ra_spill_block_state *blocks;
+ 
++   /* The defs that are live across a block boundary, and the index of each
++    * (~0 for every other def). Only these have a next-use distance at the
++    * start or the end of a block. A large shader has some ten thousand defs,
++    * nearly all of them local to a block: a distance for each in every block
++    * took hundreds of megabytes, touched on each iteration.
++    */
++   unsigned *boundary_defs;
++   unsigned *boundary_index;
++   unsigned boundary_count;
++
+    bool spilling;
+ 
+    bool merged_regs;
+@@ -202,8 +213,12 @@
+                             unsigned *tmp_next_use)
+ {
+    struct ra_spill_block_state *state = &ctx->blocks[block->index];
+-   memcpy(tmp_next_use, state->next_use_end,
+-          ctx->live->definitions_count * sizeof(*tmp_next_use));
++
++   /* A def that isn't live across a block boundary is UINT_MAX here: its
++    * destination, which is in the block of its uses, has reset it.
++    */
++   for (unsigned j = 0; j < ctx->boundary_count; j++)
++      tmp_next_use[ctx->boundary_defs[j]] = state->next_use_end[j];
+ 
+    unsigned cycle = state->cycles;
+    foreach_instr_rev (instr, &block->instr_list) {
+@@ -238,8 +253,8 @@
+       }
+    }
+ 
+-   memcpy(state->next_use_start, tmp_next_use,
+-          ctx->live->definitions_count * sizeof(*tmp_next_use));
++   for (unsigned j = 0; j < ctx->boundary_count; j++)
++      state->next_use_start[j] = tmp_next_use[ctx->boundary_defs[j]];
+ 
+    bool progress = false;
+    for (unsigned i = 0; i < block->predecessors_count; i++) {
+@@ -254,7 +269,7 @@
+       bool loop_exit = pred->loop_depth < block->loop_depth;
+       unsigned block_distance = pred_state->cycles + (loop_exit ? 100000 : 0);
+ 
+-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
++      for (unsigned j = 0; j < ctx->boundary_count; j++) {
+          if (state->next_use_start[j] < UINT_MAX &&
+              state->next_use_start[j] + block_distance <
+              pred_state->next_use_end[j]) {
+@@ -269,7 +284,8 @@
+             break;
+          if (!phi->srcs[i]->def)
+             continue;
+-         unsigned src = phi->srcs[i]->def->name;
++         unsigned src = ctx->boundary_index[phi->srcs[i]->def->name];
++         assert(src != ~0u);
+          if (phi->dsts[0]->next_use < UINT_MAX &&
+              phi->dsts[0]->next_use + block_distance <
+              pred_state->next_use_end[src]) {
+@@ -286,13 +302,34 @@
+ static void
+ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
+ {
++   unsigned definitions_count = ctx->live->definitions_count;
++   unsigned words = BITSET_WORDS(definitions_count);
++   BITSET_WORD *boundary = BITSET_RZALLOC(ctx, definitions_count);
++
++   for (unsigned i = 0; i < ctx->live->block_count; i++) {
++      for (unsigned j = 0; j < words; j++)
++         boundary[j] |= ctx->live->live_in[i][j] | ctx->live->live_out[i][j];
++   }
++
++   ctx->boundary_defs = ralloc_array(ctx, unsigned, definitions_count);
++   ctx->boundary_index = ralloc_array(ctx, unsigned, definitions_count);
++   ctx->boundary_count = 0;
++   for (unsigned j = 0; j < definitions_count; j++) {
++      ctx->boundary_index[j] = ~0u;
++      if (BITSET_TEST(boundary, j)) {
++         ctx->boundary_index[j] = ctx->boundary_count;
++         ctx->boundary_defs[ctx->boundary_count++] = j;
++      }
++   }
++   ralloc_free(boundary);
++
+    for (unsigned i = 0; i < ctx->live->block_count; i++) {
+       ctx->blocks[i].next_use_start =
+-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++         ralloc_array(ctx, unsigned, ctx->boundary_count);
+       ctx->blocks[i].next_use_end =
+-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++         ralloc_array(ctx, unsigned, ctx->boundary_count);
+ 
+-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
++      for (unsigned j = 0; j < ctx->boundary_count; j++) {
+          ctx->blocks[i].next_use_start[j] = UINT_MAX;
+          ctx->blocks[i].next_use_end[j] = UINT_MAX;
+       }
+@@ -309,8 +346,9 @@
+       }
+    }
+ 
+-   unsigned *tmp_next_use =
+-      ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++   unsigned *tmp_next_use = ralloc_array(ctx, unsigned, definitions_count);
++   for (unsigned j = 0; j < definitions_count; j++)
++      tmp_next_use[j] = UINT_MAX;
+ 
+    bool progress = true;
+    while (progress) {
+@@ -1345,8 +1383,10 @@
+    struct ra_spill_interval *interval = ctx->intervals[def->name];
+    ra_spill_interval_init(interval, def);
+    if (ctx->spilling) {
++      unsigned index = ctx->boundary_index[def->name];
+       interval->next_use_distance =
+-         ctx->blocks[block->index].next_use_start[def->name];
++         index == ~0u ? UINT_MAX
++                      : ctx->blocks[block->index].next_use_start[index];
+    }
+ 
+    ra_spill_ctx_insert(ctx, interval);

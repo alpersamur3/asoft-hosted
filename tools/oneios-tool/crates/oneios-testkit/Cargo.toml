@@ -1,0 +1,26 @@
+[package]
+name = "oneios-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The helpers of the comparison scripts under tools/oneios-tool/tests (`oneios-tool debug NAME`). They were Python
+# scripts beside those tests until 2026-11-13; CLAUDE.md's rule is no new Python.
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+memmap2.workspace = true
+serde_json.workspace = true
+# Python's random.Random (MT19937): the sample of ksym-compare and the streams of mkstream are the ones the Python
+# helpers drew.
+rand_mt = "5"
+# fixture kdk-pkg: the xar table of contents (zlib) and a pbzx chunk (xz), as kdk-headers reads them.
+flate2 = "1"
+lzma-rs = "0.3"
+# mkapk: the zip's CRC-32; ioslog-filters: the reference CSV, the --grep rule and the rows' SHA-256; sym-cases: the log lines.
+crc32fast = "1"
+csv = "1"
+regex = "1"
+sha2.workspace = true
+# holes: SEEK_DATA and SEEK_HOLE
+libc.workspace = true

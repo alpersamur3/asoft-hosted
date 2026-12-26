@@ -1,0 +1,27 @@
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -1963,8 +1963,23 @@
+ 		lowLatencyAudioNotifierDict->setObject(lowLatencyAudioNotifyTimestampSym.get(), lowLatencyAudioNotifyTimestampVal.get());
+ 	}
+ 
+ 	OSSharedPtr<const OSSymbol> ucClassName = OSSymbol::withCStringNoCopy("RootDomainUserClient");
+ 	setProperty(gIOUserClientClassKey, const_cast<OSObject *>(static_cast<const OSObject *>(ucClassName.get())));
++
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0120): the root domain's user client carried no sandbox grant, so its opens fell to the
++	 * sandbox's verdict (0033's native_sandbox_grant returns false without the property). The phone's boot of
++	 * 2026-12-04 (out/session-logs/2026-12-04-owner-new) refused the power-notification open of Safari's
++	 * processes: "IOUC RootDomainUserClient failed MACF in process pid 803, MobileSafari" and twice "pid 823,
++	 * com.apple.Safari" -- IORegisterForSystemPower never succeeded for the browser, which then misses the
++	 * power and thermal notices the rest of the system sees. The grant names the processes that legitimately
++	 * open this service: the render server and home screen (whose profiles admit them anyway: with the grant
++	 * their opens skip the sandbox hop), and the browser family the profiles refused here (a name holds 16
++	 * characters, the exact match of native_sandbox_grant). Every other process keeps the sandbox's verdict.
++	 */
++	setProperty("NativeSandboxGrantProcess", "backboardd,SpringBoard,MobileSafari,com.apple.Safari");
++#endif
+ 
+ 	// IOBacklightDisplay can take a long time to load at boot, or it may
+ 	// not load at all if you're booting with clamshell closed. We publish

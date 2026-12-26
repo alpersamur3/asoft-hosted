@@ -1,0 +1,82 @@
+# Host profile for OneiOS on the Galaxy S22+ (SM-S906*, Qualcomm SM8450 / Snapdragon 8 Gen 1).
+# Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
+# comes from its row in runtime/bridges/hw/host_device.rs (galaxy-s22-plus, the source of truth).
+#
+# Only the Snapdragon S22+ passes the model/codename/SoC check. Exynos variants are not covered.
+#
+# Marks as in docs/s25.md and docs/s23.md: [F] read on a phone or in a source, [I] inferred, [U] unknown until one runs.
+
+[host]
+name = "galaxy-s22-plus"
+label = "Galaxy S22+ (SM-S906, SM8450)"
+models = ["SM-S906"]                 # Model prefix; codename and SoC must also match
+devices = ["g0q"]                    # [F] codename from /proc/device-tree/model
+socs = ["SM8450"]                    # [F] Snapdragon 8 Gen 1
+platforms = ["taro"]                 # [F] board platform (ro.product.board / ro.board.platform)
+takeover = false                     # Hosted only; takeover is not enabled
+form = "bar"
+firmware = "S906U1UEU8GYJ1"        # [F] extracted from device
+kernel = "5.10.236-android12"        # [F] kernel version from device (non-GKI 5.10, /dev/udmabuf NOT expected -> 2D or SVM fallback)
+
+[cpu]
+# [F] SM8450 (Snapdragon 8 Gen 1) from live device:
+#   1x Cortex-X2   (MIDR 0x412FD480, rev 0)
+#   3x Cortex-A710 (MIDR 0x412FD470, rev 0)
+#   4x Cortex-A510 (MIDR 0x410FD462, rev 2)
+# All Arm implementer 0x41 (not Oryon): the bridges' topology rule makes the low-capacity A510 cluster E and the rest P.
+# ARMv9 (hardware PAC, LSE, RCpc, BF16, I8MM): `non-pac-emu` stays off. No per-device cpufreq class mask (normal big.LITTLE).
+topology = "x2-1 + a710-3 + a510-4"
+nvcpu_default = 8
+isa = "armv9.0"
+pac = true
+lse = true
+rcpc = true
+
+[memory]
+# [F] device extraction: 7394164 kB total (~7.39 GB), CMA 454656 kB (~454 MB).
+# iOS's RAM is never swapped (docs/booter.md); the S22+ has no per-device ram-* defaults yet — the built-in fit is used until a session measures it ([U]).
+mem_total_gb = 7.4
+usable_gb = 6.0
+swap_gb = 0
+
+[gpu]
+# [F] Adreno 730v2 (gen7-0-1), older generation than S23's 740 (gen7-0-2) and S24U's 750 (gen7-2-x).
+# Kernel 5.10 lacks /dev/udmabuf -> drm2kgsl path NOT available; gpu=auto falls back to 2D or KGSL-SVM if implemented.
+chip_name = "Adreno 730v2"
+kgsl_device = "/dev/kgsl-3d0"
+dri_device = "/dev/dri/card0+renderD128"
+backend = "auto"
+udmabuf = "[F] kernel 5.10 non-GKI: /dev/udmabuf absent; KGSL-SVM fallback if implemented, else 2D"
+
+[panel]
+# [F] Samsung S6E3FAC / AMB655AY01 FHD+ 2340x1080 @ 120 Hz.
+# Modes: 10, 24, 30, 48, 60, 96, 120 Hz. Rounded corners 101 px at 450 dpi (~102 px at @3x).
+native_resolution = "1080x2340"
+refresh_hz = 120
+fallback = "1080x2340@120"
+modes_hz = "120/96/60/48/30/24/10"
+corner_radius = 101
+
+[input]
+# [U] Samsung S22+ touch/pen and side key evdev names not yet measured on an S22+ with OneiOS.
+touch = "[U] sec_touchscreen (unverified)"
+side_keys = "[U] gpio-keys / pmic (never grab)"
+
+[peripherals]
+# [U] S22+ hardware bridge status until booted: wifi/bt (Broadcom BCM4389C1 + QTI libbluetooth_qti.so), audio (WCD938x), charger, vibrator, camera all unverified.
+wifi_bt = "[U] Broadcom BCM4389C1 + QTI libbluetooth_qti.so (unverified)"
+audio = "[U] WCD938x / SlimBus (unverified)"
+charger = "[U] (unverified)"
+vibrator = "[U] (unverified)"
+camera = "[U] (unverified)"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1
+
+[risk]
+# [F] from device extraction:
+panic_on_rcu_stall = true            # kernel.panic_on_rcu_stall=1 in cmdline
+softdog_soft_panic = true            # softdog.soft_panic=1 in cmdline
+watchdog_stop_on_reboot = false      # watchdog.stop_on_reboot=0
+note = "A guest XNU process that hogs a core without yielding can trigger these watchdogs and crash the host Linux kernel. Keep CPU scheduling and thermal tuning unmodified until validated on hardware."

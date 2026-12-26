@@ -1,0 +1,193 @@
+# Preferences seeded into the Data volume before the first boot. Read by the root tweaks (`oneios-tool image tweaks`).
+#
+# [[pref]] user = "mobile" | "root" | "any"   (any: /private/var/preferences, the any-user domain)
+#          domain, group, source, and a [pref.values] table. "@BUILD@" is the root's build number.
+# Files are binary property lists; mobile's are 501:501 0600, root's and any-user's 0:0 0644
+# (ios-sweet sweet-root-tweaks.py merge_pref; UniXNU scripts/seed-data-skip-setup.py).
+# A group is applied unless turned off (--no-GROUP); "visuals" is off unless --lighter-visuals.
+#
+# Written to files before the guest has ever run, so cfprefsd reads them at its first start. On a guest
+# that has booted they must go through cfprefsd instead (vphone-cli Research/Guest/setup_assistant_skip.md).
+
+# ---- setup: boot to the lock screen, not Setup Assistant ---------------------------------------------------
+[[pref]]
+group = "setup"
+user = "mobile"
+domain = "com.apple.purplebuddy"
+source = "UniXNU scripts/seed-data-skip-setup.py and make-data-seed.py (from ios-sweet); vphone-cli setup_assistant_skip.md: SetupDone, SetupFinishedAllSteps and SetupVersion 11 alone give the home screen on 27.0"
+[pref.values]
+SetupDone = true
+SetupFinishedAllSteps = true
+SetupVersion = 11
+daemonizeNeedsToRun = false
+
+[[pref]]
+group = "setup"
+user = "mobile"
+domain = "com.apple.purplebuddy.notbackedup"
+source = "UniXNU seed-data-skip-setup.py: no mini Setup flows. The iPhone has two more than the iPad (SIM, Face ID); they are run by the same flags [I]"
+[pref.values]
+ShouldRunDiagnosticsMiniBuddy = false
+ShouldRunHSA2MiniBuddy = false
+ShouldRunKeychainSyncMiniBuddy = false
+ShouldRunMesaMiniBuddy = false
+ShouldRunPaymentMiniBuddy = false
+ShouldRunStandardMiniBuddy = false
+SilentICDPUpgrade = false
+
+[[pref]]
+group = "setup"
+user = "mobile"
+domain = "com.apple.managedconfiguration.notbackedup"
+source = "UniXNU seed-data-skip-setup.py"
+[pref.values]
+LockdownActivationIndicatesCloudConfigurationAvailable = false
+
+# ---- migration: no data migration at every boot ------------------------------------------------------------
+[[pref]]
+group = "migration"
+user = "mobile"
+domain = "com.apple.migration"
+source = "UniXNU seed-data-skip-setup.py (LastSystemVersion must equal the build or the system migrates at the first boot); iOSPlus10 ios26-root-spec.py adds DMLastMigrationResults, which is what DataMigrator itself records on 27.0 (setup_assistant_skip.md)"
+[pref.values]
+LastSystemVersion = "@BUILD@"
+DMUserDataDisposition = { SyntheticDidUpgrade = false, buildVersion = "@BUILD@" }
+DMLastMigrationResults = { buildVersion = "@BUILD@", success = true }
+
+# ---- watchdogs: slow first launches are not killed ---------------------------------------------------------
+[[pref]]
+group = "watchdogs"
+user = "mobile"
+domain = "com.apple.springboard"
+source = "BKNoWatchdogs, FBLaunchWatchdogExceptions, MCForceShowCloudConfigurationUI: UniXNU seed-data-skip-setup.py. FBLaunchWatchdogScale 4: vphone-android android/create/installer/src/prefs.rs (about a minute where iOS allows 15 s; iOSPlus10 uses 3, and found 20 lets one hung launch hold the foreground 400 s). Poster exceptions added 2026-11-28 (phone v0.1.44/v0.1.46 ioslog: CollectionsPoster scene-create 10 s 0x8BADF00D)"
+[pref.values]
+BKNoWatchdogs = true
+FBLaunchWatchdogExceptions = { "com.apple.purplebuddy" = 100.0, "com.apple.WallpaperKit.CollectionsPoster" = 100.0, "com.apple.MercuryPoster" = 100.0, "com.apple.NanoUniverse.AegirProxyApp.AegirPoster" = 100.0, "com.apple.Posters.WeatherPosterApp.WeatherPoster" = 100.0 }
+MCForceShowCloudConfigurationUI = false
+FBLaunchWatchdogScale = 4.0
+
+[[pref]]
+group = "watchdogs"
+user = "mobile"
+domain = "com.apple.frontboard"
+source = "iOSPlus10 scripts/ios16/root-tweaks-extra.py: the scale in FrontBoard's own domain as well; BKNoWatchdogs and poster exceptions added 2026-11-28 so FrontBoard hosts outside SpringBoard (PosterBoard) do not enforce the unscaled 10 s scene-create watchdog on wallpaper poster extensions"
+[pref.values]
+BKNoWatchdogs = true
+FBLaunchWatchdogExceptions = { "com.apple.WallpaperKit.CollectionsPoster" = 100.0, "com.apple.MercuryPoster" = 100.0, "com.apple.NanoUniverse.AegirProxyApp.AegirPoster" = 100.0, "com.apple.Posters.WeatherPosterApp.WeatherPoster" = 100.0 }
+FBLaunchWatchdogScale = 4.0
+
+[[pref]]
+group = "watchdogs"
+user = "mobile"
+domain = "com.apple.PosterBoard"
+source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): SpringBoard logged 'Ignoring <FBProcessWatchdog: ...; name: scene-create; time: 10.0s> for reason: override default is set' because com.apple.springboard sets BKNoWatchdogs, whereas PosterBoard had no preference file and killed CollectionsPoster 5x with 0x8BADF00D after 10.00 s"
+[pref.values]
+BKNoWatchdogs = true
+FBLaunchWatchdogExceptions = { "com.apple.WallpaperKit.CollectionsPoster" = 100.0, "com.apple.MercuryPoster" = 100.0, "com.apple.NanoUniverse.AegirProxyApp.AegirPoster" = 100.0, "com.apple.Posters.WeatherPosterApp.WeatherPoster" = 100.0 }
+FBLaunchWatchdogScale = 4.0
+
+[[pref]]
+group = "watchdogs"
+user = "mobile"
+domain = ".GlobalPreferences"
+source = "24B156 FrontBoard: -[FBProcess _shouldWatchdogWithDeclineReason:] asks CFPreferencesGetAppBooleanValue(BKNoWatchdogs, kCFPreferencesCurrentApplication), whose search ends in the global domain. The com.apple.PosterBoard file alone did not reach it: issue #121's two S25 Ultra v0.1.64 first boots logged 65-76 0x8BADF00D scene-create kills of the poster extensions, CollectionsPoster (named in the exceptions) 7 times, with ReportCrashService after each (2026-12-08)"
+[pref.values]
+BKNoWatchdogs = true
+
+# ---- awake: the screen stays on while there may be no working input ---------------------------------------
+[[pref]]
+group = "awake"
+user = "mobile"
+domain = "com.apple.springboard"
+source = "SBDisableAutoDim, SBDontDimOrLockOnAC, SBDisableIdleSleep: UniXNU seed-data-skip-setup.py --no-auto-dim (a board without input turns its display off 30 s after SpringBoard starts and sleeps). SBMinimumLockscreenIdleTime: vphone-cli lock_screen_idle_timer.md, measured on 27.0 (the lock screen otherwise goes dark after 6 s whatever Auto-Lock says)"
+[pref.values]
+SBDisableAutoDim = true
+SBDontDimOrLockOnAC = true
+SBDisableIdleSleep = true
+SBMinimumLockscreenIdleTime = 2147483647
+
+# ---- coreanimation: plain framebuffers for a GPU that is not Apple's --------------------------------------
+[[pref]]
+group = "coreanimation"
+user = "mobile"
+domain = "com.apple.backboardd"
+source = "UniXNU scripts/make-data-seed.py: the three keys in root's and mobile's backboardd and .GlobalPreferences domains; iOSPlus10 root-add-metal-ios26.sh the same in backboardd"
+[pref.values]
+CAEnableDeepFramebuffer = false
+CAEnableFramebufferCompression = false
+CAEnableIOSurfaceCompression = false
+
+[[pref]]
+group = "coreanimation"
+user = "mobile"
+domain = ".GlobalPreferences"
+source = "UniXNU scripts/make-data-seed.py"
+[pref.values]
+CAEnableDeepFramebuffer = false
+CAEnableFramebufferCompression = false
+CAEnableIOSurfaceCompression = false
+
+[[pref]]
+group = "coreanimation"
+user = "root"
+domain = "com.apple.backboardd"
+source = "UniXNU scripts/make-data-seed.py"
+[pref.values]
+CAEnableDeepFramebuffer = false
+CAEnableFramebufferCompression = false
+CAEnableIOSurfaceCompression = false
+
+[[pref]]
+group = "coreanimation"
+user = "root"
+domain = ".GlobalPreferences"
+source = "UniXNU scripts/make-data-seed.py"
+[pref.values]
+CAEnableDeepFramebuffer = false
+CAEnableFramebufferCompression = false
+CAEnableIOSurfaceCompression = false
+
+[[pref]]
+group = "coreanimation"
+user = "any"
+domain = ".GlobalPreferences"
+source = "vphone-android prefs.rs: /private/var/preferences/.GlobalPreferences.plist is where vphone-cli puts the keys (backboardd 'consults neither com.apple.coreanimation nor the managed any-user file')"
+[pref.values]
+CAEnableDeepFramebuffer = false
+CAEnableFramebufferCompression = false
+CAEnableIOSurfaceCompression = false
+
+[[pref]]
+group = "coreanimation"
+user = "mobile"
+domain = "com.apple.coreanimation"
+source = "UniXNU-droidvm ipados27/scripts/build-droidvm-data-seed.py: on a device whose display pipe draws the camera and microphone indicators (Medina), every commit raised CASecureIndicatorLayerInvalidName and SpringBoard aborted. Found on the iPad J820; the iPhone has the same indicators [I]"
+[pref.values]
+CAEnableMedina = false
+
+[[pref]]
+group = "coreanimation"
+user = "root"
+domain = "com.apple.coreanimation"
+source = "UniXNU-droidvm build-droidvm-data-seed.py"
+[pref.values]
+CAEnableMedina = false
+
+# ---- dictation: the keyboard does not loop on dictation availability ----------------------------------------
+[[pref]]
+group = "dictation"
+user = "mobile"
+domain = "com.apple.assistant.support"
+source = "read in AssistantServices and UIKitCore of 24A446: -[AFDictationConnection forcedOfflineDictationIsAvailableForLanguage:synchronous:] caches the installed offline languages of this key (only an NSDictionary counts) and posts _availabilityChanged each time it fills the cache; with no value the cache stays nil, so the keyboard dock, which asks again on each UIKeyboardDictationAvailabilityDidChangeNotification, loops on the main thread of every app with a keyboard when there is no network (Spotlight 105%, Settings busy 389 s while typing, phone 2026-11-22). assistantd writes it on an iPhone; the daemon policy disables assistantd. Empty: no offline language installed. hosted 0083 writes the same for a Data store from an older seed"
+[pref.values]
+"Offline Dictation Status" = {}
+
+# ---- visuals: less to draw (off unless --lighter-visuals) --------------------------------------------------
+[[pref]]
+group = "visuals"
+user = "mobile"
+domain = "com.apple.Accessibility"
+source = "vphone-android prefs.rs Group::Visuals: Reduce Motion and Reduce Transparency. For CPU rendering before the Metal plugin runs; not checked on iOS 27"
+[pref.values]
+ReduceMotionEnabled = true
+EnhancedBackgroundContrastEnabled = true
