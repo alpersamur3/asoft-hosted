@@ -23,6 +23,11 @@ This repository is not a product and has no releases. The app carries what is bu
 | `kernel/build-record/` | the scripts each kit was linked with | nothing: a record |
 | `sapd/` | the App Store's signing service (OneiOS's Rust port of ipatool's SAP engine), the Unicorn patch, our changes to the hook libraries | the boot add-on |
 | `metal/` | the patches and the build script of the Metal plug-in's Turnip | the boot add-on |
+| `gpu-host/` | the GPU process of a phone without Adreno | the APK |
+| `nativemetal/` | our change to Droid-VM's NativeMetal | every system's Metal plug-in |
+
+**0.2.0** has more systems, each with its own kernel or plug-in. [SOURCES-0.2.0.md](SOURCES-0.2.0.md) names the branch each part was
+built from; the folders here are the 0.1.9.3 state, except `sapd/`, `gpu-host/` and `nativemetal/`.
 
 ## The engine
 

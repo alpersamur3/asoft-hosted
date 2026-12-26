@@ -1,0 +1,51 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index b21ef41..4aa5f3f 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2842,6 +2842,10 @@ static void writeDrawStats() {
+  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+ }
+ - (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
++// A pass begun with MTLStoreActionUnknown gets its stores here before endEncoding (AppleMetalGLRenderer, the OpenGL ES driver).
++- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {ENCODE([self check:nmb_render_set_color_store_action(self.handle,(uint64_t)a,(uint32_t)i) what:"setColorStoreAction"]);}
++- (void)setDepthStoreAction:(MTLStoreAction)a {ENCODE([self check:nmb_render_set_depth_store_action(self.handle,(uint64_t)a) what:"setDepthStoreAction"]);}
++- (void)setStencilStoreAction:(MTLStoreAction)a {ENCODE([self check:nmb_render_set_stencil_store_action(self.handle,(uint64_t)a) what:"setStencilStoreAction"]);}
+ - (void)setDepthClipMode:(MTLDepthClipMode)mode {
+  static std::atomic<bool> told{false};
+  if(mode!=MTLDepthClipModeClip && !told.exchange(true))NBLOG(@"native-metal: depth clamp requested; drawn with depth clipping");
+@@ -3032,6 +3036,11 @@ static void writeDrawStats() {
+  if(![self buffers:NB_OBJECTS(b) count:1])return;
+  ENCODE([self check:nmb_blit_fill_buffer(self.handle,[(NBBuffer *)b handle],r.location,r.location+r.length,v) what:"fillBuffer"]);
+ }
++// The same copy with blit options (SPI AppleMetalGLRenderer sends); a texture-to-texture copy has no option the runtime uses.
++- (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
++              toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO options:(MTLBlitOption)o {
++ (void)o;[self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:z toTexture:d destinationSlice:ds destinationLevel:dl destinationOrigin:dO];
++}
+ - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
+               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
+  if(![self textures:NB_OBJECTS(s,d) count:2])return;
+@@ -4540,6 +4549,9 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  return layout;
+ }
+ - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {(void)count;return [(id<MTLDevice>)self newCommandQueue];}
++// AppleMetalGLRenderer makes each OpenGL ES context's queue from a descriptor (isOpenGLQueue, maxCommandBufferCount); the runtime's
++// queue has no such limits, so it is the plain queue. Without it the selector answered nil and every EAGLContext init failed.
++- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)d {(void)d;return [(id<MTLDevice>)self newCommandQueue];}
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+  NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,nullptr);
+  if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index fc01785..ca5f99e 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -357,6 +357,9 @@ bool nmb_render_set_stencil_reference(NmbEncoder *, uint32_t front, uint32_t bac
+ bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]);
+ bool nmb_render_set_depth_bias(NmbEncoder *, float bias, float slope_scale, float clamp);
+ bool nmb_render_set_line_width(NmbEncoder *, float width);
++bool nmb_render_set_color_store_action(NmbEncoder *, uint64_t action, uint32_t index);
++bool nmb_render_set_depth_store_action(NmbEncoder *, uint64_t action);
++bool nmb_render_set_stencil_store_action(NmbEncoder *, uint64_t action);
+ bool nmb_render_set_visibility_mode(NmbEncoder *, uint64_t mode, uint64_t offset);
+ bool nmb_render_draw(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);
+ /* NULL indices: drawPrimitives:indirectBuffer:; otherwise the indexed indirect draw. */
