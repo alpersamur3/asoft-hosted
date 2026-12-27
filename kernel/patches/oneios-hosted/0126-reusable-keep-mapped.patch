@@ -1,0 +1,89 @@
+# Retain hosted pmap mappings for newly reusable pages (opt-in).
+# Adapted from DriftCore647/OneiOS-S25-Ultra 2c07baaf (fork patch 0118).
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -386,6 +386,17 @@
+ /* 0101: whether the new entry only adds access to the same page (no host unmap needed: a fill maps the rest) */
+ static bool hosted_upgrade_only(pmap_t pmap, pt_entry_t before, pt_entry_t after);
+ #define HOSTED_WHY(w) hosted_flush_why(HOSTED_WHY_##w)
++
++/* 0126: keep mappings installed when a page first becomes reusable (opt-in). */
++TUNABLE(uint32_t, hosted_reusable_keep, "oneios-reusable-keep", 0);
++static uint64_t hosted_reusable_kept;
++
++uint64_t hosted_pmap_reusable_kept(void);
++uint64_t
++hosted_pmap_reusable_kept(void)
++{
++	return os_atomic_load(&hosted_reusable_kept, relaxed);
++}
+ #else
+ #define HOSTED_WHY(w) do { } while (0)
+ #endif /* XNU_HOSTED */
+@@ -7561,6 +7572,21 @@
+ 		return;
+ 	}
+ 
++#if XNU_HOSTED
++	/* Keep the reusable attribute and ledger changes, but arm no new fast fault. */
++	if (hosted_reusable_keep == 1 && (options & PMAP_OPTIONS_SET_REUSABLE) &&
++	    !(options & PMAP_OPTIONS_CLEAR_REUSABLE) && pa_valid(pa)) {
++		/*
++		 * vm_object may have cleared vmp_dirty. Report this page modified
++		 * on disconnect so pageout saves later writes through the retained
++		 * mappings instead of discarding the page as clean.
++		 */
++		ppattr_pa_set_bits(pa, PP_ATTR_MODIFIED);
++		(void)arm_force_fast_fault_with_flush_range(pn, VM_PROT_ALL, options, flush_range);
++		os_atomic_inc(&hosted_reusable_kept, relaxed);
++		return;
++	}
++#endif /* XNU_HOSTED */
+ 	if (arm_force_fast_fault_with_flush_range(pn, allow_mode, options, flush_range)) {
+ 		ppattr_pa_clear_bits(pa, (pp_attr_t)bits);
+ 	}
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -14641,6 +14641,7 @@
+  * ample headroom (oneios-madv-reusable-skip=0 restores stock refmod unmap behavior).
+  */
+ TUNABLE(uint32_t, hosted_madv_reusable_skip, "oneios-madv-reusable-skip", 1);
++extern uint32_t hosted_reusable_keep;
+ static uint64_t hosted_madv_skipped_reusable, hosted_madv_skipped_free;
+ 
+ static bool
+@@ -15161,7 +15162,8 @@
+ 		return kr;
+ 	}
+ #if XNU_HOSTED
+-	if (hosted_madv_reusable_skip != 0 && end > start &&
++	/* 0126 needs the reusable ledger update; 0116 skips the whole request. */
++	if (hosted_reusable_keep != 1 && hosted_madv_reusable_skip != 0 && end > start &&
+ 	    hosted_madv_should_skip(ctx->vmlc_map, end - start, true)) {
+ 		vm_map_range_sh_unlock(ctx, &map);
+ 		vm_page_stats_reusable.reusable_pages_success++;
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1417,6 +1417,19 @@
+ 			madv_last[1] = madv_cur[1];
+ 		}
+ 		{
++			extern uint32_t hosted_reusable_keep;
++			extern uint64_t hosted_pmap_reusable_kept(void);
++			static uint64_t reusable_last;
++			if (hosted_reusable_keep == 1) {
++				const uint64_t total = hosted_pmap_reusable_kept();
++				if (total != reusable_last) {
++					printf("oneios-perf:   0126: reusable pages kept mapped %llu\n",
++					    total - reusable_last);
++					reusable_last = total;
++				}
++			}
++		}
++		{
+ 			/* 0114 (bsd/dev/arm/systemcalls.c): oneios-cpu-diag's window lines, with it on only (the gate first) */
+ 			extern uint32_t hosted_cpu_diag;
+ 			extern void hosted_cpu_diag_report(void);

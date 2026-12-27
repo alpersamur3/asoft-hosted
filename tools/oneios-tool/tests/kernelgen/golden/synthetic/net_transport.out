@@ -1,0 +1,88 @@
+// A made-up source for the edit list "net_transport": every anchor once, between lines of its own.
+// (before anchor 0)
+            if (broadcast || ours || (dst[0] & 1)) {   // OneiOS (build-oneios-net.py): multicast too
+// (before anchor 1)
+    const uint8_t *raw = (const uint8_t *)frame;
+    const unsigned max_len = (raw && length >= 14 && raw[12] == 0x88 && raw[13] == 0xb5) ? (DROIDVM_NET_BUFFER - DROIDVM_NET_HDR) : DROIDVM_NET_FRAME;
+    if (!droidvm_net.up || !raw || length == 0 || length > max_len) { droidvm_net_tx_drops++; return -1; }
+// (before anchor 2)
+extern void droidvm_net_if_input(const void *frame, unsigned length);
+extern void droidvm_net_if_flush(void);
+// (before anchor 3)
+    DROIDVM_NET_QUEUE = 256,         // descriptors per queue (<= xnuhost QSIZE 1024)
+    DROIDVM_NET_RING = 8192,         // 2 pages: desc 0..4096, avail 4096..5120, used 5120..8192
+    DROIDVM_NET_AVAIL = 4096,
+    DROIDVM_NET_USED = 5120,
+    DROIDVM_NET_REFILL_BATCH = 32,
+// (before anchor 4)
+    if (!droidvm_dma_alloc(&droidvm_net_dma, 2 * DROIDVM_NET_RING + 2 * data)) return false;
+    uint8_t *at = (uint8_t *)droidvm_net_dma.base;
+    droidvm_net_rx_ring = at;
+    droidvm_net_tx_ring = at + DROIDVM_NET_RING;
+    droidvm_net_rx_data = (uint8_t (*)[DROIDVM_NET_BUFFER])(at + 2 * DROIDVM_NET_RING);
+    droidvm_net_tx_data = (uint8_t (*)[DROIDVM_NET_BUFFER])(at + 2 * DROIDVM_NET_RING + data);
+// (before anchor 5)
+static uint8_t droidvm_net_rx_ring[DROIDVM_NET_RING] __attribute__((aligned(4096)));
+static uint8_t droidvm_net_tx_ring[DROIDVM_NET_RING] __attribute__((aligned(4096)));
+// (before anchor 6)
+    memset(page, 0, DROIDVM_NET_RING);
+    *(volatile uint16_t *)(page + DROIDVM_NET_AVAIL) = VIRTQ_AVAIL_F_NO_INTERRUPT;
+    uint64_t physical = net_pa(page);
+    net_barrier();
+    net_write32(0x38, DROIDVM_NET_QUEUE);
+    net_write64(0x80, physical);
+    net_write64(0x90, physical + DROIDVM_NET_AVAIL);
+    net_write64(0xa0, physical + DROIDVM_NET_USED);
+// (before anchor 7)
+    volatile uint16_t *available = (volatile uint16_t *)(droidvm_net_rx_ring + DROIDVM_NET_AVAIL);
+    for (uint16_t i = 0; i < DROIDVM_NET_QUEUE; ++i) {
+// (before anchor 8)
+    volatile uint16_t *tx_used = (volatile uint16_t *)(droidvm_net_tx_ring + DROIDVM_NET_USED);
+// (before anchor 9)
+    volatile uint16_t *available = (volatile uint16_t *)(droidvm_net_tx_ring + DROIDVM_NET_AVAIL);
+// (before anchor 10)
+    volatile uint16_t *available = (volatile uint16_t *)(droidvm_net_rx_ring + DROIDVM_NET_AVAIL);
+    volatile uint16_t *used = (volatile uint16_t *)(droidvm_net_rx_ring + DROIDVM_NET_USED);
+    const volatile uint32_t *ring = (const volatile uint32_t *)(droidvm_net_rx_ring + DROIDVM_NET_USED + 4);
+// (before anchor 11)
+            ++returned;
+            if (returned >= DROIDVM_NET_REFILL_BATCH) {
+                droidvm_net_if_flush();
+                net_barrier();
+                head = (uint16_t)(head + returned);
+                available[1] = head;
+                net_barrier();
+                net_write32(0x50, 0);
+                returned = 0;
+            }
+        }
+        ++droidvm_net.rx_used;
+    }
+    droidvm_net_if_flush();
+    if (returned) {
+        net_barrier();
+        available[1] = (uint16_t)(head + returned);
+        net_barrier();
+        net_write32(0x50, 0);
+        uint32_t interrupts = net_read32(0x60) & 3;
+        if (interrupts) net_write32(0x64, interrupts);
+    }
+// (before anchor 12)
+    *(volatile uint16_t *)(droidvm_net_rx_ring + DROIDVM_NET_AVAIL) = on ? 0 : VIRTQ_AVAIL_F_NO_INTERRUPT;
+// (before anchor 13)
+        const bool want = droidvm_net.interrupt && droidvm_net_irq;
+        if (on) net_rx_interrupts_on(on = false);
+        const uint64_t frames = droidvm_net_rx_packets;
+        net_rx_poll();
+        if (guarded && droidvm_net_rx_packets != frames) droidvm_net_irq_counts[3] = droidvm_net_irq_counts[3] + 1;
+        guarded = false;
+        if (!want) {
+            IOSleep(DROIDVM_NET_POLL_MS);
+            continue;
+        }
+        const uint64_t seen = __atomic_load_n(&droidvm_net_irq_counts[0], __ATOMIC_RELAXED);
+        net_rx_interrupts_on(on = true);
+        if (*(volatile uint16_t *)(droidvm_net_rx_ring + DROIDVM_NET_USED + 2) != droidvm_net.rx_used) continue;
+// (before anchor 14)
+        struct { int importance; } precedence = {.importance = 0};
+// (the end)

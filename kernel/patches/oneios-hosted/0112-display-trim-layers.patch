@@ -1,0 +1,103 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -6147,6 +6147,89 @@
+ }
+ #endif /* XNU_HOSTED */
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0112): trim a swap's disables of hardware layers the display does not have
++ * (oneios-display-trim-layers=1; off by default). NativeLegacyDisplay publishes IOMFBNumLayers MaxNumLayers 1 and
++ * scans out only layer 0, but QuartzCore calls swap_set_layer(1, NULL) and swap_set_layer(2, NULL) on updates with
++ * Metal or video layers, leaving surface ID 0 with updated+disabled bits set. IOMobileFramebufferLegacy::swap_submit
++ * looks up every updated layer without skipping ID 0, causing IOSurfaceRoot to log "SID: 0x0 ... not found" twice
++ * per swap. With oneios-display-trim-layers=1, empty disabled layers at or past MaxNumLayers that have never carried
++ * a surface are cleared from the updated and disabled masks before callExternalMethod.
++ * The boot-arg gate runs first before any IOKit/XNU pointer dereference, getMetaClass(), or OSDynamicCast call;
++ * when disabled (default 0) the hook returns immediately.
++ */
++static void
++hosted_display_trim_layers(IOUserClient * client, uint32_t selector, char * swap, mach_msg_type_number_t size)
++{
++	enum : uint32_t { kSwapBytes = 0x6e0, kSwapID = 0x98, kSwapSurfaces = 0x9c, kSwapUpdated = 0x14c, kSwapDisabled = 0x150 };
++	static int trim = -1;
++	static uint32_t layers;         /* the display's MaxNumLayers, read at its first swap */
++	static uint32_t given;          /* layers 1 to 3 a swap of this boot gave a surface: never trimmed */
++	static SInt32 seen;
++	if (trim < 0) {
++		uint32_t value = 0;
++		PE_parse_boot_argn("oneios-display-trim-layers", &value, sizeof(value));
++		trim = value == 1;
++	}
++	if (!trim) {
++		return;
++	}
++	if (!client || selector != 5 || size != kSwapBytes || !swap) {
++		return;
++	}
++	const OSMetaClass * meta = client->getMetaClass();
++	if (!meta || strcmp(meta->getClassName(), "IOMobileFramebufferUserClient") != 0) {
++		return;
++	}
++	IOService * display = client->getProvider();
++	const OSMetaClass * display_meta = display ? display->getMetaClass() : NULL;
++	if (!display_meta || strcmp(display_meta->getClassName(), "NativeLegacyDisplay") != 0) {
++		return;
++	}
++	if (!layers) {
++		uint32_t count = 4;     /* no property: no layer is the display's lack */
++		OSObject * property = display->copyProperty("IOMFBNumLayers");
++		OSDictionary * dictionary = OSDynamicCast(OSDictionary, property);
++		OSNumber * number = dictionary ? OSDynamicCast(OSNumber, dictionary->getObject("MaxNumLayers")) : NULL;
++		if (number && number->unsigned32BitValue() >= 1 && number->unsigned32BitValue() <= 4) {
++			count = number->unsigned32BitValue();
++		}
++		OSSafeReleaseNULL(property);
++		layers = count;
++	}
++	uint32_t ids[4], updated, disabled, swapID;
++	memcpy(ids, swap + kSwapSurfaces, sizeof(ids));
++	memcpy(&updated, swap + kSwapUpdated, sizeof(updated));
++	memcpy(&disabled, swap + kSwapDisabled, sizeof(disabled));
++	memcpy(&swapID, swap + kSwapID, sizeof(swapID));
++	uint32_t empty = 0;
++	for (uint32_t layer = 1; layer < 4; layer++) {
++		const uint32_t bit = 1U << layer;
++		if (ids[layer]) {
++			given |= bit;
++		} else if (layer >= layers && (updated & bit) && (disabled & bit) && !(given & bit)) {
++			empty |= bit;
++		}
++	}
++	if (!empty) {
++		return;
++	}
++	updated &= ~empty;
++	disabled &= ~empty;
++	memcpy(swap + kSwapUpdated, &updated, sizeof(updated));
++	memcpy(swap + kSwapDisabled, &disabled, sizeof(disabled));
++	const SInt32 count = OSIncrementAtomic(&seen) + 1;
++	if (count == 1 || count == 100 || count == 10000 || count == 1000000) {
++		char name[33] = {};
++		proc_name(proc_selfpid(), name, sizeof(name));
++		IOLog("oneios-display: %s[%d] swap %u disables layers %#x with no surface on a display of %u layer%s (each an IOSurface "
++		    "lookup of ID 0, logged \"SID: 0x0 ... not found\"): taken out of the swap; %d such swaps so far\n",
++		    name, proc_selfpid(), swapID, empty, layers, layers == 1 ? "" : "s", (int) count);
++	}
++}
++#endif /* XNU_HOSTED */
++
+ /* Routine io_user_client_method */
+ kern_return_t
+ is_io_connect_method
+@@ -6270,6 +6353,9 @@
+ 		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_method, selector);
+ 	}
+ 	if (kIOReturnSuccess == ret) {
++#if XNU_HOSTED
++		hosted_display_trim_layers(client, selector, inputMD == NULL ? inband_input : NULL, inband_inputCnt);
++#endif
+ 		ret = client->callExternalMethod( selector, &args );
+ #if XNU_HOSTED
+ 		hosted_iouc_trace(client, selector, &args, ret);

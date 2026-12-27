@@ -1,0 +1,1001 @@
+# OneiOS rt 0024: update render buffer offsets locally and submit minimal push-constant deltas.
+# Ported from upstream steelbrain/metal2vulkan PR #23 (commit 9826aa708bfb5c555333f569e228d603325920bd,
+# parent d17046ea818430f53d43ed6f450d423168eeff46) onto 89fb42079 + rt 0001..0023:
+# - Reuses retained buffer borrows for offset-only vertex/fragment buffer binds (`dirty_offsets` per stage).
+# - Indexes offset-dependent push fields and fixed-function vertex bindings in `OffsetLayout` so eligible
+#   direct/indexed draws patch only changed push words and vertex offsets in place without rebuilding full
+#   facts or push buffers (also aware of rt 0018's `facts.variant` word-bound render variants).
+# - Tracks the last push length in `Pushed::draw_range` and submits only the minimal word-aligned changed
+#   push-constant delta via `Building::push_draw`.
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 81327b7b1..6ab91c0a4 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -15,7 +15,7 @@ use crate::hazard::{Access, Hazards};
+ use crate::kept::{Lent, Objects};
+ use crate::memory::Block;
+ use crate::over::{self, Overs, Reached};
+-use crate::pipeline::{Compiled, ComputePipelineState, Listed};
++use crate::pipeline::{Compiled, ComputePipelineState, Listed, PUSH_STAGES};
+ use crate::queue::QueueInner;
+ use crate::record::{self, Reach, Recorder};
+ use crate::render::RenderPipelineState;
+@@ -25,6 +25,7 @@ use crate::texture::{Image, OverCopy, Texture, TextureInner, TextureObject};
+ use crate::times::{self, Pair, Times};
+ use crate::visibility::{Queries, Query};
+ use ash::vk;
++use std::ops::Range;
+ use std::sync::atomic::Ordering;
+ use std::sync::atomic::Ordering::Relaxed;
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+@@ -232,6 +233,10 @@ impl Owed {
+ /// What a command buffer records until its commit; an open encoder holds it.
+ pub(crate) struct Building {
+     pub(crate) device: Device,
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) buffer_lends: usize,
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) last_draw_push: Option<Range<usize>>,
+     gpu: Gpu,
+     handlers: Handlers,
+     /// Whether the first command buffer began: the pair was taken, and where one was, the start
+@@ -288,6 +293,7 @@ pub(crate) struct Building {
+ #[derive(Default)]
+ pub(crate) struct Pushed {
+     bytes: Vec<u8>,
++    last_len: usize,
+ }
+ 
+ impl Pushed {
+@@ -297,11 +303,34 @@ impl Pushed {
+         if self.bytes.get(..push.len()) == Some(push) {
+             return false;
+         }
++        self.write_prefix(push);
++        true
++    }
++
++    /// The smallest word-aligned interval to push for a draw of the same length as the last
++    /// push. A change of length records the full prefix.
++    pub(crate) fn draw_range(&mut self, push: &[u8]) -> Option<Range<usize>> {
++        if self.last_len != push.len() {
++            self.write_prefix(push);
++            return Some(0..push.len());
++        }
++        let mut words = self.bytes[..push.len()]
++            .as_chunks::<4>()
++            .0
++            .iter()
++            .zip(push.as_chunks::<4>().0);
++        let first = words.clone().position(|(held, new)| held != new)? * 4;
++        let end = (words.rposition(|(held, new)| held != new).unwrap() + 1) * 4;
++        self.bytes[first..end].copy_from_slice(&push[first..end]);
++        Some(first..end)
++    }
++
++    fn write_prefix(&mut self, push: &[u8]) {
+         if self.bytes.len() < push.len() {
+             self.bytes.resize(push.len(), 0);
+         }
+         self.bytes[..push.len()].copy_from_slice(push);
+-        true
++        self.last_len = push.len();
+     }
+ }
+ 
+@@ -462,6 +491,10 @@ impl CommandBuffer {
+                     scheduled_ran: false,
+                     building: Some(Building {
+                         device,
++                        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++                        buffer_lends: 0,
++                        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++                        last_draw_push: None,
+                         gpu: Gpu {
+                             recorder: None,
+                             segments: vec![Segment::default()],
+@@ -1524,6 +1557,40 @@ impl Building {
+         needed
+     }
+ 
++    /// Records the draw's changed push interval and keeps the bytes for this command buffer.
++    ///
++    /// SAFETY: `command` is recording and `push` fits the layout's push range, in whole words.
++    pub(crate) unsafe fn push_draw(
++        &mut self,
++        core: &Core,
++        command: vk::CommandBuffer,
++        push: &[u8],
++    ) {
++        if push.is_empty() {
++            return;
++        }
++        let range = self.pushed.draw_range(push);
++        self.tally.count(match range {
++            Some(_) => Metric::Pushes,
++            None => Metric::PushesHeld,
++        });
++        let changed = range.map(|range| (range.start as u32, &push[range]));
++        if let Some((offset, bytes)) = changed {
++            // SAFETY: the caller provides the command and the layout's whole-word push bytes.
++            unsafe {
++                core.device
++                    .cmd_push_constants(command, core.layout, PUSH_STAGES, offset, bytes)
++            };
++        }
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        {
++            self.last_draw_push = changed.map(|(offset, bytes)| {
++                let start = offset as usize;
++                start..start + bytes.len()
++            });
++        }
++    }
++
+     /// Counts one more of `metric`, added to the device's counters once the encoder ends.
+     pub(crate) fn count(&mut self, metric: Metric) {
+         self.tally.count(metric);
+@@ -1553,6 +1620,10 @@ impl Building {
+     ///
+     /// The borrow is used only until the command buffer commits: in an encoder's tables.
+     pub(crate) unsafe fn lend_buffer(&mut self, buffer: &Buffer) -> Lent<Buffer> {
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        {
++            self.buffer_lends += 1;
++        }
+         // SAFETY: the caller uses the borrow only before the commit, and the lists are cleared
+         // only once the command buffer retired.
+         unsafe { self.gpu.kept.buffers.keep(buffer) }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 61fb54e10..03b933183 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -74,6 +74,7 @@ use crate::cache::{self, Lowerings};
+ use crate::counters::{Counters, FirstUse, Gauge, Metric};
+ use crate::depth_stencil::EVERY_FRAGMENT;
+ use crate::device::{lock, Core};
++use crate::encoder::BUFFER_SLOTS;
+ use crate::error::{Error, Gap, Refusal, RenderPipelineKind, StageGap};
+ use crate::hazard::Access;
+ use crate::kernel_map::KernelKey;
+@@ -218,6 +219,93 @@ pub(crate) enum DrawPlace {
+     Block(usize, u32),
+ }
+ 
++/// The push fields and fixed-function bindings that depend on a buffer slot's offset.
++#[derive(Clone, Copy)]
++pub(crate) enum OffsetUse {
++    Address { at: usize, mask: u64 },
++    Bounds(usize),
++    Vertex(usize),
++}
++
++const OFFSET_SLOTS: usize = 2 * BUFFER_SLOTS as usize;
++
++/// A flat index into the offset uses, grouped by stage and buffer slot.
++pub(crate) struct OffsetLayout {
++    starts: [usize; OFFSET_SLOTS + 1],
++    uses: Vec<OffsetUse>,
++    writable: [u32; 2],
++}
++
++impl OffsetLayout {
++    pub(crate) fn new(
++        fields: &[(DrawPlace, usize, FieldValue)],
++        bindings: &[(u32, u32)],
++        buffers: &[(usize, u32, Access)],
++    ) -> Self {
++        let mut uses: Vec<_> = fields
++            .iter()
++            .filter_map(|&(place, table, value)| {
++                let DrawPlace::Push(at) = place else {
++                    return None;
++                };
++                let (slot, used) = match value {
++                    FieldValue::BufferAddress { slot, mask } => (
++                        slot,
++                        OffsetUse::Address {
++                            at: at as usize,
++                            mask,
++                        },
++                    ),
++                    FieldValue::BufferBounds(slot) => (slot, OffsetUse::Bounds(at as usize)),
++                    _ => return None,
++                };
++                (slot < BUFFER_SLOTS).then_some((Self::index(table, slot), used))
++            })
++            .chain(
++                bindings
++                    .iter()
++                    .enumerate()
++                    .filter_map(|(binding, &(_, slot))| {
++                        (slot < BUFFER_SLOTS)
++                            .then_some((Self::index(VERTEX, slot), OffsetUse::Vertex(binding)))
++                    }),
++            )
++            .collect();
++        uses.sort_unstable_by_key(|&(slot, _)| slot);
++        let mut starts = [0; OFFSET_SLOTS + 1];
++        for &(slot, _) in &uses {
++            starts[slot + 1] += 1;
++        }
++        for i in 1..starts.len() {
++            starts[i] += starts[i - 1];
++        }
++        let mut writable = [0; 2];
++        for &(table, slot, access) in buffers {
++            if access.writes() && slot < BUFFER_SLOTS {
++                writable[table] |= 1 << slot;
++            }
++        }
++        Self {
++            starts,
++            uses: uses.into_iter().map(|(_, used)| used).collect(),
++            writable,
++        }
++    }
++
++    fn index(table: usize, slot: u32) -> usize {
++        table * BUFFER_SLOTS as usize + slot as usize
++    }
++
++    pub(crate) fn uses(&self, table: usize, slot: u32) -> &[OffsetUse] {
++        let index = Self::index(table, slot);
++        &self.uses[self.starts[index]..self.starts[index + 1]]
++    }
++
++    pub(crate) fn writes(&self, dirty: [u32; 2]) -> bool {
++        (dirty[VERTEX] & self.writable[VERTEX]) | (dirty[FRAGMENT] & self.writable[FRAGMENT]) != 0
++    }
++}
++
+ /// What a draw of a content supplies, from the translator.
+ pub(crate) struct Draws {
+     /// Each buffer slot a function uses: its function ([`VERTEX`] or [`FRAGMENT`]), its index and
+@@ -267,6 +355,8 @@ pub(crate) struct Draws {
+     pub(crate) push_len: u32,
+     /// Each field: where it goes, the tables it reads, and its value.
+     pub(crate) fields: Vec<(DrawPlace, usize, FieldValue)>,
++    /// Offset-dependent push fields and vertex bindings of a draw with no spilled block.
++    pub(crate) offsets: Option<Box<OffsetLayout>>,
+     /// Each function's parameter block, where its fields spill past its share of the push range:
+     /// its length, and the push offset of its address (`PushField::ArgumentTableAddress`).
+     pub(crate) blocks: [Option<(u32, u32)>; 2],
+@@ -989,7 +1079,7 @@ fn draws(
+     }
+     let bindings = (pipeline.vertex_input.bindings.iter())
+         .map(|binding| (binding.binding, binding.buffer_index))
+-        .collect();
++        .collect::<Vec<_>>();
+     let divided = (pipeline.vertex_input.bindings.iter()).any(|binding| binding.divisor != 1);
+     // Only a fragment stage states them.
+     let mut own_pixel: Vec<u32> = (pipeline.stages.iter())
+@@ -999,6 +1089,8 @@ fn draws(
+     own_pixel.dedup();
+     fetched.sort_unstable();
+     fetched.dedup();
++    let offsets =
++        (blocks == [None, None]).then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
+     let draws = Draws {
+         buffers,
+         textures,
+@@ -1015,6 +1107,7 @@ fn draws(
+         writes_memory: translated.writes_memory,
+         push_len,
+         fields,
++        offsets,
+         blocks,
+         first_instance_zero: divided && !nonzero_first_instance,
+         patches: pipeline.graphics.tessellation.is_some(),
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 42430bd11..c938ce163 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -108,7 +108,8 @@ use crate::pass::{
+ use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
+ use crate::record::{memory_barrier, Reach};
+ use crate::render::{
+-    DrawPlace, Draws, Raster, RenderCompiled, RenderPipelineState, FRAGMENT, VERTEX,
++    DrawPlace, Draws, OffsetLayout, OffsetUse, Raster, RenderCompiled, RenderPipelineState,
++    FRAGMENT, VERTEX,
+ };
+ use crate::ring::{Placed, CHUNK};
+ use crate::sampler::SamplerState;
+@@ -307,17 +308,7 @@ impl Facts {
+         self.vertex.clear();
+         for &(binding, index) in &draws.bindings {
+             let (buffer, offset) = match tables[VERTEX].buffers.get(index as usize) {
+-                Some(Bound::Buffer { buffer, offset }) => {
+-                    if *offset >= buffer.length() {
+-                        return Err(Error::Refused(Refusal::VertexBufferOffset {
+-                            index,
+-                            offset: *offset,
+-                            length: buffer.length(),
+-                        }));
+-                    }
+-                    let (reached, at) = buffer.device_range();
+-                    (reached, at + offset)
+-                }
++                Some(Bound::Buffer { buffer, offset }) => vertex_range(index, buffer, *offset)?,
+                 Some(Bound::Bytes(placed, _)) => (placed.buffer, placed.offset),
+                 Some(Bound::Empty) | None => {
+                     return Err(Error::Refused(Refusal::NoBufferAtIndex { index }))
+@@ -444,6 +435,29 @@ struct AttachmentReads {
+     shadow_slots: Vec<(usize, u32)>,
+ }
+ 
++fn vertex_range(
++    index: u32,
++    buffer: &Arc<BufferInner>,
++    offset: u64,
++) -> Result<(vk::Buffer, u64), Error> {
++    if offset >= buffer.length() {
++        return Err(Error::Refused(Refusal::VertexBufferOffset {
++            index,
++            offset,
++            length: buffer.length(),
++        }));
++    }
++    let (reached, at) = buffer.device_range();
++    Ok((reached, at + offset))
++}
++
++fn update_offset(bound: &mut u64, offset: u64, dirty: &mut u32, slot: usize) {
++    if *bound != offset {
++        *bound = offset;
++        *dirty |= 1 << slot;
++    }
++}
++
+ /// What a buffer slot holds.
+ #[derive(Clone, Default)]
+ enum Bound {
+@@ -522,6 +536,53 @@ impl Tables {
+     }
+ }
+ 
++/// On a failed check the caller discards both caches and runs the original checks,
++/// preserving their error order even for multiple dirty slots.
++fn update_offsets(
++    layout: &OffsetLayout,
++    dirty: [u32; 2],
++    tables: &[Tables; 2],
++    vertex: &mut [(u32, vk::Buffer, u64)],
++    push: &mut [u8],
++) -> bool {
++    for (stage, mut slots) in dirty.into_iter().enumerate() {
++        let table = &tables[stage];
++        while slots != 0 {
++            let slot = slots.trailing_zeros();
++            slots &= slots - 1;
++            let Bound::Buffer { buffer, offset } = &table.buffers[slot as usize] else {
++                return false;
++            };
++            for &used in layout.uses(stage, slot) {
++                match used {
++                    OffsetUse::Address { at, mask } => {
++                        if check_alignment(slot, mask, buffer, *offset).is_err() {
++                            return false;
++                        }
++                        write_buffer_address(push, at, table, slot, 0);
++                    }
++                    OffsetUse::Bounds(at) => {
++                        // The second word is the buffer length, which did not change.
++                        push[at..at + 4].copy_from_slice(&table.bounds(slot)[..4]);
++                    }
++                    OffsetUse::Vertex(binding) => {
++                        let Ok((buffer, at)) = vertex_range(slot, buffer, *offset) else {
++                            return false;
++                        };
++                        (vertex[binding].1, vertex[binding].2) = (buffer, at);
++                    }
++                }
++            }
++        }
++    }
++    true
++}
++
++fn write_buffer_address(bytes: &mut [u8], at: usize, table: &Tables, slot: u32, nil: u64) {
++    let word = address_word(table.address(slot, nil));
++    bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
++}
++
+ /// What a draw of `draws` reaches through its slots with `tables` bound and through the
+ /// `use_resource` declarations `declared`, as the copies over buffers read it (`crate::over`), in
+ /// order: its buffers where `buffers`, then its textures, then the declared textures and, where
+@@ -758,6 +819,8 @@ pub struct RenderCommandEncoder {
+     /// The push bytes are those of the bound pipeline state and resources, and of the images the
+     /// pass moved and the shadows the last draw read: the next draw pushes them as they are.
+     push_filled: bool,
++    /// Buffer slots whose object stayed bound but whose offset changed, by stage.
++    dirty_offsets: [u32; 2],
+ }
+ 
+ impl CommandBuffer {
+@@ -835,6 +898,7 @@ impl CommandBuffer {
+                     push: Vec::new(),
+                     blocks: [Vec::new(), Vec::new()],
+                     push_filled: false,
++                    dirty_offsets: [0; 2],
+                     pass,
+                 })
+             }
+@@ -964,6 +1028,7 @@ impl RenderCommandEncoder {
+         self.facts.held = false;
+         self.facts.variant = None;
+         self.push_filled = false;
++        self.dirty_offsets = [0; 2];
+     }
+ 
+     /// `setRenderPipelineState:`. The command buffer keeps the state until it retires.
+@@ -1051,9 +1116,10 @@ impl RenderCommandEncoder {
+                 if let Bound::Buffer {
+                     buffer: held,
+                     offset: at,
+-                } = &self.tables[table].buffers[slot]
++                } = &mut self.tables[table].buffers[slot]
+                 {
+-                    if held.address() == buffer.address() && *at == offset {
++                    if held.address() == buffer.address() {
++                        update_offset(at, offset, &mut self.dirty_offsets[table], slot);
+                         return Ok(());
+                     }
+                 }
+@@ -1091,10 +1157,10 @@ impl RenderCommandEncoder {
+     }
+ 
+     fn set_buffer_offset(&mut self, table: usize, offset: u64, index: u32) -> Result<(), Error> {
+-        match &mut self.tables[table].buffers[slot(index)?] {
++        let slot = slot(index)?;
++        match &mut self.tables[table].buffers[slot] {
+             Bound::Buffer { offset: bound, .. } => {
+-                *bound = offset;
+-                self.changed();
++                update_offset(bound, offset, &mut self.dirty_offsets[table], slot);
+                 Ok(())
+             }
+             _ => Err(Error::Refused(Refusal::NoBufferAtIndex { index })),
+@@ -2555,6 +2621,34 @@ impl RenderCommandEncoder {
+                 Some((buffer, reached, place, vk::IndexType::from_raw(ty.as_raw())))
+             }
+         };
++        let index_buffer = index.map(|(buffer, ..)| buffer);
++        if self.dirty_offsets != [0; 2] {
++            let active = self.facts.variant.as_deref().unwrap_or(compiled);
++            let updated = self.facts.held
++                && self.push_filled
++                && matches!(call, Call::Direct { .. } | Call::Indexed { .. })
++                && !self.facts.attachments
++                && !self.facts.managed
++                && !active.draws.writes_memory
++                && !self.facts.host
++                && !index_buffer.is_some_and(|buffer| buffer.managed_overs().is_some())
++                && active.draws.offsets.as_ref().is_some_and(|layout| {
++                    !layout.writes(self.dirty_offsets)
++                        && update_offsets(
++                            layout,
++                            self.dirty_offsets,
++                            &self.tables,
++                            &mut self.facts.vertex,
++                            &mut self.push,
++                        )
++                });
++            self.dirty_offsets = [0; 2];
++            if !updated {
++                self.facts.held = false;
++                self.facts.variant = None;
++                self.push_filled = false;
++            }
++        }
+         if !self.facts.held {
+             self.facts
+                 .find(draws, &self.tables, &self.pass, &self.declared)?;
+@@ -2721,7 +2815,6 @@ impl RenderCommandEncoder {
+         // a buffer in an image of its own lives (`crate::over`), such a texture bound, memory
+         // reached through an address outside its resources, or buffers read while such a texture
+         // the segment used has its image ahead of its buffer.
+-        let index_buffer = index.map(|(buffer, ..)| buffer);
+         // An indirect draw's arguments, an execution's range buffer and a patch draw's factor
+         // buffer are its reads as an index buffer is an indexed draw's.
+         let arguments = match call {
+@@ -2831,7 +2924,6 @@ impl RenderCommandEncoder {
+             // An execution's push bytes are its own: the next draw fills its own again.
+             self.push_filled = !commands;
+         }
+-        let push = !self.push.is_empty() && building.push_needed(&self.push);
+         // A draw by bits records each of its draws' tests and reference before that draw.
+         if bits.is_some() {
+             self.dirty &= !(DEPTH | STENCIL | REFERENCE);
+@@ -2884,9 +2976,7 @@ impl RenderCommandEncoder {
+                     device.cmd_bind_vertex_buffers(command, binding, &[buffer], &[offset]);
+                 }
+             }
+-            if push {
+-                device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &self.push);
+-            }
++            building.push_draw(core, command, &self.push);
+             // A draw by bits: each of its draws after its tests, its reference and, past the
+             // first, whose bit is the one the push bytes hold, its bit.
+             let bit_draws = bits
+@@ -2903,10 +2993,7 @@ impl RenderCommandEncoder {
+                         let offset = *offset;
+                         let bit = draw.bit.to_le_bytes();
+                         self.push[offset..offset + 4].copy_from_slice(&bit);
+-                        if building.push_needed(&self.push) {
+-                            let pushed = &self.push;
+-                            device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, pushed);
+-                        }
++                        building.push_draw(core, command, &self.push);
+                     }
+                 }
+                 match (call, index) {
+@@ -3870,6 +3957,10 @@ impl RenderCommandEncoder {
+     }
+ }
+ 
++#[cfg(test)]
++#[path = "tests/render_offsets.rs"]
++mod offset_tests;
++
+ impl Drop for RenderCommandEncoder {
+     fn drop(&mut self) {
+         self.end();
+@@ -3998,8 +4089,7 @@ fn fill_push(
+         match value {
+             // At a multiple of the argument's alignment, which the draw checked first.
+             FieldValue::BufferAddress { slot, .. } => {
+-                let word = address_word(tables.address(slot, nil));
+-                bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
++                write_buffer_address(bytes, at, tables, slot, nil);
+             }
+             FieldValue::BufferBounds(slot) => {
+                 bytes[at..at + 8].copy_from_slice(&tables.bounds(slot));
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 806c957ad..c3f0acbd5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -139,6 +139,26 @@ fn a_push_of_the_bytes_a_command_buffer_holds_records_nothing() {
+     assert!(Pushed::default().needed(&[1, 9]), "a new command buffer's");
+ }
+ 
++#[test]
++fn draws_push_only_words_between_the_first_and_last_change() {
++    let mut pushed = Pushed::default();
++    let mut push = [0; 20];
++    assert_eq!(pushed.draw_range(&push), Some(0..20));
++    push[9] = 1;
++    assert_eq!(pushed.draw_range(&push), Some(8..12));
++    assert_eq!(pushed.draw_range(&push), None);
++
++    push[5] = 2;
++    push[14] = 3;
++    assert_eq!(pushed.draw_range(&push), Some(4..16));
++    assert_eq!(pushed.draw_range(&push), None);
++
++    assert_eq!(pushed.draw_range(&push[..16]), Some(0..16));
++    assert_eq!(pushed.draw_range(&push), Some(0..20));
++    assert!(pushed.needed(&[1; 8]));
++    assert_eq!(pushed.draw_range(&push), Some(0..20));
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ pub(crate) mod on_device {
+     use crate::buffer::BufferObject;
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index d2aff5c0e..881d93804 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -83,6 +83,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         writes_memory: false,
+         push_len: 128,
+         fields,
++        offsets: None,
+         blocks: [None, None],
+         first_instance_zero: false,
+         patches: false,
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index fd87a276a..d5d6312d9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -34,7 +34,7 @@ mod depth_stencil_route;
+ mod device;
+ mod dispatch_tiles;
+ mod dma_bufs;
+-mod draw;
++pub(crate) mod draw;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod event_values;
+ mod export;
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_offsets.rs b/crates/metal2vulkan-runtime/src/tests/render_offsets.rs
+new file mode 100644
+index 000000000..bd83843de
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/render_offsets.rs
+@@ -0,0 +1,385 @@
++use super::{update_offset, DrawPlace, FieldValue, OffsetLayout, OffsetUse, FRAGMENT, VERTEX};
++use crate::hazard::Access;
++
++#[test]
++fn indexes_offset_uses_by_stage_and_slot() {
++    let layout = OffsetLayout::new(
++        &[
++            (
++                DrawPlace::Push(4),
++                FRAGMENT,
++                FieldValue::BufferAddress { slot: 3, mask: 15 },
++            ),
++            (DrawPlace::Push(12), VERTEX, FieldValue::BufferBounds(3)),
++            (DrawPlace::Push(20), FRAGMENT, FieldValue::BufferBounds(3)),
++            (DrawPlace::Push(28), VERTEX, FieldValue::Word(42)),
++        ],
++        &[(7, 4), (1, 3)],
++        &[(FRAGMENT, 3, Access::Read), (VERTEX, 4, Access::Write)],
++    );
++    assert!(matches!(layout.uses(VERTEX, 4), [OffsetUse::Vertex(0)]));
++    let vertex = layout.uses(VERTEX, 3);
++    assert_eq!(vertex.len(), 2);
++    assert!(vertex
++        .iter()
++        .any(|used| matches!(used, OffsetUse::Vertex(1))));
++    assert!(vertex
++        .iter()
++        .any(|used| matches!(used, OffsetUse::Bounds(12))));
++    let fragment = layout.uses(FRAGMENT, 3);
++    assert_eq!(fragment.len(), 2);
++    assert!(fragment
++        .iter()
++        .any(|used| matches!(used, OffsetUse::Address { at: 4, mask: 15 })));
++    assert!(fragment
++        .iter()
++        .any(|used| matches!(used, OffsetUse::Bounds(20))));
++    assert!(layout.uses(FRAGMENT, 4).is_empty());
++    assert!(!layout.writes([0, 1 << 4]));
++    assert!(layout.writes([1 << 4, 0]));
++
++    let mut offset = 0;
++    let mut dirty = 0;
++    update_offset(&mut offset, 0, &mut dirty, 3);
++    assert_eq!(dirty, 0);
++    update_offset(&mut offset, 16, &mut dirty, 3);
++    update_offset(&mut offset, 32, &mut dirty, 3);
++    assert_eq!(dirty, 1 << 3);
++    assert_eq!(offset, 32);
++}
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use super::super::{fill_push, RenderCommandEncoder};
++    use crate::buffer::BufferObject;
++    use crate::tests::command::on_device::each_device_in_both_forms;
++    use crate::tests::draw::on_device::{
++        descriptor, examples, library, pass, run, state, target, Buffers,
++    };
++    use crate::{
++        Buffer, BufferLayout, CommandBuffer, ComputePipelineDescriptor, Device, DispatchType,
++        Error, IndexBuffer, IndexClass, MemoryClass, Refusal, TextureDescriptor, TexturePlace,
++    };
++    use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, Library};
++    use metal2vulkan::metal::{
++        DataType, IndexType, PixelFormat, PrimitiveType, TextureType, TextureUsage, VertexFormat,
++    };
++    use metal2vulkan::pipeline::{
++        FunctionDescriptor, StageSource, VertexAttributeDescriptor, VertexBufferLayoutDescriptor,
++        VertexDescriptor,
++    };
++    use metal2vulkan_devtools::engine_dir;
++
++    fn draw(encoder: &mut RenderCommandEncoder, count: u32) -> Result<(), Error> {
++        encoder.draw_primitives(PrimitiveType::Triangle, 0, count, 1, 0)
++    }
++
++    fn compare_full_push(encoder: &RenderCommandEncoder) {
++        let Some(state) = &encoder.pipeline else {
++            unreachable!("a drawn pipeline");
++        };
++        let mut full = Vec::new();
++        let draws = &encoder
++            .facts
++            .variant
++            .as_deref()
++            .unwrap_or(&state.inner.compiled)
++            .draws;
++        fill_push(
++            (&mut full, &mut [Vec::new(), Vec::new()]),
++            (&encoder.tables, encoder.facts.nil, 0),
++            [encoder.alpha_test, encoder.viewport_count as u32],
++            (&encoder.moved, &encoder.shadow_slots, &encoder.pass),
++            draws,
++            &state.inner.numbered.ids,
++        );
++        assert_eq!(encoder.push, full);
++    }
++
++    fn changed_words(before: &[u8], after: &[u8]) -> std::ops::Range<usize> {
++        let mut bytes = before.iter().zip(after);
++        let first = bytes.clone().position(|(old, new)| old != new).unwrap();
++        let last = bytes.rposition(|(old, new)| old != new).unwrap();
++        first / 4 * 4..(last + 1).next_multiple_of(4)
++    }
++
++    fn dispatch(
++        device: &Device,
++        commands: &CommandBuffer,
++        library: &Library,
++        data: &Buffer,
++        output: &Buffer,
++    ) -> Result<(), Box<dyn std::error::Error>> {
++        let function = library.function("scale_and_offset")?;
++        let desc = ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
++            function,
++        )));
++        let pipeline =
++            device.new_compute_pipeline_state(&desc, crate::tests::no_constexpr_samplers)?;
++        let mut encoder = commands.compute_command_encoder(DispatchType::Serial)?;
++        encoder.set_compute_pipeline_state(&pipeline)?;
++        encoder.set_buffer(Some(data), 0, 0)?;
++        encoder.set_buffer(Some(output), 0, 1)?;
++        encoder.set_buffer(Some(data), 16, 2)?;
++        encoder.dispatch_threadgroups([1, 1, 1], [1, 1, 1])?;
++        encoder.end_encoding();
++        Ok(())
++    }
++
++    #[test]
++    fn draws_from_the_same_buffers_with_new_offsets() {
++        let (Some(examples), Some(colors), Some(attributes)) = (
++            examples(),
++            library(&engine_dir().join("a2c_coverage.ll")),
++            library(&engine_dir().join("fca_vertex_unread_attribute.ll")),
++        ) else {
++            return;
++        };
++        each_device_in_both_forms("draw_offsets", |name, _, device| {
++            let exercise = || -> Result<(), Box<dyn std::error::Error>> {
++                let format = PixelFormat::RGBA8Unorm;
++                let mut desc = descriptor(&examples, "colored_fragment", format);
++                desc.fragment = Some(StageSource::Function(FunctionDescriptor::new(
++                    colors.function("a2c_color")?,
++                )));
++                let addressed = state(name, &device, &desc);
++                let mut attribute =
++                    FunctionDescriptor::new(attributes.function("fca_vertex_unread_attribute")?);
++                attribute.constants = FunctionConstantValues::defaults()
++                    .with_index(0, FunctionConstantValue::new(DataType::Bool, [1]));
++                attribute.specialized = true;
++                desc.vertex = StageSource::Function(attribute);
++                let mut vertex = VertexDescriptor::new();
++                for a in 0..2 {
++                    vertex.attributes.insert(
++                        a,
++                        VertexAttributeDescriptor::new(VertexFormat::Float4, 16 * a, 0),
++                    );
++                }
++                vertex
++                    .layouts
++                    .insert(0, VertexBufferLayoutDescriptor::new(Some(32)));
++                desc.vertex_descriptor = Some(vertex);
++                let fixed = state(name, &device, &desc);
++
++                let mut buffers = Buffers::new(&device);
++                let data = buffers.of(&device, &[0; 256]);
++                let output = buffers.of(&device, &[0; 256]);
++                let color = target(&device, format, TextureUsage::RENDER_TARGET);
++                let pass = pass(&color, None);
++                let queue = device.new_command_queue(4)?;
++                let commands = queue.command_buffer()?;
++                let mut encoder = commands.render_command_encoder(&pass)?;
++                encoder.set_render_pipeline_state(&addressed)?;
++                encoder.set_vertex_buffer(Some(&data), 0, 0)?;
++                encoder.set_vertex_buffer(Some(&data), 0, 1)?;
++                encoder.set_fragment_buffer(Some(&data), 0, 0)?;
++                draw(&mut encoder, 3)?;
++                let first = encoder.push.clone();
++                let lends = encoder.building().buffer_lends;
++
++                encoder.set_fragment_buffer_offset(16, 0)?;
++                draw(&mut encoder, 3)?;
++                compare_full_push(&encoder);
++                let fragment = changed_words(&first, &encoder.push);
++                assert!(fragment.start > 0 && fragment.len() < first.len());
++                assert_eq!(encoder.building().last_draw_push, Some(fragment.clone()));
++                let submitted = encoder.push.clone();
++
++                encoder.set_fragment_buffer_offset(32, 0)?;
++                draw(&mut encoder, 0)?;
++                compare_full_push(&encoder);
++                assert_eq!(encoder.building().last_draw_push, Some(fragment));
++                let pending = encoder.push.clone();
++                assert_ne!(pending, submitted);
++                encoder.set_vertex_buffer_offset(16, 0)?;
++                draw(&mut encoder, 3)?;
++                compare_full_push(&encoder);
++                let accumulated = changed_words(&submitted, &encoder.push);
++                let vertex_only = changed_words(&pending, &encoder.push);
++                assert!(accumulated.len() > vertex_only.len());
++                println!("draw_offsets: {name}: push after empty draw {accumulated:?}");
++                assert_eq!(encoder.building().last_draw_push, Some(accumulated));
++                draw(&mut encoder, 3)?;
++                assert_eq!(encoder.building().last_draw_push, None);
++
++                for offset in [16, 32, 48] {
++                    encoder.set_vertex_buffer(Some(&data), offset, 0)?;
++                    encoder.set_vertex_buffer_offset(offset, 1)?;
++                    encoder.set_fragment_buffer(Some(&data), offset, 0)?;
++                    encoder.set_fragment_buffer_offset(offset + 16, 0)?;
++                    assert!(encoder.facts.held && encoder.push_filled);
++                    assert_eq!(encoder.building().buffer_lends, lends);
++                    // A zero-count draw still checks its bindings, but cannot fill push bytes.
++                    draw(&mut encoder, 0)?;
++                    assert!(encoder.push_filled);
++                    assert_ne!(encoder.push, first);
++                    compare_full_push(&encoder);
++                    draw(&mut encoder, 3)?;
++                }
++                encoder.set_fragment_buffer_offset(1, 0)?;
++                assert!(matches!(
++                    draw(&mut encoder, 0),
++                    Err(Error::Refused(Refusal::BufferOffsetAlignment {
++                        index: 0,
++                        offset: 1,
++                        alignment: 16
++                    }))
++                ));
++                assert!(!encoder.facts.held && !encoder.push_filled);
++                encoder.set_fragment_buffer(Some(&output), 0, 0)?;
++                assert_eq!(encoder.building().buffer_lends, lends + 1);
++                draw(&mut encoder, 3)?;
++                compare_full_push(&encoder);
++
++                encoder.set_vertex_buffer_offset(64, 0)?;
++                encoder.set_render_pipeline_state(&fixed)?;
++                assert!(!encoder.facts.held && !encoder.push_filled);
++                assert_eq!(encoder.dirty_offsets, [0; 2]);
++                draw(&mut encoder, 3)?;
++                assert_eq!(encoder.facts.vertex.len(), 1);
++                let old = encoder.facts.vertex[0].2;
++                encoder.set_vertex_buffer_offset(96, 0)?;
++                draw(&mut encoder, 3)?;
++                assert_eq!(encoder.facts.vertex[0].2, old + 32);
++                encoder.set_vertex_buffer_offset(data.length(), 0)?;
++                assert!(matches!(
++                    draw(&mut encoder, 0),
++                    Err(Error::Refused(Refusal::VertexBufferOffset {
++                        index: 0,
++                        offset: 256,
++                        length: 256
++                    }))
++                ));
++                encoder.end_encoding();
++
++                dispatch(&device, &commands, &examples, &data, &output)?;
++                let mut encoder = commands.render_command_encoder(&pass)?;
++                encoder.set_render_pipeline_state(&addressed)?;
++                encoder.set_vertex_buffer(Some(&data), 0, 0)?;
++                encoder.set_vertex_buffer(Some(&data), 0, 1)?;
++                encoder.set_fragment_buffer(Some(&output), 0, 0)?;
++                encoder.set_vertex_buffer_offset(16, 0)?;
++                draw(&mut encoder, 0)?;
++                assert!(encoder.facts.held);
++                assert!(!encoder.push_filled);
++                draw(&mut encoder, 3)?;
++                compare_full_push(&encoder);
++                encoder.end_encoding();
++                run(name, &commands);
++                Ok(())
++            };
++            let result = exercise();
++            assert!(result.is_ok(), "{name}: {result:?}");
++            if !device.has_unified_memory() {
++                let result = check_managed_indices(name, &device, &examples);
++                assert!(result.is_ok(), "{name}: {result:?}");
++            }
++        });
++    }
++
++    fn check_managed_indices(name: &str, device: &Device, examples: &Library) -> Result<(), Error> {
++        let format = PixelFormat::RGBA8Unorm;
++        let pipeline = state(
++            name,
++            device,
++            &descriptor(examples, "colored_fragment", format),
++        );
++        let mut buffers = Buffers::new(device);
++        let data = buffers.of(device, &[0; 256]);
++        let bytes = buffers.of(device, &[0; 512]);
++        let backing = device.take_block(MemoryClass::Private, 512)?;
++        let indices = device.new_managed_buffer(
++            (bytes.block(), bytes.offset()),
++            Some((backing.id, 0)),
++            512,
++            0,
++        )?;
++        let mut desc = TextureDescriptor::new(TextureType::Type2D, format, 16, 4);
++        desc.usage = TextureUsage::SHADER_READ;
++        let i = IndexClass::Texture.range().start;
++        device.grant_indices(IndexClass::Texture, i, 1)?;
++        let texture = indices.new_texture(&desc, Some(i), 0, 68)?;
++        assert!(indices.managed_overs().is_some(), "{name}: separate image");
++
++        let queue = device.new_command_queue(4)?;
++        let commands = queue.command_buffer()?;
++        let mut blit = commands.blit_command_encoder()?;
++        blit.copy_from_buffer(
++            &data,
++            BufferLayout {
++                offset: 0,
++                bytes_per_row: 64,
++                bytes_per_image: 0,
++            },
++            [16, 4, 1],
++            &texture,
++            TexturePlace {
++                slice: 0,
++                level: 0,
++                origin: [0; 3],
++            },
++        )?;
++        blit.end_encoding();
++        let color = target(device, format, TextureUsage::RENDER_TARGET);
++        let mut encoder = commands.render_command_encoder(&pass(&color, None))?;
++        encoder.set_render_pipeline_state(&pipeline)?;
++        encoder.set_vertex_buffer(Some(&data), 0, 0)?;
++        encoder.set_vertex_buffer(Some(&data), 0, 1)?;
++        draw(&mut encoder, 3)?;
++        assert!(encoder.facts.held && encoder.push_filled && !encoder.facts.managed);
++        let triangle = PrimitiveType::Triangle;
++        let indexed = IndexBuffer {
++            buffer: &indices,
++            offset: 0,
++            index_type: IndexType::UInt16,
++        };
++        encoder.set_vertex_buffer_offset(16, 0)?;
++        encoder.draw_indexed_primitives(
++            triangle,
++            0,
++            IndexBuffer {
++                buffer: &data,
++                ..indexed
++            },
++            1,
++            0,
++            0,
++        )?;
++        assert!(
++            encoder.push_filled,
++            "{name}: Shared index takes the fast path"
++        );
++
++        let counters = device.counters();
++        let copies = counters.metrics().over_copies;
++        encoder.set_vertex_buffer_offset(32, 0)?;
++        encoder.draw_indexed_primitives(triangle, 0, indexed, 1, 0, 0)?;
++        assert!(
++            encoder.facts.held && !encoder.push_filled,
++            "{name}: full path"
++        );
++        assert_eq!(counters.metrics().over_copies, copies);
++
++        draw(&mut encoder, 3)?;
++        assert!(encoder.push_filled);
++        encoder.set_vertex_buffer_offset(48, 0)?;
++        encoder.draw_indexed_primitives(triangle, 3, indexed, 1, 0, 0)?;
++        assert_eq!(counters.metrics().over_copies, copies + 1);
++        compare_full_push(&encoder);
++
++        encoder.set_vertex_buffer(Some(&indices), 0, 0)?;
++        draw(&mut encoder, 3)?;
++        assert!(encoder.facts.managed && encoder.push_filled);
++        encoder.set_vertex_buffer_offset(16, 0)?;
++        draw(&mut encoder, 0)?;
++        assert!(
++            encoder.facts.held && !encoder.push_filled,
++            "{name}: Managed slot"
++        );
++        println!("draw_managed_indices: {name}: full path for index and slot, one copy back");
++        encoder.end_encoding();
++        run(name, &commands);
++        Ok(())
++    }
++}

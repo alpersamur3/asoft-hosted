@@ -1,0 +1,411 @@
+# Dynamic compute StorageTextureFormat variants: when an imageblock-slice compute kernel
+# (e.g. cameracaptured rwppCornerResponseShort) returns NeedsInput(StorageTextureFormat),
+# supply a formatless Sint choice at pipeline creation and select a cached Uint variant at
+# dispatch time whenever a Uint texture is bound at that slot.
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 8956eb1..204759e 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1146,12 +1146,41 @@ impl ComputeCommandEncoder {
+                     return Err(element(slot, gap));
+                 }
+             }
++            // Texture slots whose integer storage format numeric type (`Sint` vs `Uint`) was
++            // resolved via `StorageTextureFormat` at pipeline creation: default `self.compiled`
++            // uses `Sint`; bind a `Uint` variant on demand when a `Uint` texture is bound there.
++            let fmt_slots = state.format_slots();
++            let (mut fmt_sint, mut fmt_uint) = (0u128, 0u128);
++            if fmt_slots != 0 {
++                for slot in 0..TEXTURE_SLOTS {
++                    if (fmt_slots >> slot) & 1 == 0 {
++                        continue;
++                    }
++                    let is_uint = matches!(
++                        self.textures.get(slot as usize),
++                        Some(Some(texture))
++                            if metal2vulkan::metal::format::sampled_type(
++                                texture.descriptor().pixel_format,
++                            ) == Some(metal2vulkan::pipeline::SampledType::Uint)
++                    );
++                    if is_uint {
++                        fmt_uint |= 1u128 << slot;
++                    } else {
++                        fmt_sint |= 1u128 << slot;
++                    }
++                }
++            }
+             // The variant of those slots and of the buffers bound at a multiple of 4 below their
+             // argument's alignment, which holds each to what its accesses need, as it checks. A
+             // kernel the consumer compiled has none: its own module refuses such a buffer.
+-            self.facts.variant = match (first, words) {
+-                (None, 0) => None,
+-                (first, words) => match state.variant(first.map_or(0, |_| srgb), words) {
++            self.facts.variant = match (first, words, fmt_uint != 0) {
++                (None, 0, false) => None,
++                (first, words, _) => match state.variant(
++                    first.map_or(0, |_| srgb),
++                    words,
++                    fmt_sint,
++                    fmt_uint,
++                ) {
+                     Some(variant) => {
+                         let variant = variant?;
+                         check_alignments(&self.core, &self.slots, &variant.whole.interface, false)?;
+diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
+index ce2a2a2..5d6b14b 100644
+--- a/crates/metal2vulkan-runtime/src/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
+@@ -35,6 +35,8 @@ pub(crate) struct KernelKey {
+     pub(crate) required: Option<[u32; 3]>,
+     pub(crate) srgb: u128,
+     pub(crate) words: u32,
++    pub(crate) storage_sint: u128,
++    pub(crate) storage_uint: u128,
+ }
+ 
+ /// What one content compiles to.
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 810b539..e469ee8 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -76,15 +76,18 @@ use crate::times::host_time;
+ use ash::vk;
+ use metal2vulkan::cache::Hash256;
+ use metal2vulkan::device::{VkLimit, KERNEL_BUFFER_BINDINGS};
+-use metal2vulkan::error::{Capability, Error as TranslationError, Feature, Needs, Unsupported};
++use metal2vulkan::error::{
++    Capability, Error as TranslationError, Feature, Needs, RuntimeInput, Unsupported,
++};
+ use metal2vulkan::library::{CompiledFunction, FunctionCompileKey};
+ use metal2vulkan::metal::{BindingAccess, BindingType};
+ use metal2vulkan::pipeline::{
+     arena_bytes, threadgroup_constants, AccessSet, BindingSource, BufferKind, CombinedSampler,
+     ComputePipeline, ComputePipelineDescriptor, DescriptorSetLayout, FunctionDescriptor,
+     KernelVariant, LinkedFunctions, LoweringInputs, NumberedSampler, PrecisionNote, PushField,
+-    PushLoc, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
+-    StageEntries, StageSource, TextureAccess, GRID_TILE_THREADS,
++    PushLoc, RuntimeFact, SampledType, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey,
++    Stage, StageEntries, StageSource, StorageImageChoice, StorageImageClass, TextureAccess,
++    GRID_TILE_THREADS,
+ };
+ use metal2vulkan::Budget;
+ use std::ffi::CString;
+@@ -167,6 +170,11 @@ pub(crate) struct PipelineInner {
+     /// variants are lowered from and kept under ([`PipelineInner::variant`]). `None` for a
+     /// kernel the consumer compiled, which has none.
+     source: Option<(ComputePipelineDescriptor, KernelKey)>,
++    /// Texture slots whose integer storage format numeric type (`Sint` vs `Uint`) was supplied as
++    /// a `StorageTextureFormat` runtime input at pipeline creation (`bit i` = slot `i`): `compiled`
++    /// uses `Sint` for these slots, and `encoder.rs` selects a `Uint` variant on demand when a
++    /// `Uint` texture is bound there.
++    format_slots: u128,
+ }
+ 
+ /// What one compute pipeline content ([`KernelKey`]) compiles to, shared by every state of it
+@@ -1081,17 +1089,41 @@ impl crate::Device {
+             }));
+         }
+         let core = self.core();
+-        let key = KernelKey {
+-            pipeline: core.translator.compute_pipeline_key(descriptor),
+-            required: descriptor.required_threads_per_threadgroup,
+-            srgb: 0,
+-            words: 0,
+-        };
+-        let compiled = match core.kernels.find(&key) {
+-            Some(compiled) => compiled,
+-            None => {
+-                let compiled = Arc::new(Compiled::of(core, descriptor, (0, 0))?);
+-                core.kernels.keep(key.clone(), compiled, &core.counters)
++        let base_pipeline = core.translator.compute_pipeline_key(descriptor);
++        let mut storage_sint = 0u128;
++        let (key, compiled) = loop {
++            let key = KernelKey {
++                pipeline: base_pipeline.clone(),
++                required: descriptor.required_threads_per_threadgroup,
++                srgb: 0,
++                words: 0,
++                storage_sint,
++                storage_uint: 0,
++            };
++            if let Some(compiled) = core.kernels.find(&key) {
++                break (key, compiled);
++            }
++            match Compiled::of(core, descriptor, (0, 0, storage_sint, 0)) {
++                Ok(compiled) => {
++                    let compiled =
++                        core.kernels
++                            .keep(key.clone(), Arc::new(compiled), &core.counters);
++                    break (key, compiled);
++                }
++                Err(Error::Translation {
++                    error:
++                        TranslationError::NeedsInput(RuntimeInput::StorageTextureFormat { slot }),
++                    ..
++                }) if matches!(descriptor.kernel, StageSource::Function(_))
++                    && slot.stage == Stage::Kernel
++                    && slot.class == SlotClass::Texture
++                    && slot.index < TEXTURE_SLOTS
++                    && (storage_sint >> slot.index) & 1 == 0
++                    && storage_sint.count_ones() < 16 =>
++                {
++                    storage_sint |= 1u128 << slot.index;
++                }
++                Err(error) => return Err(error),
+             }
+         };
+         let numbered = number(core, &compiled.whole.interface, sampler_ids)?;
+@@ -1102,6 +1134,7 @@ impl crate::Device {
+                 compiled,
+                 numbered,
+                 source,
++                format_slots: storage_sint,
+             }),
+         })
+     }
+@@ -1116,7 +1149,7 @@ impl Compiled {
+     fn of(
+         core: &Arc<Core>,
+         descriptor: &ComputePipelineDescriptor,
+-        (srgb, words): (u128, u32),
++        (srgb, words, storage_sint, storage_uint): (u128, u32, u128, u128),
+     ) -> Result<Compiled, Error> {
+         let core = Arc::clone(core);
+         let budget = Budget::standard();
+@@ -1149,6 +1182,30 @@ impl Compiled {
+                         index,
+                     })
+                     .collect();
++                for index in 0..TEXTURE_SLOTS {
++                    let numeric = if (storage_sint >> index) & 1 == 1 {
++                        Some(SampledType::Sint)
++                    } else if (storage_uint >> index) & 1 == 1 {
++                        Some(SampledType::Uint)
++                    } else {
++                        None
++                    };
++                    if let Some(numeric) = numeric {
++                        let mut choice = StorageImageChoice::new(
++                            metal2vulkan::vk::Format::UNDEFINED,
++                            StorageImageClass::Identity,
++                        );
++                        choice.numeric = Some(numeric);
++                        inputs.storage_images.insert(
++                            SlotRef {
++                                stage: Stage::Kernel,
++                                class: SlotClass::Texture,
++                                index,
++                            },
++                            choice,
++                        );
++                    }
++                }
+                 let plain = translating(&core, || {
+                     translator.kernel_inputs_read(function, &inputs, &budget, entries)
+                 })
+@@ -1726,29 +1783,7 @@ pub(crate) fn interface(
+                     per_simdgroup: bytes_per_simdgroup,
+                 }
+             }
+-            RuntimeFact::EmulatedSimdgroups
+-            | RuntimeFact::ThreadsPerThreadgroup
+-            | RuntimeFact::ThreadgroupMemoryLength { .. }
+-            | RuntimeFact::LocalSizeLimits
+-            | RuntimeFact::DispatchGrid
+-            | RuntimeFact::IndirectGroupCount
+-            | RuntimeFact::PartialThreadgroups
+-            | RuntimeFact::GridTiles
+-            | RuntimeFact::DeviceAddresses { .. } => {}
+-            // Every kernel's pipeline on a device that binds its buffers is made with robust
+-            // buffer access 2 for its storage buffers (`kernel_robustness`), and each binding of
+-            // set 0 is its slot's buffer (`crate::bound`).
+-            RuntimeFact::RobustStorageBuffers => {}
+-            // The stage-in region, which the encoder pushes (`FieldValue::StageInRegion`).
+-            RuntimeFact::StageInRegion => {}
+-            // What the translator checks against the descriptor when it compiles, and nothing on
+-            // the device reads.
+-            RuntimeFact::CallStackDepth { .. } | RuntimeFact::OpenClMode => {}
+-            // `RuntimeFact` is non-exhaustive: a fact this match does not name is one the encoder
+-            // does not supply, and the refusal names it.
+-            fact => {
+-                return Err(KernelInputKind::RuntimeFact { fact: fact.name() });
+-            }
++            fact => check_passthrough_runtime_fact(&fact)?,
+         }
+     }
+     let mut buffers = Vec::new();
+@@ -2013,6 +2048,41 @@ pub(crate) fn interface(
+     })
+ }
+
++/// Validates a bind/compile-time [`RuntimeFact`] that `interface` needs no extra per-slot state
++/// to accept, returning [`KernelInputKind::RuntimeFact`] for unsupported stages, classes or slots.
++fn check_passthrough_runtime_fact(fact: &RuntimeFact) -> Result<(), KernelInputKind> {
++    match *fact {
++        RuntimeFact::EmulatedSimdgroups
++        | RuntimeFact::ThreadsPerThreadgroup
++        | RuntimeFact::ThreadgroupMemoryLength { .. }
++        | RuntimeFact::LocalSizeLimits
++        | RuntimeFact::DispatchGrid
++        | RuntimeFact::IndirectGroupCount
++        | RuntimeFact::PartialThreadgroups
++        | RuntimeFact::GridTiles
++        | RuntimeFact::DeviceAddresses { .. }
++        // Every kernel's pipeline on a device that binds its buffers is made with robust
++        // buffer access 2 for its storage buffers (`kernel_robustness`), and each binding of
++        // set 0 is its slot's buffer (`crate::bound`).
++        | RuntimeFact::RobustStorageBuffers
++        // The stage-in region, which the encoder pushes (`FieldValue::StageInRegion`).
++        | RuntimeFact::StageInRegion
++        // What the translator checks against the descriptor when it compiles, and nothing on
++        // the device reads.
++        | RuntimeFact::CallStackDepth { .. }
++        | RuntimeFact::OpenClMode => Ok(()),
++        // Integer storage-texture numeric type (`Sint` / `Uint`), resolved into variant
++        // pipelines by `Compiled::of` and bound on demand by the compute encoder.
++        RuntimeFact::StorageTextureNumericType { slot }
++            if slot.stage == Stage::Kernel
++                && slot.class == SlotClass::Texture
++                && slot.index < TEXTURE_SLOTS => Ok(()),
++        // `RuntimeFact` is non-exhaustive: a fact this match does not name is one the encoder
++        // does not supply, and the refusal names it.
++        fact => Err(KernelInputKind::RuntimeFact { fact: fact.name() }),
++    }
++}
++
+ /// The refusal of a kernel that reads what the compute encoder does not supply, of `kind`.
+ pub(crate) fn gap(kind: KernelInputKind) -> Error {
+     Error::Unsupported(Gap::KernelInput { kind })
+@@ -2392,6 +2462,7 @@ impl ComputePipelineState {
+                 compiled: Arc::new(compiled),
+                 numbered: Numbered::default(),
+                 source: None,
++                format_slots: 0,
+             }),
+         })
+     }
+@@ -2419,19 +2490,31 @@ impl PipelineInner {
+     /// Err: the translator's errors of its lowering, as the state's creation reports them;
+     /// [`Gap::KernelInput`] of a constexpr sampler where it samples one the state's module does
+     /// not.
+-    pub(crate) fn variant(&self, srgb: u128, words: u32) -> Option<Result<Arc<Compiled>, Error>> {
++    pub(crate) fn format_slots(&self) -> u128 {
++        self.format_slots
++    }
++
++    pub(crate) fn variant(
++        &self,
++        srgb: u128,
++        words: u32,
++        storage_sint: u128,
++        storage_uint: u128,
++    ) -> Option<Result<Arc<Compiled>, Error>> {
+         let core = self.core();
+         let (descriptor, key) = self.source.as_ref()?;
+         let key = KernelKey {
+             srgb,
+             words,
++            storage_sint,
++            storage_uint,
+             ..key.clone()
+         };
+         if let Some(compiled) = core.kernels.find(&key) {
+             return Some(Ok(compiled));
+         }
+-        let made =
+-            Compiled::of(core, descriptor, (srgb, words)).and_then(|compiled| {
++        let made = Compiled::of(core, descriptor, (srgb, words, storage_sint, storage_uint))
++            .and_then(|compiled| {
+                 match covers(&self.compiled.whole.interface, &compiled.whole.interface) {
+                     true => Ok(core.kernels.keep(key, Arc::new(compiled), &core.counters)),
+                     false => Err(gap(KernelInputKind::ConstexprSampler)),
+@@ -2910,3 +2993,48 @@ impl crate::kept::Handle for ComputePipelineState {
+         Arc::as_ptr(&object.inner) as *const () as usize
+     }
+ }
++
++#[cfg(test)]
++mod interface_tests {
++    use super::*;
++
++    #[test]
++    fn storage_texture_numeric_type_accepts_kernel_texture_slots_only() {
++        for index in [0, TEXTURE_SLOTS - 1] {
++            let fact = RuntimeFact::StorageTextureNumericType {
++                slot: SlotRef {
++                    stage: Stage::Kernel,
++                    class: SlotClass::Texture,
++                    index,
++                },
++            };
++            assert_eq!(check_passthrough_runtime_fact(&fact), Ok(()));
++        }
++
++        for slot in [
++            SlotRef {
++                stage: Stage::Kernel,
++                class: SlotClass::Texture,
++                index: TEXTURE_SLOTS,
++            },
++            SlotRef {
++                stage: Stage::Fragment,
++                class: SlotClass::Texture,
++                index: 0,
++            },
++            SlotRef {
++                stage: Stage::Kernel,
++                class: SlotClass::Buffer,
++                index: 0,
++            },
++        ] {
++            let fact = RuntimeFact::StorageTextureNumericType { slot };
++            assert_eq!(
++                check_passthrough_runtime_fact(&fact),
++                Err(KernelInputKind::RuntimeFact {
++                    fact: "StorageTextureNumericType",
++                })
++            );
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 8d9480c..f485d8e 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -549,6 +549,8 @@ impl crate::Device {
+             required: None,
+             srgb: 0,
+             words: 0,
++            storage_sint: 0,
++            storage_uint: 0,
+         };
+         let compiled = match core.kernels.find_render(&key) {
+             Some(compiled) => compiled,
+diff --git a/crates/metal2vulkan-runtime/src/tests/kernel_map.rs b/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
+index 0655cb1..774c276 100644
+--- a/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
+@@ -198,6 +198,8 @@ mod on_device {
+                 required: descriptor.required_threads_per_threadgroup,
+                 srgb: 0,
+                 words: 0,
++                storage_sint: 0,
++                storage_uint: 0,
+             };
+             let held = (core.kernels.find(&key(&tiled))).expect("the tiled kernel");
+             let ours = (core.kernels.find(&key(&observing))).expect("the observing kernel");
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index 81a055eec..b5a0919a4 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1827,7 +1827,9 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
+             | RuntimeFact::ImageViewShape { .. }
+             | RuntimeFact::TexelBufferRange { .. }
+             | RuntimeFact::HeapNumericType { .. }
+-            | RuntimeFact::StorageTextureNumericType { .. }
++            // RuntimeFact::StorageTextureNumericType is sourced at pipeline creation via
++            // LoweringInputs.storage_images (Sint default) and dispatch-time Uint variants in
++            // metal2vulkan-runtime (OneiOS patch 0015).
+             | RuntimeFact::BicubicTexels { .. }
+             | RuntimeFact::SparseTexture { .. }
+             | RuntimeFact::SrgbTexture { .. }

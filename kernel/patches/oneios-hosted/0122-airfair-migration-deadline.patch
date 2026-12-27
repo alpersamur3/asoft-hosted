@@ -1,0 +1,84 @@
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -91,6 +91,10 @@
+ #include <kern/syscall_subr.h>
+ #include <kern/policy_internal.h>
+ #include <kern/mach_filter.h>
++#if XNU_HOSTED
++#include <kern/startup.h>
++#include <string.h>
++#endif
+ 
+ #include <vm/vm_map_xnu.h>
+ 
+@@ -914,6 +918,35 @@
+ 	return mach_msg_overwrite_trap(args);
+ }
+ 
++#if XNU_HOSTED
++static TUNABLE(bool, oneios_airfair_deadline, "oneios-airfair-deadline", false);
++extern void proc_selfname(char *, int);
++
++// AirFair in iOS 27.2.1 synchronously exchanges these four MIG messages
++// during initialization, with neither a send nor a receive deadline. Match
++// both sizes as well as the ID because Mach message IDs are local to a server.
++static bool
++oneios_airfair_migration_rpc(mach_msg_option64_t options, mach_msg_id_t id,
++    mach_msg_size_t send_size, mach_msg_size_t receive_size)
++{
++	static const struct {
++		mach_msg_size_t send;
++		mach_msg_size_t receive;
++	} sizes[] = {{64, 220}, {164, 44}, {84, 80}, {24, 60}};
++
++	if (!(options & MACH64_RCV_MSG) ||
++	    (options & (MACH64_SEND_TIMEOUT | MACH64_RCV_TIMEOUT)) ||
++	    id < 1200 || id >= 1200 + (int)(sizeof(sizes) / sizeof(sizes[0]))) {
++		return false;
++	}
++
++	// After an interrupted receive, libsyscall retries with the same ID
++	// and receive size, but drops MACH64_SEND_MSG and the send size.
++	return receive_size == sizes[id - 1200].receive &&
++	       send_size == ((options & MACH64_SEND_MSG) ? sizes[id - 1200].send : 0);
++}
++#endif
++
+ /*
+  *  Routine:    mach_msg2_trap [mach trap]
+  *  Purpose:
+@@ -962,6 +995,33 @@
+ 		}
+ 	}
+ 
++#if XNU_HOSTED
++	if (__improbable(oneios_airfair_deadline) &&
++	    msg_timeout == MACH_MSG_TIMEOUT_NONE &&
++	    oneios_airfair_migration_rpc(option64, (mach_msg_id_t)(mv_id >> 32),
++	    !(option64 & MACH64_SEND_MSG) ? 0 : ((option64 & MACH64_MSG_VECTOR) ?
++	    msg_vec.msgv_send_size : (mach_msg_size_t)(mb_ss >> 32)),
++	    (option64 & MACH64_MSG_VECTOR) ? msg_vec.msgv_rcv_size : (mach_msg_size_t)rs_pr)) {
++		char name[64] = "";
++		proc_selfname(name, sizeof(name));
++		if (strcmp(name, "com.apple.migrationpluginwrapper") == 0) {
++			// Let a live server reply normally. If the hosted FairPlay
++			// channel stalls, return the real Mach timeout to AirFair.
++			// AirTraffic can then finish loading its other sync clients.
++			if (option64 & MACH64_SEND_MSG) {
++				option64 |= MACH64_SEND_TIMEOUT;
++			}
++			option64 |= MACH64_RCV_TIMEOUT;
++			msg_timeout = 30000;
++			static unsigned logged;
++			if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) {
++				printf("oneios-migration: AirFair MIG %d uses a 30 s IPC deadline\n",
++				    (mach_msg_id_t)(mv_id >> 32));
++			}
++		}
++	}
++#endif
++
+ 	if (option64 & MACH64_SEND_MSG) {
+ 		mach_msg_send_uctx_t send_uctx = {
+ 			.send_header = {

@@ -1,0 +1,25 @@
+[package]
+name = "oneios-gunyah"
+description = "Opt-in Gunyah / crosvm hardware-virtualization VM runner for OneiOS (Session ABI 1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "oneios_gunyah"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oneios-gunyah"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+onebridges.workspace = true
+oneios-switches.workspace = true
+xh-core.workspace = true
+
+[lints]
+workspace = true

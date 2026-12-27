@@ -1,0 +1,206 @@
+Program-scope textures and samplers (MSL 3.2, !air.global_bindings) become [[texture(n)]] / [[sampler(n)]] parameters, as program-scope buffers already do.
+Reader: the iPhone Duo's wallpaper, MercuryPosterExtension's V68::Sky::frag (iOS 27.3 24C69), which reads V68::Sky::l8Texture.
+
+diff --git a/crates/metal2vulkan-air/src/canon/global_binding.rs b/crates/metal2vulkan-air/src/canon/global_binding.rs
+index 3ed40f7e5..b7c3a4b3f 100644
+--- a/crates/metal2vulkan-air/src/canon/global_binding.rs
++++ b/crates/metal2vulkan-air/src/canon/global_binding.rs
+@@ -1,4 +1,4 @@
+-//! Program-scope buffer bindings as buffer parameters.
++//! Program-scope buffer, texture and sampler bindings as parameters.
+ //!
+ //! MSL 3.2 lets a program bind a buffer at program scope (`constant T * constant p
+ //! [[buffer(n)]];`), which every function may read. `xcrun metal` 32023.922 makes it a
+@@ -13,10 +13,15 @@
+ //! else one `expand` adds, shared by the bindings of one role and type. Lowering then binds an
+ //! added parameter where a `[[buffer(n)]]` parameter binds.
+ //!
++//! A texture and a sampler bound at program scope are the same shape: the global holds the texture's
++//! handle, a device-space pointer, or the sampler's, a constant-space one, and each use loads it. The
++//! iPhone Duo's wallpaper (`V68::Sky::frag`, iOS 27.3) reads its textures so. Each load becomes a read
++//! of a `[[texture(n)]]` or `[[sampler(n)]]` parameter in the same way.
++//!
+ //! Three shapes stay refused, each where it is found: an added parameter whose slot another
+ //! parameter of the entry binds ([`shared_slot`]), and, through what pruning keeps, any read of a
+-//! binding that did not become a parameter ([`left`]): a texture's, a sampler's or threadgroup
+-//! memory's, or another read of a buffer's.
++//! binding that did not become a parameter ([`left`]): threadgroup memory's, an array's, or another
++//! read of a buffer's, a texture's or a sampler's than a load of what the global holds.
+ 
+ use crate::abi::{AbiInt, EntryPoint, GlobalBinding, ParamBinding, ParamRole, Slot};
+ use crate::budget::Meter;
+@@ -27,21 +32,27 @@ use super::interface;
+ use super::rewrite::{append_params, apply, scoped, BodyEdit};
+ 
+ /// The space of the pointer a load of binding `b`'s global reads, where `expand` makes such a load
+-/// a parameter: `b` binds one buffer of the device or constant space at a stated slot.
+-fn buffer_space(b: &GlobalBinding) -> Option<AddrSpace> {
++/// a parameter: `b` binds one buffer of the device or constant space, one texture or one sampler, at
++/// a stated slot.
++fn held_space(b: &GlobalBinding) -> Option<AddrSpace> {
++    let one = |slot: &Slot| {
++        matches!(
++            slot,
++            Slot {
++                index: AbiInt::Const(_),
++                count: AbiInt::Const(1)
++            }
++        )
++    };
+     match &b.role {
+         ParamRole::Buffer(arg)
+             if matches!(arg.space, AddrSpace::Device | AddrSpace::Constant)
+-                && matches!(
+-                    arg.location,
+-                    Slot {
+-                        index: AbiInt::Const(_),
+-                        count: AbiInt::Const(1)
+-                    }
+-                ) =>
++                && one(&arg.location) =>
+         {
+             Some(arg.space)
+         }
++        ParamRole::Texture(arg) if one(&arg.location) => Some(AddrSpace::Device),
++        ParamRole::Sampler { location } if one(location) => Some(AddrSpace::Constant),
+         _ => None,
+     }
+ }
+@@ -67,10 +78,10 @@ fn bound<'b>(
+         return None;
+     };
+     let b = bindings.iter().find(|b| b.global == *g)?;
+-    (parts.types.ptr_space(ty) == Some(buffer_space(b)?)).then_some(b)
++    (parts.types.ptr_space(ty) == Some(held_space(b)?)).then_some(b)
+ }
+ 
+-/// Make each load of a bound buffer's pointer in the entry `ep`'s `body` a read of a parameter
++/// Make each load of a bound buffer's, texture's or sampler's pointer in the entry `ep`'s `body` a read of a parameter
+ /// (see the module), returning the new body and the parameters added for them (none, and `body`
+ /// unchanged, when it loads none).
+ pub(super) fn expand(
+@@ -149,9 +160,9 @@ fn own(ep: &EntryPoint, b: &GlobalBinding) -> Option<u32> {
+         .map(|p| p.param)
+ }
+ 
+-/// Refuse the first of the `added` parameters whose buffer slot a present parameter of the entry
+-/// `params`, or an earlier added one, also binds: Metal reads the one buffer bound there through
+-/// both, which two parameters do not model.
++/// Refuse the first of the `added` parameters whose slot a present parameter of the entry `params`,
++/// or an earlier added one, also binds: Metal reads the one resource bound there through both, which
++/// two parameters do not model.
+ pub(super) fn shared_slot(
+     name: &DiagName,
+     params: &[ParamBinding],
+@@ -180,7 +191,7 @@ pub(super) fn left(
+     let Some(b) = bindings.iter().find(|b| kept(b.global)) else {
+         return Ok(());
+     };
+-    let feature = match buffer_space(b) {
++    let feature = match held_space(b) {
+         Some(_) => Feature::ProgramScopeRead,
+         None => Feature::ProgramScopeResource,
+     };
+diff --git a/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs b/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs
+index 168e62ae7..c875e64b5 100644
+--- a/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs
++++ b/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs
+@@ -212,3 +212,68 @@ fn a_bound_global_read_otherwise_is_refused() {
+         Feature::ProgramScopeResource
+     );
+ }
++
++/// A texture and a sampler bound at program scope, each loaded twice, become one `[[texture(n)]]` and
++/// one `[[sampler(n)]]` parameter; an array of textures stays refused.
++#[test]
++fn bound_textures_and_samplers_become_parameters() {
++    let texture = |index: u32, count: u32| {
++        ParamRole::Texture(crate::abi::TextureArg {
++            location: crate::abi::Slot {
++                index: AbiInt::Const(index),
++                count: AbiInt::Const(count),
++            },
++            access: Access::Sample,
++            raster_order_group: None,
++        })
++    };
++    let run = |count: u32| {
++        let mut m = ModuleBuilder::new();
++        let globals = [bound_global(&mut m, "t"), bound_global(&mut m, "s")];
++        let void = m.void();
++        let i64t = m.int(64);
++        let dev = m.ptr(AddrSpace::Device);
++        let cst = m.ptr(AddrSpace::Constant);
++        let fty = m.fn_ty(void, &[dev]);
++        let addrs = globals.map(|g| m.global_addr(g));
++        let mut f = m.define("k", fty);
++        for (space, addr) in [(dev, addrs[0]), (cst, addrs[1]), (dev, addrs[0]), (cst, addrs[1])] {
++            let held = load(&mut f, space, addr);
++            let bits = f.push(
++                i64t,
++                InstKind::Cast {
++                    op: CastOp::PtrToInt,
++                    v: held,
++                },
++            );
++            store(&mut f, bits, arg(0));
++        }
++        f.ret(None);
++        let k = f.finish();
++        let module = m.finish().unwrap();
++        let mut abi = abi(vec![kernel(k, vec![buffer(0, 0)])], Vec::new());
++        abi.global_bindings = vec![
++            binding(globals[0], texture(4, count), "t"),
++            binding(
++                globals[1],
++                ParamRole::Sampler {
++                    location: crate::abi::Slot {
++                        index: AbiInt::Const(2),
++                        count: AbiInt::Const(1),
++                    },
++                },
++                "s",
++            ),
++        ];
++        specialize(module, &abi, &request(&[]), &mut meter())
++    };
++    let e = run(1).unwrap();
++    assert_eq!(e.ep.params.len(), 3);
++    assert_eq!(e.ep.params[1].role, texture(4, 1));
++    assert!(matches!(
++        &e.ep.params[2].role,
++        ParamRole::Sampler { location } if location.index == AbiInt::Const(2)
++    ));
++    assert_eq!(e.module.parts().globals.len(), 0, "{}", body_text(&e));
++    assert_eq!(refusal(run(2)), Feature::ProgramScopeResource);
++}
+diff --git a/crates/metal2vulkan-air/src/error.rs b/crates/metal2vulkan-air/src/error.rs
+index d3b0f9dc9..5bc6e05e8 100644
+--- a/crates/metal2vulkan-air/src/error.rs
++++ b/crates/metal2vulkan-air/src/error.rs
+@@ -831,8 +831,8 @@ pub enum Feature {
+     /// its pixel holds or a color's coverage mask, or a store to the samples of a coverage mask.
+     /// Tile functions and fragment imageblocks run on single-sample passes only.
+     Imageblocks,
+-    /// A texture, a sampler or threadgroup memory bound at program scope (MSL 3.2's
+-    /// `!air.global_bindings`), one or an array, that the entry reads: only a bound buffer becomes
++    /// Threadgroup memory, or an array of textures or samplers, bound at program scope (MSL 3.2's
++    /// `!air.global_bindings`), that the entry reads: only one buffer, texture or sampler becomes
+     /// a parameter. Metal takes each: an Apple M3 Max under macOS 27.0.1 runs kernels that read a
+     /// bound texture and sampler, a bound sampler array and bound threadgroup memory.
+     /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
+diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
+index 0c364de62..ae14644b9 100644
+--- a/crates/metal2vulkan/src/error/mod.rs
++++ b/crates/metal2vulkan/src/error/mod.rs
+@@ -1007,8 +1007,8 @@ pub enum Feature {
+     /// Metal's) set to a value whose effect the translation has not built: the property it names
+     /// ([`PrivateRenderField`]). Metal's answer for each was measured; building it is open work.
+     PrivateRenderState(PrivateRenderField),
+-    /// A texture, a sampler or threadgroup memory bound at program scope (MSL 3.2's
+-    /// `!air.global_bindings`), one or an array, that the entry reads: only a bound buffer becomes
++    /// Threadgroup memory, or an array of textures or samplers, bound at program scope (MSL 3.2's
++    /// `!air.global_bindings`), that the entry reads: only one buffer, texture or sampler becomes
+     /// a parameter. Metal takes each: an Apple M3 Max under macOS 27.0.1 runs kernels that read a
+     /// bound texture and sampler, a bound sampler array and bound threadgroup memory.
+     /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)

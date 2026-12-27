@@ -1,0 +1,174 @@
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 433e88a..a83f813 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -62,6 +62,9 @@
+ #include <net/if_var.h>                 /* for if_down_all() */
+ #include <sys/buf_internal.h>           /* for count_busy_buffers() */
+ #include <sys/mount_internal.h>         /* for vfs_unmountall() */
++#if XNU_HOSTED
++#include <sys/oneios_hosted_poweroff.h>
++#endif
+ #include <mach/task.h>                  /* for task_suspend() */
+ #include <sys/sysproto.h>               /* abused for sync() */
+ #include <kern/clock.h>                 /* for delay_for_interval() */
+@@ -298,7 +301,14 @@ reboot_kernel(int howto, char *message)
+ #endif /* DEVELOPMENT || DEBUG */
+ 		{
+ 			startTime = mach_absolute_time();
+-			vfs_unmountall(FALSE);
++#if XNU_HOSTED
++			if (oneios_hosted_normal_poweroff(howto)) {
++				vfs_unmountall_hosted_poweroff();
++			} else
++#endif
++			{
++				vfs_unmountall(FALSE);
++			}
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+ 		}
+ 
+diff --git a/bsd/sys/mount_internal.h b/bsd/sys/mount_internal.h
+index 21456ac..38bfe1b 100644
+--- a/bsd/sys/mount_internal.h
++++ b/bsd/sys/mount_internal.h
+@@ -455,6 +455,9 @@ int vfs_switch_root(const char *, const char *, vfs_switch_root_flags_t);
+ 
+ int     vfs_mountroot(void);
+ void    vfs_unmountall(int only_non_system);
++#if XNU_HOSTED
++void    vfs_unmountall_hosted_poweroff(void);
++#endif
+ int     safedounmount(struct mount *, int, vfs_context_t);
+ int     dounmount(struct mount *, int, int, vfs_context_t);
+ void    dounmount_submounts(struct mount *, int, vfs_context_t);
+diff --git a/bsd/sys/oneios_hosted_poweroff.h b/bsd/sys/oneios_hosted_poweroff.h
+new file mode 100644
+index 0000000..362cf43
+--- /dev/null
++++ b/bsd/sys/oneios_hosted_poweroff.h
+@@ -0,0 +1,21 @@
++/* OneiOS: policy shared by the hosted shutdown caller, VFS, and host tests. */
++#ifndef _SYS_ONEIOS_HOSTED_POWEROFF_H_
++#define _SYS_ONEIOS_HOSTED_POWEROFF_H_
++
++#include <sys/mount.h>
++#include <sys/reboot.h>
++
++static inline int
++oneios_hosted_normal_poweroff(int howto)
++{
++	/* No ordinary restart, update, quick, delayed, panic, or no-sync path. */
++	return howto == RB_HALT;
++}
++
++static inline int
++oneios_hosted_readonly_root(unsigned int flags)
++{
++	return (flags & (MNT_ROOTFS | MNT_RDONLY)) == (MNT_ROOTFS | MNT_RDONLY);
++}
++
++#endif /* _SYS_ONEIOS_HOSTED_POWEROFF_H_ */
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..28138ac 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -82,6 +82,9 @@
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+ #include <sys/mount_internal.h>
++#if XNU_HOSTED
++#include <sys/oneios_hosted_poweroff.h>
++#endif
+ #include <sys/time.h>
+ #include <sys/lock.h>
+ #include <sys/vnode.h>
+@@ -4272,8 +4275,28 @@ struct unmount_info {
+ 	int     u_busy; // EBUSY failed unmounts
+ 	int     u_count; // Total volumes iterated
+ 	int     u_only_non_system;
++	int     u_hosted_poweroff;
+ };
+ 
++#if XNU_HOSTED
++extern int native_verified_block_root_authorized(dev_t device);
++
++static int
++oneios_hosted_immutable_root(mount_t mp)
++{
++	if (!oneios_hosted_readonly_root(mp->mnt_flag)) {
++		return 0;
++	}
++	vnode_t devvp = vfs_devvp(mp);
++	if (!devvp) {
++		return 0;
++	}
++	dev_t device = vnode_isblk(devvp) ? vnode_specrdev(devvp) : NODEV;
++	vnode_put(devvp);
++	return device != NODEV && native_verified_block_root_authorized(device);
++}
++#endif
++
+ static int
+ unmount_callback(mount_t mp, void *arg)
+ {
+@@ -4283,6 +4306,19 @@ unmount_callback(mount_t mp, void *arg)
+ 
+ 	uip->u_count++;
+ 
++#if XNU_HOSTED
++	/*
++	 * The host will discard this verified, physically read-only disk when
++	 * the guest halts. Avoid forced vflush of its root during the final sweep;
++	 * other mounts, including Data, are always processed normally.
++	 */
++	if (uip->u_hosted_poweroff && oneios_hosted_immutable_root(mp)) {
++		printf("oneios-poweroff: leaving verified read-only root mounted until host exit\n");
++		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
++		return VFS_RETURNED;
++	}
++#endif
++
+ 	mntname = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_NOFAIL);
+ 	strlcpy(mntname, mp->mnt_vfsstat.f_mntonname, MAXPATHLEN);
+ 
+@@ -4314,8 +4350,8 @@ unmount_callback(mount_t mp, void *arg)
+  * of mounting to avoid dependencies.
+  * Busy mounts are retried.
+  */
+-__private_extern__ void
+-vfs_unmountall(int only_non_system)
++static void
++vfs_unmountall_internal(int only_non_system, int hosted_poweroff)
+ {
+ 	int mounts, sec = 1;
+ 	struct unmount_info ui;
+@@ -4332,6 +4368,7 @@ vfs_unmountall(int only_non_system)
+ retry:
+ 	ui.u_errs = ui.u_busy = ui.u_count = 0;
+ 	ui.u_only_non_system = only_non_system;
++	ui.u_hosted_poweroff = hosted_poweroff;
+ 	// avoid vfs_iterate deadlock in dounmount(), use VFS_ITERATE_CB_DROPREF
+ 	vfs_iterate(VFS_ITERATE_CB_DROPREF | VFS_ITERATE_TAIL_FIRST, unmount_callback, &ui);
+ 	mounts = mount_getvfscnt();
+@@ -4363,6 +4400,20 @@ out:
+ 	}
+ }
+ 
++__private_extern__ void
++vfs_unmountall(int only_non_system)
++{
++	vfs_unmountall_internal(only_non_system, 0);
++}
++
++#if XNU_HOSTED
++__private_extern__ void
++vfs_unmountall_hosted_poweroff(void)
++{
++	vfs_unmountall_internal(0, 1);
++}
++#endif
++
+ /*
+  * vfs_shutdown_in_progress --
+  *

@@ -1,0 +1,289 @@
+An integer imageblock slice written to a texture (air.write_imageblock_slice_to_texture_2d, integer texels) takes the numeric type of the bound texture (RuntimeInput::StorageTextureFormat). The state's own content is lowered for a signed texture; a dispatch that binds an unsigned one takes a variant lowered for it.
+Readers: CMImaging's rwppCornerResponseShort and rwppCornerDetectFirstPass4x4Short, NRFV4's postDemosaicProcStage_dotFix and kernelRawDFPackSyntheticReference (iOS 27.3 24C69, the camera's photo path).
+
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 4aa9879b3..514da1588 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1382,15 +1382,28 @@ impl ComputeCommandEncoder {
+                 plane_handles,
+             };
+             self.facts.chroma = chroma;
++            // The texture slots whose integer writes take the bound texture's numeric type: the
++            // state's own content takes a signed one, so an unsigned one there moves its slot.
++            let mut numeric = state.numeric();
++            for slot in (0..TEXTURE_SLOTS).filter(|&slot| numeric.sint >> slot & 1 == 1) {
++                if let Some(Some(t)) = self.textures.get(slot as usize) {
++                    if metal2vulkan::metal::format::sampled_type(t.descriptor().pixel_format)
++                        == Some(metal2vulkan::pipeline::SampledType::Uint)
++                    {
++                        numeric.uint |= 1 << slot;
++                    }
++                }
++            }
++            numeric.sint &= !numeric.uint;
+             // The variant of those slots and of the buffers bound at a multiple of 4 below their
+             // argument's alignment, which holds each to what its accesses need, as it checks. A
+             // kernel the consumer compiled has none: its own module refuses such a buffer, and a
+             // 4:2:2 texture it would read.
+-            self.facts.variant = match (first, words, chroma.any()) {
++            self.facts.variant = match (first, words, chroma.any() || numeric.uint != 0) {
+                 (None, 0, false) => None,
+                 (first, words, _) => {
+                     let twins = first.map_or([0, 0], |_| [srgb, bgra]);
+-                    match state.variant(twins, words, chroma) {
++                    match state.variant(twins, words, chroma, numeric) {
+                         Some(variant) => {
+                             let variant = variant?;
+                             check_alignments(
+diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
+index 38db6ae7a..c676cb667 100644
+--- a/crates/metal2vulkan-runtime/src/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
+@@ -47,6 +47,17 @@ pub(crate) struct KernelKey {
+     pub(crate) words: u64,
+     pub(crate) arrays: u8,
+     pub(crate) chroma: Chroma,
++    pub(crate) numeric: Numeric,
++}
++
++/// The kernel's texture slots whose integer imageblock slice takes the numeric type of the texture
++/// bound there (`RuntimeInput::StorageTextureFormat`), bit `i` slot `i`: those lowered for a signed
++/// texture and those for an unsigned one. Empty for every kernel that needs no such input and for
++/// a render state.
++#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct Numeric {
++    pub(crate) sint: u128,
++    pub(crate) uint: u128,
+ }
+ 
+ /// Where a content's functions read a texture that only a function lowered for it reads as
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 19e6ad3f5..651f6bbac 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -67,7 +67,7 @@ use crate::encoder::{
+ };
+ use crate::error::{Error, Gap, IndirectCommandsKind, KernelInputKind, Refusal};
+ use crate::hazard::Access;
+-use crate::kernel_map::{Chroma, KernelKey};
++use crate::kernel_map::{Chroma, KernelKey, Numeric};
+ use crate::reaper::{Free, Job};
+ use crate::ring::CHUNK;
+ use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr};
+@@ -77,7 +77,7 @@ use ash::vk;
+ use metal2vulkan::cache::Hash256;
+ use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+ use metal2vulkan::error::{
+-    Cause, Error as TranslationError, Feature, PartialThreadgroupsCause, Unsupported,
++    Cause, Error as TranslationError, Feature, PartialThreadgroupsCause, RuntimeInput, Unsupported,
+ };
+ use metal2vulkan::library::{CompiledFunction, FunctionCompileKey};
+ use metal2vulkan::metal::{BindingAccess, BindingType, TextureType, TextureUsage};
+@@ -85,9 +85,9 @@ use metal2vulkan::pipeline::{
+     arena_bytes, threadgroup_constants, AccessSet, BindingSource, BufferKind, CombinedSampler,
+     ComputePipeline, ComputePipelineDescriptor, DescriptorSetLayout, FunctionDescriptor,
+     KernelVariant, LinkedFunctions, LoweringInputs, NumberedSampler, PrecisionNote, PushField,
+-    PushLoc, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
+-    StageEntries, StageSource, TextureAccess, TextureSlot, GRID_TILE_THREADS, INPUT_ATTACHMENT_SET,
+-    IN_PLACE_COLORS, SECOND_PLANE_SET,
++    PushLoc, RuntimeFact, SampledType, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey,
++    Stage, StageEntries, StageSource, StorageImageChoice, StorageImageClass, TextureAccess,
++    TextureSlot, GRID_TILE_THREADS, INPUT_ATTACHMENT_SET, IN_PLACE_COLORS, SECOND_PLANE_SET,
+ };
+ use metal2vulkan::Budget;
+ use std::collections::BTreeSet;
+@@ -1232,23 +1232,38 @@ impl crate::Device {
+             }));
+         }
+         let core = self.core();
+-        let key = KernelKey {
++        let mut key = KernelKey {
+             pipeline: core.translator.compute_pipeline_key(descriptor),
+             required: descriptor.required_threads_per_threadgroup,
+             srgb: [0; 2],
+             words: 0,
+             arrays: 0,
+             chroma: Chroma::default(),
++            numeric: Numeric::default(),
+         };
+-        let compiled = match core.kernels.find(&key) {
+-            Some(compiled) => compiled,
+-            None => {
+-                let compiled = Arc::new(Compiled::of(
+-                    core,
+-                    descriptor,
+-                    ([0, 0], 0, Chroma::default()),
+-                )?);
+-                core.kernels.keep(key.clone(), compiled, &core.counters)
++        // An integer imageblock slice written to a texture takes the numeric type of the texture
++        // bound there, which only the dispatch knows. The state's own content takes a signed one,
++        // and a dispatch that binds an unsigned one takes the variant for it (`variant`).
++        let compiled = loop {
++            if let Some(compiled) = core.kernels.find(&key) {
++                break compiled;
++            }
++            match Compiled::of(
++                core,
++                descriptor,
++                ([0, 0], 0, Chroma::default(), key.numeric),
++            ) {
++                Ok(compiled) => {
++                    break core
++                        .kernels
++                        .keep(key.clone(), Arc::new(compiled), &core.counters)
++                }
++                Err(error) => match numeric_slot(&error) {
++                    Some(slot) if key.numeric.sint >> slot & 1 == 0 => {
++                        key.numeric.sint |= 1 << slot
++                    }
++                    _ => return Err(error),
++                },
+             }
+         };
+         let numbered = number(core, &compiled.whole.interface, sampler_ids)?;
+@@ -1265,6 +1280,22 @@ impl crate::Device {
+     }
+ }
+ 
++/// The kernel's texture slot whose bound format's numeric type `error` asks for.
++fn numeric_slot(error: &Error) -> Option<u32> {
++    match error {
++        Error::Translation {
++            error: TranslationError::NeedsInput(RuntimeInput::StorageTextureFormat { slot }),
++            ..
++        } if slot.stage == Stage::Kernel
++            && slot.class == SlotClass::Texture
++            && slot.index < TEXTURE_SLOTS =>
++        {
++            Some(slot.index)
++        }
++        _ => None,
++    }
++}
++
+ /// The texture slots of `stage` that `mask` names, bit `i` slot `i`: those a content lowers for
+ /// a 4:2:2 texture (`LoweringInputs::chroma_pairs`) or one held in two planes
+ /// (`LoweringInputs::two_plane_slots`).
+@@ -1291,7 +1322,7 @@ impl Compiled {
+     fn of(
+         core: &Arc<Core>,
+         descriptor: &ComputePipelineDescriptor,
+-        ([srgb, bgra], words, chroma): ([u128; 2], u32, Chroma),
++        ([srgb, bgra], words, chroma, numeric): ([u128; 2], u32, Chroma, Numeric),
+     ) -> Result<Compiled, Error> {
+         let core = Arc::clone(core);
+         let budget = Budget::standard();
+@@ -1336,6 +1367,19 @@ impl Compiled {
+                 inputs.chroma_handles = chroma.handles;
+                 inputs.two_plane_slots = chroma_slots(Stage::Kernel, chroma.planes[0]);
+                 inputs.two_plane_handles = chroma.plane_handles;
++                for (slots, ty) in [
++                    (numeric.sint, SampledType::Sint),
++                    (numeric.uint, SampledType::Uint),
++                ] {
++                    for slot in chroma_slots(Stage::Kernel, slots) {
++                        let mut choice = StorageImageChoice::new(
++                            metal2vulkan::vk::Format::UNDEFINED,
++                            StorageImageClass::Identity,
++                        );
++                        choice.numeric = Some(ty);
++                        inputs.storage_images.insert(slot, choice);
++                    }
++                }
+                 let plain = translating(&core, || {
+                     translator.kernel_inputs_read(function, &inputs, &budget, entries)
+                 })
+@@ -1926,6 +1970,10 @@ pub(crate) fn interface(
+             // What the translator checks against the descriptor when it compiles, and nothing on
+             // the device reads; OpenCL mode decides which textures a dispatch takes.
+             RuntimeFact::CallStackDepth { .. } => {}
++            // The numeric type of the texture bound at a slot, which the encoder reads at each
++            // dispatch (`PipelineInner::numeric`).
++            RuntimeFact::StorageTextureNumericType { slot }
++                if slot.stage == Stage::Kernel && slot.class == SlotClass::Texture => {}
+             RuntimeFact::OpenClMode => open_cl_mode = true,
+             // `RuntimeFact` is non-exhaustive: a fact this match does not name is one the encoder
+             // does not supply, and the refusal names it.
+@@ -2747,6 +2795,7 @@ impl PipelineInner {
+         twins: [u128; 2],
+         words: u32,
+         chroma: Chroma,
++        numeric: Numeric,
+     ) -> Option<Result<Arc<Compiled>, Error>> {
+         let core = self.core();
+         let (descriptor, key) = self.source.as_ref()?;
+@@ -2754,6 +2803,7 @@ impl PipelineInner {
+             srgb: twins,
+             words: u64::from(words),
+             chroma,
++            numeric,
+             ..key.clone()
+         };
+         if let Some(compiled) = core.kernels.find(&key) {
+@@ -2767,7 +2817,7 @@ impl PipelineInner {
+             core.counters.count(Metric::TwoPlaneContents);
+         }
+         let made =
+-            Compiled::of(core, descriptor, (twins, words, chroma)).and_then(
++            Compiled::of(core, descriptor, (twins, words, chroma, numeric)).and_then(
+                 |compiled| match covers(&self.compiled.whole.interface, &compiled.whole.interface) {
+                     true => Ok(core.kernels.keep(key, Arc::new(compiled), &core.counters)),
+                     false => Err(gap(KernelInputKind::ConstexprSampler)),
+@@ -2776,6 +2826,12 @@ impl PipelineInner {
+         (core.counters).translation_at_encode(host_time().saturating_sub(began));
+         Some(made)
+     }
++
++    /// The texture slots whose bound texture's numeric type the kernel's writes take, as the
++    /// state's own content has them: all signed.
++    pub(crate) fn numeric(&self) -> Numeric {
++        (self.source.as_ref()).map_or(Numeric::default(), |(_, key)| key.numeric)
++    }
+ }
+ 
+ impl crate::kept::Handle for Arc<Compiled> {
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 4e12894a7..1f481f966 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1219,6 +1219,7 @@ impl crate::Device {
+             words,
+             arrays,
+             chroma,
++            numeric: Default::default(),
+         };
+         let compiled = match core.kernels.find_render(&key) {
+             Some(compiled) => compiled,
+diff --git a/crates/metal2vulkan-runtime/src/tests/kernel_map.rs b/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
+index 94261c14f..d8126804b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
+@@ -200,6 +200,7 @@ mod on_device {
+                 words: 0,
+                 arrays: 0,
+                 chroma: crate::kernel_map::Chroma::default(),
++                numeric: Default::default(),
+             };
+             let held = (core.kernels.find(&key(&tiled))).expect("the tiled kernel");
+             let ours = (core.kernels.find(&key(&observing))).expect("the observing kernel");
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index 1f20d3cb0..7b8962968 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1682,12 +1682,10 @@ fn finish(
+ 
+ /// Whether fact `f` names state of a bound texture or sampler the identity domains do not source
+ /// yet: anything but a texture's presence, its format's missing alpha and its border texels,
+-/// which its resource ID holds.
++/// which its resource ID holds, and a storage texture's numeric type, which the runtime reads of
++/// the texture bound at each dispatch and lowers a content for.
+ fn identity_unsourced(f: &RuntimeFact) -> bool {
+-    matches!(
+-        f,
+-        RuntimeFact::ImageViewShape { .. } | RuntimeFact::StorageTextureNumericType { .. }
+-    )
++    matches!(f, RuntimeFact::ImageViewShape { .. })
+ }
+ 
+ /// Under the identity domains on profile `p`, the plans lowered so far: a kernel, a vertex or a

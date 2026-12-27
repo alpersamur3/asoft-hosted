@@ -1,0 +1,15 @@
+SubscriptionManagerService:
+Active modem count=2
+defaultSubId=3
+defaultDataSubId=3
+activeDataSubId=3
+
+Active subscriptions:
+  [SubscriptionInfoInternal: id=3 iccId=8900000000[****] simSlotIndex=0 portIndex=0 isEmbedded=1 isRemovableEmbedded=0 carrierId=1 displayName=Carrier3 carrierName=No service isOpportunistic=0 groupUuid= groupOwner= displayNameSource=CARRIER iconTint=-9033797 number=+1000[****] dataRoaming=0 mcc=001 mnc=01 cardString=8900000000[****] cardId=0 countryIso=xx profileClass=-1 type=LOCAL_SIM areUiccApplicationsEnabled=1 imsi=001010000[****] userId=-10000 isGroupDisabled=false serviceCapabilities=7]
+
+All subscriptions:
+  [SubscriptionInfoInternal: id=1 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=0 isRemovableEmbedded=0 carrierId=1 displayName=Carrier1 carrierName=No service isOpportunistic=0 groupUuid= groupOwner= displayNameSource=CARRIER iconTint=-9033797 number=+1000[****] dataRoaming=0 mcc=001 mnc=01 cardString=8900000000[****] cardId=0 countryIso=xx profileClass=-1 type=LOCAL_SIM areUiccApplicationsEnabled=1 imsi=001010000[****] userId=-10000 isGroupDisabled=false serviceCapabilities=7]
+  [SubscriptionInfoInternal: id=3 iccId=8900000000[****] simSlotIndex=0 portIndex=0 isEmbedded=1 isRemovableEmbedded=0 carrierId=1 displayName=Carrier3 carrierName=No service isOpportunistic=0 groupUuid= groupOwner= displayNameSource=CARRIER iconTint=-9033797 number=+1000[****] dataRoaming=0 mcc=001 mnc=01 cardString=8900000000[****] cardId=0 countryIso=xx profileClass=-1 type=LOCAL_SIM areUiccApplicationsEnabled=1 imsi=001010000[****] userId=-10000 isGroupDisabled=false serviceCapabilities=7]
+  [SubscriptionInfoInternal: id=5 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=1 isRemovableEmbedded=0 carrierId=1 displayName=Carrier5 carrierName=No service isOpportunistic=0 groupUuid= groupOwner= displayNameSource=CARRIER iconTint=-9033797 number=+1000[****] dataRoaming=0 mcc=001 mnc=01 cardString=8900000000[****] cardId=0 countryIso=xx profileClass=-1 type=LOCAL_SIM areUiccApplicationsEnabled=1 imsi=001010000[****] userId=-10000 isGroupDisabled=false serviceCapabilities=7]
+
+Embedded subscriptions: [3, 5]

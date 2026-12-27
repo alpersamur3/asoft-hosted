@@ -1,0 +1,63 @@
+ONEIOS 0013: sync-file fences without virglrenderer's export table, the timeline's descriptor reused (drm_fence.c,
+2026-11-29). Ported from Clysmic590/OneIOS-s25plus (Galaxy S25+, SM8750, Adreno 830): runtime 0.1.31
+patches/s25plus-display-fence-0.1.31.patch (b3468b72) and 0.1.36 patches/s25plus-thermal-governor-ram-0.1.36.patch
+(a7ce15d9), the fork's drm2kgsl/disable-fence-export.patch.
+
+The sync-file path (TIMESTAMP_EVENT(FENCE): NCTX_NO_WAITTS=1, the Adreno 830's A/B path, patch 0007) registered every
+fence's descriptor in virgl_fence.c's process-wide table with virgl_fence_set_fd(fence_id, fd). xnuhost never reads
+that table (no virgl_fence_get_fd: fences retire through each timeline's fence_retire callback), and it costs:
+  - its key is the guest's fence id alone, so two contexts that both submit fence 1 collide: -EBUSY and an
+    "virgl_fence_set_fd: failed err=-16" error line per collision (the fork's S25+ sessions);
+  - every call first sync_wait()s every fence the table holds (up to 64 polls, a syscall each, about 70 us here) and
+    dups the descriptor once more;
+  - drm_fence_create dup'd the timeline's descriptor and closed the original: one dup and one close per fence.
+Now the table is gone (virgl_fence.c is no longer built, drm2kgsl/build.rs; glue/oneios_glue.c no longer initializes
+it) and drm_fence_create takes the timeline's descriptor as it is when it is already close-on-exec (KGSL's sync file
+is), duplicating only one that is not; submit_fence closes the original only when it was duplicated.
+The timestamp path (WAITTIMESTAMP_CTXTID, the default on every GPU: the S24 Ultra's Adreno 750 and the A830 alike)
+does not touch any of this. Host test: drm2kgsl-sys sys::tests::fence_timelines (glue/oneios_fence_check.c): two
+contexts with the same fence id retire on their own timelines, a close-on-exec descriptor is reused, another is
+duplicated and its original closed.
+--- a/src/drm/drm_fence.c
++++ b/src/drm/drm_fence.c
+@@ -4,12 +4,12 @@
+  */
+ 
+ #include <errno.h>
++#include <fcntl.h>
+ #include <inttypes.h>
+ #include <poll.h>
+ #include <string.h>
+ 
+ #include "virgl_context.h"
+-#include "virgl_fence.h"
+ #include "virgl_util.h"
+ 
+ #include "util/os_file.h"
+@@ -70,7 +70,10 @@
+    if (!fence)
+       return NULL;
+ 
+-   fence->fd = os_dupfd_cloexec(fd);
++   /* ONEIOS 0013: the timeline hands its last_fence_fd over to the fence. A close-on-exec descriptor (KGSL's
++    * TIMESTAMP_EVENT sync file is one) is taken as it is; only another one is duplicated with FD_CLOEXEC. */
++   int fd_flags = fcntl(fd, F_GETFD);
++   fence->fd = fd_flags >= 0 && (fd_flags & FD_CLOEXEC) ? fd : os_dupfd_cloexec(fd);
+ 
+    if (fence->fd < 0) {
+       free(fence);
+@@ -191,9 +194,11 @@
+          return -ENOMEM;
+ 
+       drm_dbg("fence: %p (%" PRIu64 ")", (void*)fence, fence->fence_id);
+-      virgl_fence_set_fd(fence_id, fence->fd);
+-
+-      close(timeline->last_fence_fd);
++      /* ONEIOS 0013: no virgl_fence_set_fd. xnuhost retires each fence on its own timeline (fence_retire); nothing
++       * reads virglrenderer's global export table, whose key is the guest's fence id alone: two contexts with the
++       * same id collided (EBUSY, an error line), and each submit polled every fence held there. */
++      if (fence->fd != timeline->last_fence_fd)
++         close(timeline->last_fence_fd);
+       timeline->last_fence_fd = -1;
+    } else if (timeline->last_ts_valid) {
+       fence = drm_fence_create_timestamp(timeline->last_ctx_id,

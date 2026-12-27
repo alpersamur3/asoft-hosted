@@ -1,0 +1,49 @@
+SubscriptionManagerService:
+Active modem count=2
+Logical SIM slot sub id mapping:
+Remote SIM sub IDs: []
+ICCID:
+  slot 0: 
+  slot 1: 
+
+defaultSubId=-1
+defaultVoiceSubId=-1
+defaultDataSubId=-1
+activeDataSubId=-1
+defaultSmsSubId=-1
+areAllSubscriptionsLoaded=true
+
+mSimState[0]=ABSENT
+mSimState[1]=ABSENT
+
+Active subscriptions:
+
+All subscriptions:
+  [SubscriptionInfoInternal: id=1 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=0 isRemovableEmbedded=0 carrierId=1 displayName=Carrier1 carrierName=No service isOpportunistic=0 groupUuid= groupOwner= displayNameSource=CARRIER iconTint=-9033797 number=+1000[****] dataRoaming=0 mcc=001 mnc=01 cardString=8900000000[****] cardId=0 countryIso=xx profileClass=-1 type=LOCAL_SIM areUiccApplicationsEnabled=1 imsi=001010000[****] userId=-10000 isGroupDisabled=false serviceCapabilities=7]
+  [SubscriptionInfoInternal: id=2 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=0 isRemovableEmbedded=0 carrierId=1 displayName=Carrier2 carrierName=No service isOpportunistic=0 groupUuid= groupOwner= displayNameSource=CARRIER iconTint=-9033797 number=+1000[****] dataRoaming=0 mcc=001 mnc=01 cardString=8900000000[****] cardId=0 countryIso=xx profileClass=-1 type=LOCAL_SIM areUiccApplicationsEnabled=1 imsi=001010000[****] userId=-10000 isGroupDisabled=false serviceCapabilities=7]
+  [SubscriptionInfoInternal: id=3 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=1 isRemovableEmbedded=0 carrierId=1 displayName=Carrier3 carrierName=No service isOpportunistic=0 groupUuid= groupOwner= displayNameSource=CARRIER iconTint=-9033797 number=+1000[****] dataRoaming=0 mcc=001 mnc=01 cardString=8900000000[****] cardId=0 countryIso=xx profileClass=-1 type=LOCAL_SIM areUiccApplicationsEnabled=1 imsi=001010000[****] userId=-10000 isGroupDisabled=false serviceCapabilities=7]
+  [SubscriptionInfoInternal: id=4 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=0 isRemovableEmbedded=0 carrierId=1 displayName=Carrier4 carrierName=No service isOpportunistic=0 groupUuid= groupOwner= displayNameSource=CARRIER iconTint=-9033797 number=+1000[****] dataRoaming=0 mcc=001 mnc=01 cardString=8900000000[****] cardId=0 countryIso=xx profileClass=-1 type=LOCAL_SIM areUiccApplicationsEnabled=1 imsi=001010000[****] userId=-10000 isGroupDisabled=false serviceCapabilities=7]
+  [SubscriptionInfoInternal: id=5 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=1 isRemovableEmbedded=0 carrierId=1 displayName=Carrier5 carrierName=No service isOpportunistic=0 groupUuid= groupOwner= displayNameSource=CARRIER iconTint=-9033797 number=+1000[****] dataRoaming=0 mcc=001 mnc=01 cardString=8900000000[****] cardId=0 countryIso=xx profileClass=-1 type=LOCAL_SIM areUiccApplicationsEnabled=1 imsi=001010000[****] userId=-10000 isGroupDisabled=false serviceCapabilities=7]
+  [SubscriptionInfoInternal: id=6 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=1 isRemovableEmbedded=0 carrierId=1 displayName=Carrier6 carrierName=No service isOpportunistic=0 groupUuid= groupOwner= displayNameSource=CARRIER iconTint=-9033797 number=+1000[****] dataRoaming=0 mcc=001 mnc=01 cardString=8900000000[****] cardId=0 countryIso=xx profileClass=-1 type=LOCAL_SIM areUiccApplicationsEnabled=1 imsi=001010000[****] userId=-10000 isGroupDisabled=false serviceCapabilities=7]
+
+Embedded subscriptions: [3, 5, 6]
+Opportunistic subscriptions: []
+getAvailableSubscriptionInfoList: [3, 5, 6]
+Euicc enabled=true
+
+Enrollable Subscription Plans:
+  None
+
+Local log:
+  2026-12-05T00:19:52.857268 - updateSimState: slot 0 ABSENT
+
+SubscriptionDatabaseManager:
+  All subscriptions:
+    [SubscriptionInfoInternal: id=1 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=0 isRemovableEmbedded=0 displayName=Carrier1 number=+1000[****] imsi=001010000[****] type=LOCAL_SIM]
+    [SubscriptionInfoInternal: id=2 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=0 isRemovableEmbedded=0 displayName=Carrier2 number=+1000[****] imsi=001010000[****] type=LOCAL_SIM]
+    [SubscriptionInfoInternal: id=3 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=1 isRemovableEmbedded=0 displayName=Carrier3 number=+1000[****] imsi=001010000[****] type=LOCAL_SIM]
+    [SubscriptionInfoInternal: id=4 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=0 isRemovableEmbedded=0 displayName=Carrier4 number=+1000[****] imsi=001010000[****] type=LOCAL_SIM]
+    [SubscriptionInfoInternal: id=5 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=1 isRemovableEmbedded=0 displayName=Carrier5 number=+1000[****] imsi=001010000[****] type=LOCAL_SIM]
+    [SubscriptionInfoInternal: id=6 iccId=8900000000[****] simSlotIndex=-1 portIndex=-1 isEmbedded=1 isRemovableEmbedded=0 displayName=Carrier6 number=+1000[****] imsi=001010000[****] type=LOCAL_SIM]
+  
+  mDatabaseInitialized=true

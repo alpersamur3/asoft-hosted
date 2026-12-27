@@ -1,0 +1,97 @@
+# Host profile for OneiOS on Galaxy S25 Ultra (Snapdragon). Not Apple's IPSW profile.
+# A record for the port docs; no code reads it. What xnuhost does differently on this phone comes from its row in
+# runtime/bridges/hw/host_device.rs (galaxy-s25-ultra, the source of truth: docs/hardware.md 7h). The guest image stays
+# profiles/ios-27.0.1-iPhone18,2.toml.
+#
+# [F] values below combine two S25 Ultra measurements:
+#   - SM-S938B (pa3qxeea, S938BXXSDDZJ1): denis0001-dev/OneiOS-S25-Ultra (gpuctl, 2026-11-15) and YumikoHayamato/OneiOS
+#     branch s25-ultra-sm8750 (2026-11-19); DriftCore647/OneiOS-S25-Ultra sessions 1-19 (2026-12-02).
+#   - SM-S938U (pa3q, US, S938USQUDDZJB): read-only live ADB probe by emiliauh/OneiOS (10fc36d8d9, 2026-12-06; not
+#     booted with xnuhost yet).
+
+[host]
+label = "Galaxy S25 Ultra"
+model_prefix = "SM-S938"
+codename = "pa3q"
+soc = "SM8750"
+platform = "sun"  # [F] SM-S938B and SM-S938U: ro.board.platform=sun, soc0.machine=SUN, soc0.soc_id=618
+oneos_profile_id = "s-ultra-8750"
+form = "bar"
+
+[firmware]
+# SM-S938B (pa3qxeea): S938BXXSDDZJ1 (YumikoHayamato/OneiOS).
+# SM-S938U (US pa3q):  S938USQUDDZJB / CP2A.260605.016.S938USQUDDZJB [F] (emiliauh/OneiOS).
+build = "S938BXXSDDZJ1"
+build_us = "S938USQUDDZJB"
+android = "17 (SDK 37)"   # [F] SM-S938B and SM-S938U
+one_ui = "9.0"            # [F] SM-S938U: ro.build.version.oneui=90000
+kernel = "6.6.127-android15-8, 4 KiB pages, VA 39 bits, PA 48 bits"
+kernel_us = "6.6.127-android15-8-p87b1ce1-abogkiS938USQUDDZJB-4k (4 KiB pages)"
+root = "KernelSU LKM on a locked bootloader: gone after any reboot (the return's failsafe reboot too)"
+
+[memory]
+# [F] SM-S938U (/proc/meminfo, /proc/swaps): MemTotal 11379712 kB (~10.85 GiB), MemAvailable 3453364 kB (with Android
+# running before takeover), /dev/block/zram0 12582908 KiB (~12 GiB).
+mem_total_kb = 11379712
+zram_kb = 12582908
+
+[cpu]
+# Snapdragon 8 Elite: 8x Oryon. [F] bridgectl cpu (SM-S938B and SM-S938U): cpu0-5 capacity 765 (384000..3532800 kHz,
+# 16 steps, MIDR 0x514f0014), cpu6-7 capacity 1024 (1017600..4473600 kHz, 16 steps, MIDR 0x513f0014); PAC (paca pacg),
+# BTI, LRCPC/ILRCPC, LSE atomics (bridgectl treble: armv8.3+ pac=yes lse=yes rcpc=yes). Default host_device.rs sets
+# ONEIOS_CPU_ALL_P=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1 (without ONEIOS_CPU_ALL_P=1, bridgectl cpu
+# plans 2 E + 6 P).
+nvcpu_default = 8
+note = "Cache sysfs has level/type but no size (L1d/L2/L3 print 0; nothing passes them to the guest)."
+
+[gpu]
+chip_name = "Adreno 830 (Adreno830v2)"   # [F] SM-S938U /sys/class/kgsl/kgsl-3d0/gpu_model=Adreno830v2, vulkan=adreno
+kgsl_device = "/dev/kgsl-3d0"
+path = "virtio-gpu 3D -> drm2kgsl -> KGSL (same stack as S24)"
+chip_id = "0x44050000"  # [F] SM-S938B gpuctl
+gpu_id = 6850           # [F] SM-S938B gpuctl
+gmem_kib = 12288        # [F] SM-S938B gpuctl
+gpu_va = "0x4000000000 + 192 GiB"   # [F] the 256 GiB VBO rung starves imports; drm2kgsl takes a smaller one
+udmabuf = "64 MiB, 1024 runs"       # [F] SM-S938B & SM-S938U; ENOMEM under fragmentation on 6.6: gpu3d.rs halves size
+freq_mhz = "160..1200 (msm-adreno-tz, 15 pwrlevels)"  # [F] SM-S938U: 160..1200 MHz (SM-S938B record had 160..832)
+freq_table_mhz = [1200, 1100, 1050, 967, 900, 832, 734, 660, 607, 525, 443, 389, 342, 222, 160]
+dma_heaps = ["system", "qcom,system", "qcom,display"] # [F] SM-S938U /dev/dma_heap/
+status = "sessions with the 3D GPU in YumikoHayamato/OneiOS (sessions 4-7) & DriftCore647/OneiOS-S25-Ultra (sessions 1-19): stable, GPU time 2.6-4.2 ms a frame; SM-S938U not booted yet"
+
+[display]
+# [F] card0-DSI-1 (msm_drm 1.4.0, atomic=1, 8 CRTCs, 20 planes: 8 Primary + 12 Overlay): 1440x3120 at
+# 120/80/60/48/30/24/10 Hz (cmdHS, 583021 kHz preferred). Panel IC: SM-S938B record named nt37801; SM-S938U live EDID
+# reports PA3_S6E3HAF with sysfs lcd_type=SDC_015846 / window_type="01 58 46" (Samsung Display). One UI defaults to
+# FHD+ 1080x2340 (wm size, dual 540x2340 SSPPs on CRTC 203); set WQHD+ 1440x3120 or let oneios-display switch mode specs.
+native_resolution = "1440x3120"
+refresh_hz = 120
+panel_us = "PA3_S6E3HAF (SDC_015846)"
+panel_eu = "nt37801"
+oneios_display = "oneios-display + surfaceflinger layer"
+
+[input]
+# [F] evdev matched by device name/capability in xnuhost input.rs; SM-S938U event indices differ from SM-S938B on
+# power, volume down, haptics, and rear ALS:
+#   - SM-S938U (live 2026-12-06): power=event2, volume_down=event3, range_sensor=event4, als_rear=event6, haptics=event7
+#   - SM-S938B (2026-11-19):      power=event3, volume_down=event4, range_sensor=event5, haptics=event6, als_rear=event7
+touch = "sec_touchscreen (event8, direct, MT)"
+touchpad = "sec_touchpad (event9, MT, not direct)"
+proximity = "sec_touchproximity (event10, prop=2, no MT)"
+pen = "sec_e-pen (event12, pressure, tilt)"
+volume_up = "gpio-keys (event0, never_grab)"
+power = "pmic_pwrkey (event2 on SM-S938U, event3 on SM-S938B, never_grab)"
+volume_down = "pmic_resin (event3 on SM-S938U, event4 on SM-S938B, never_grab)"
+haptics = "sec_vibrator_inputff (event7 on SM-S938U, event6 on SM-S938B, FF)"
+als = "als_rear (event6 on SM-S938U, event7 on SM-S938B)"
+
+[sensors]
+battery = "power_supply/battery, 5000 mAh, samsung backend works (SM-S938B & SM-S938U [F]; ac/usb/wireless)"
+backlight = "panel0-backlight, max_brightness 12750 (SM-S938U idle sample 514, DRM prop 1574; One UI manual top unmeasured)"
+thermal = "samsung backend (29 zones of interest / 68 total): first passive trip 105.0 C, hot 125.0 C (median of 25 SoC zones); no cpu-hw-trip-* zones; ONEIOS_THERMAL_SOC_TRIPS=1 [F]"
+bluetooth = "AIDL android.hardware.bluetooth.IBluetoothHci/default v1 (hash f0eb2eb6d3b970cef8fb1b6e22c4ec39a4da5119) on /dev/binder; /dev/hwbinder node exists without hwservicemanager (BR_DEAD_REPLY -EPIPE). runtime/bridges/bt/hci_hidl.rs speaks AIDL v1 cleanly via probe_aidl() fallback (ported 2026-11-24; bt_addr 18 B at /mnt/vendor/efs/bluetooth/bt_addr) [F]"
+wonder = "Google Wonder 1.6+ on wiphy 0 (wonder.ko loaded, physical_name=wondertap0, mosey_server in /system_ext/bin); 12 OUI 00:1a:11 subcommands: 1 SET_FREQUENCY, 2 SET_FILTER, 3 SET_FIXED_TX_RATE, 4 SET_REGULATORY, 5 GET_IF_MAC_ADDR, 6 SET_CHANNEL_SCHEDULE_REQ, 7 GET_MAC_TSF, 8 GET_CAP, 9 GET_CHANNEL_STATUS_REPORT, 10 SET_STATION_INFO, 11 SET_FEATURES, 15 SET_TX_RATE_TEST (SM-S938U wifictl p2p [F])"
+hals = "AIDL: health, thermal, power (v5), vibrator (+ VibratorManager), lights, sensors, wifi (IWifi + ISupplicant), bluetooth (IBluetoothHci v1 + ISehBluetooth), audio core, codec2, camera internal/0 + external/0, composer3, allocator [F SM-S938U]"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1

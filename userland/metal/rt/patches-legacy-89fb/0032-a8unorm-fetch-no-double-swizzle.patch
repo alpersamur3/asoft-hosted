@@ -1,0 +1,54 @@
+# Skip `alpha_in_red` swizzle on `A8Unorm` `[[color(n)]]` fetches under identity domains
+#
+# Root cause of `A8Unorm` framebuffer-fetch corruption (`(0, 0, 0, 0)`):
+#
+# Under identity domains (`metal2vulkan-rt`, `cx.plan.families.fragment.texture_fetches`),
+# `[[color(n)]]` is lowered to `pushed_texel()` (`OpImageFetch` on Set 1's sampled image view).
+# For `A8Unorm` emulated over `VK_FORMAT_R8_UNORM`, Set 1's sampled image view ALREADY carries
+# `VkComponentMapping { r: ZERO, g: ZERO, b: ZERO, a: R }`, so `pushed_texel()` already returns
+# `(0, 0, 0, alpha)`. `lower/fragment/color.rs::value()` then ran `alpha_in_red(fb, texel)` on
+# top of it (`vector_shuffle(zero, texel, &[0, 1, 2, 4])`), extracting `.r` (`0.0`) into `.a` and
+# collapsing every `A8Unorm` color fetch to `(0, 0, 0, 0)`.
+#
+# Guard `alpha_in_red()` in `lower/fragment/color.rs` with
+# `!cx.plan.families.fragment.texture_fetches.contains_key(&c.color)` (preserving `Dim::SubpassData`
+# input attachments whose views are unswizzled `R8_UNORM`) and bump `SEMANTICS_VERSION`
+# (`2309 -> 2310`) so cached `A8Unorm` fetch shaders recompile.
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 91c8efb77..6d7815bce 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2309;
++pub const SEMANTICS_VERSION: u32 = 2310;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index c70038d61..1c1c207f7 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -379,8 +379,18 @@ pub(super) fn value(
+             let texel = input_texel(cx, fb, c.color)?;
+             extended_range::tile_value(fb, form, texel)?
+         }
+-        // The image's red, Metal's alpha: `(0, 0, 0, r)`.
+-        None if c.alpha_red => {
++        // The image's red, Metal's alpha: `(0, 0, 0, r)`. Under identity domains (`texture_fetches`),
++        // set 1's sampled image view for `A8Unorm` already carries component swizzle `(0, 0, 0, R)`,
++        // so `pushed_texel` already returns `(0, 0, 0, alpha)`; applying `alpha_in_red` again would
++        // extract `.r` (`0.0`) into `.a` and collapse every `A8Unorm` fetch to `(0, 0, 0, 0)`.
++        None if c.alpha_red
++            && !cx
++                .plan
++                .families
++                .fragment
++                .texture_fetches
++                .contains_key(&c.color) =>
++        {
+             let texel = input_texel(cx, fb, c.color)?;
+             alpha_in_red(fb, texel)?
+         }

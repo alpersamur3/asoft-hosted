@@ -1,0 +1,671 @@
+// A made-up source for the edit list "codec": every anchor once, between lines of its own.
+// (before anchor 0)
+    // OneiOS (kernel gen codec): the twelve bytes without the stream's emulation prevention bytes (00 00 03 -> 00 00),
+    // counted from the SPS's first payload byte; upstream copied them as they are in the stream.
+    {
+        uint32_t zeros = 0, payload = 0, taken = 0;
+        for (uint32_t i = 2; i < s->spsSize && taken < 12; ++i) {
+            const uint8_t byte = s->sps[i];
+            if (zeros >= 2 && byte == 3) { zeros = 0; continue; }
+            zeros = byte ? 0 : zeros + 1;
+            if (payload++ >= 1) out[at + taken++] = byte;   // profile space/tier/idc, compatibility flags, constraint flags, level
+        }
+        if (taken < 12) return 0;
+        at += 12;
+    }
+// (before anchor 1)
+        SurfaceView view;
+        bool fed;
+        // OneiOS (kernel gen codec): the part of the surface the frame is (a tile's origin and size; a frame's is all of it).
+        uint32_t originX, originY, areaWidth, areaHeight;
+    } frames[64];
+// (before anchor 2)
+    bool describedToGuest = false;
+    // OneiOS (kernel gen codec): a tile session (ests: TEsa, TEcd and TEem in place of Epba, Efds and Eemt); the size the
+    // device codes (larger than the session's for an HEVC session below MinCodedSize, whose SPS then crops it back: spsIn
+    // is the SPS as the codec wrote it); the type the outstanding ecfr or ecti is answered with.
+    bool tiles = false;
+    uint32_t codedWidth = 0, codedHeight = 0;
+    uint8_t spsIn[256] = {};
+    uint32_t spsInSize = 0;
+    uint32_t finishType = 0;
+    // OneiOS (kernel gen codec, 2026-11-23): the device's samples (1: NV12, 2: P010) and whether the session was opened for
+    // 10-bit pictures; a tile session's open that failed at its first tile (its error, given to every later tile).
+    uint32_t outputBytes = 1;
+    bool tenBit = false;
+    int32_t tileOpenError = 0;
+// (before anchor 3)
+        w.header(s->tiles ? cc("TEcd") : cc("Efds"), FlagHostRequest, s->uuid, request);   // OneiOS: TEcd, a tile session's
+// (before anchor 4)
+        // OneiOS (kernel gen codec): a tile session's is TEem, the tile's ID ,til.
+        w.header(s->tiles ? cc("TEem") : cc("Eemt"), last ? FlagHostRequest : 0x10, s->uuid, last ? request : 0);
+        if (first) {
+            w.s64(s->tiles ? cc(",til") : cc(",frm"), f.frame);
+// (before anchor 5)
+    const SurfaceView view = f->view;
+    const int64_t frame = f->frame;
+    const uint32_t originX = f->originX & ~1u, originY = f->originY & ~1u, areaWidth = f->areaWidth, areaHeight = f->areaHeight;
+    IOLockUnlock(s->lock);
+    Mapped &out = s->output[index];
+    // OneiOS (kernel gen codec): the device's size (codedWidth x codedHeight) and samples (NV12 or P010), from the frame's
+    // part of the surface.
+    const uint32_t w = s->codedWidth, h = s->codedHeight, need = w * h * 3 / 2 * s->outputBytes;
+    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
+    IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+    const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
+    if (surface && need <= out.length && copyArea(out.bytes, s->outputBytes, w, h, surface, view, originX, originY, areaWidth, areaHeight)) {
+        // copied: counted by the samples it had and the device takes (8-bit, 10-bit as P010, 10-bit as 8-bit)
+        const unsigned path = surfaceSampleBytes(view.format) == 1 ? 0 : s->outputBytes == 2 ? 1 : 2;
+        oneios_codec_pictures[path] = oneios_codec_pictures[path] + 1;
+    } else {
+// (before anchor 6)
+#include "DroidVMVTWire.h"
+#include "OneiOSCodecPicture.h"   // OneiOS (kernel gen codec): oneios_yuv_copy_area, oneios_hevc_sps_crop
+// OneiOS (kernel gen codec, 2026-11-23): the pictures copied for the device: 8-bit, 10-bit as P010, 10-bit as 8-bit
+// (OneiOSCodec.c's counters line).
+extern "C" { volatile uint32_t oneios_codec_pictures[3]; }
+// (before anchor 7)
+// OneiOS (kernel gen codec): the bytes a sample of a surface the encoder takes: 1 for 420v and 420f, 2 for x420 and xf20
+// (10 bits in the high bits of 16: P010's layout); 0 for any other.
+uint32_t surfaceSampleBytes(uint32_t format) {
+    if (format == cc("420v") || format == cc("420f")) return 1;
+    if (format == cc("x420") || format == cc("xf20")) return 2;
+    return 0;
+}
+
+// OneiOS (kernel gen codec): the part (originX, originY: even; areaWidth x areaHeight) of a two-plane 4:2:0 surface into a
+// tightly packed picture of w x h, NV12 (toBytes 1) or P010 (2); what lies past the part, or past the surface, repeats the
+// last column and row copied (a tile at the image's edge; a session coded larger than its size, whose SPS crops it away).
+// OneiOSCodecPicture.h.
+bool copyArea(uint8_t *to, uint32_t toBytes, uint32_t w, uint32_t h, const uint8_t *surface, const SurfaceView &view, uint32_t originX,
+              uint32_t originY, uint32_t areaWidth, uint32_t areaHeight) {
+    const oneios_nv12_plane planes[2] = {{view.plane[0].offset, view.plane[0].width, view.plane[0].height, view.plane[0].bytesPerRow},
+                                         {view.plane[1].offset, view.plane[1].width, view.plane[1].height, view.plane[1].bytesPerRow}};
+    return oneios_yuv_copy_area(to, toBytes, w, h, surface, surfaceSampleBytes(view.format), planes, originX, originY, areaWidth,
+                                areaHeight) != 0;
+}
+
+// The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).
+// (before anchor 8)
+// OneiOS (kernel gen codec): the SPS of an HEVC session coded larger than its size (spsIn, as the codec wrote it) with the
+// conformance window that crops the coded picture to the session's width x height, into sps. OneiOSCodecPicture.h.
+bool cropSps(Session *s) {
+    s->spsSize = oneios_hevc_sps_crop(s->spsIn, s->spsInSize, s->width, s->height, s->sps, sizeof s->sps);
+    return s->spsSize != 0;
+}
+
+// A coded CAPTURE buffer: its parameter sets kept, its picture handed over.
+// (before anchor 9)
+        if (set) {
+            // OneiOS (kernel gen codec): the SPS of a session coded larger than its size, and every tile session's (the
+            // host may code a tile larger than asked, to its encoder's smallest: 2026-11-23), is compared as the codec
+            // wrote it and kept with the window that crops it to the session's size (an SPS that cannot be read keeps
+            // none: no description, step 102).
+            const bool crop = set == s->sps && hevcSession(s) && (s->tiles || s->codedWidth != s->width || s->codedHeight != s->height);
+            uint8_t *seen = crop ? s->spsIn : set;
+            uint32_t *seenSize = crop ? &s->spsInSize : setSize;
+            if (n <= 256 && (n != *seenSize || memcmp(seen, nal, n))) {
+                memcpy(seen, nal, n);
+                *seenSize = n;
+                if (crop && !cropSps(s)) failed(102, int32_t(n));
+                s->describedToGuest = false;
+            }
+            continue;
+        }
+// (before anchor 10)
+    h.type = s->finishType ? s->finishType : cc("ecfr");   // OneiOS: ecfr or ecti, the one outstanding
+// (before anchor 11)
+// OneiOS (kernel gen codec): the smallest size the phone's encoders code (c2.qti's 96x96); an HEVC session smaller is coded
+// at this size and cropped back by its SPS (cropSps).
+constexpr uint32_t MinCodedSize = 96;
+
+// OneiOS (kernel gen codec): TEsa, the pixel buffers a tile session takes (420v; the tile size ,twh, "=32s": width and
+// height). Sent, not waited for, as Epba is.
+void tileAttributes(Session *s) {
+    Plist *p = new Plist();
+    uint8_t buffer[512];
+    if (!p) return;
+    const int format = p->integer(875704438);   // '420v'
+    const int keys[4] = {p->string("PixelFormatType"), p->string("BytesPerRowAlignment"), p->string("PlaneAlignment"),
+                         p->string("IOSurfaceProperties")};
+    const int values[4] = {p->array(&format, 1), p->integer(64), p->integer(64), p->dict(nullptr, nullptr, 0)};
+    const int attributes = p->dict(keys, values, 4);
+    Writer w(buffer, sizeof buffer - 24);
+    w.header(cc("TEsa"), FlagHostRequest, s->uuid, s->nextHostRequest++);
+    w.plist(cc(",pba"), *p, attributes);
+    delete p;
+    if (!w.ok()) { failed(20, int32_t(w.size())); return; }
+    uint8_t *size = buffer + w.size();
+    put32(size, 24);
+    put32(size + 4, cc("para"));
+    put32(size + 8, cc(",twh"));
+    put32(size + 12, cc("=32s"));
+    put32(size + 16, s->width);
+    put32(size + 20, s->height);
+    droidvm_vthost_replies = droidvm_vthost_replies + 1;
+    s->client->send(s->client->transport, buffer, w.size() + 24);
+}
+
+int openEncoder(Session *s, uint32_t width, uint32_t height, bool tiles, bool tenBit, bool announce);
+
+bool sessionSize(uint32_t width, uint32_t height) {
+    return width && height && !(width & 1) && !(height & 1) && width <= 16384 && height <= 16384;
+}
+
+int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
+    Param size;
+    if (!param(m, n, cc(",vdi"), size) || size.size < 8) return -12902;
+    return openEncoder(s, be32(size.value), be32(size.value + 4), false, false, true);
+}
+
+// OneiOS (kernel gen codec): ests, a tile session (,twh the tile size). TEsa is sent now; the device is opened at the first
+// tile, with that tile's samples (2026-11-23: CMPhoto's tiles may be 10-bit although TEsa asks for 420v).
+int startTiles(Session *s, const uint8_t *m, uint32_t n) {
+    Param size;
+    if (!param(m, n, cc(",twh"), size) || size.size < 8) return -12902;
+    const uint32_t width = be32(size.value), height = be32(size.value + 4);
+    if (!sessionSize(width, height)) return -12902;
+    teardown(s);
+    s->width = width;
+    s->height = height;
+    s->tiles = true;
+    s->tenBit = false;
+    s->tileOpenError = 0;
+    tileAttributes(s);
+    trace("tile session %ux%u: the device opens at the first tile", width, height);
+    return 0;
+}
+
+// esta's and ests's open: width x height, coded at least MinCodedSize in each direction for HEVC, P010 for 10-bit pictures
+// when the device takes it (else NV12); announce: Epba or TEsa (not again for a session opened again for 10-bit pictures).
+int openEncoder(Session *s, uint32_t width, uint32_t height, bool tiles, bool tenBit, bool announce) {
+    if (!sessionSize(width, height)) return -12902;
+    if (s->open || s->workerRunning || announce) teardown(s);   // a tile session's first open keeps its surface client
+    s->width = width;
+    s->height = height;
+    s->tiles = tiles;
+    s->tenBit = tenBit;
+    s->outputBytes = 1;
+    s->codedWidth = hevcSession(s) && width < MinCodedSize ? MinCodedSize : width;
+    s->codedHeight = hevcSession(s) && height < MinCodedSize ? MinCodedSize : height;
+    s->spsInSize = 0;
+    s->finishType = 0;
+// (before anchor 12)
+    f.type = TypeCaptureMplane;
+    f.width = s->codedWidth;     // OneiOS: the device's size
+    f.height = s->codedHeight;
+    f.pixelformat = hevcSession(s) ? cc("CVEH") : cc("462H");
+    f.num_planes = 1;
+    f.planes[0].sizeimage = s->codedWidth * s->codedHeight / 2 + 65536;
+// (before anchor 13)
+    f.type = TypeOutputMplane;
+    f.width = s->codedWidth;     // OneiOS: the device's size
+    f.height = s->codedHeight;
+    // OneiOS (2026-11-23): P010 (V4L2_PIX_FMT_P010, 16-bit samples) for 10-bit pictures; a device that refuses it gets NV12.
+    for (uint32_t bytes = tenBit ? 2 : 1; bytes >= 1; --bytes) {
+        f.pixelformat = bytes == 2 ? cc("010P") : cc("21VN");   // V4L2_PIX_FMT_P010, V4L2_PIX_FMT_NV12
+        f.num_planes = 1;
+        f.planes[0].bytesperline = s->codedWidth * bytes;
+        f.planes[0].sizeimage = s->codedWidth * s->codedHeight * 3 / 2 * bytes;
+        r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
+        if (!r) { s->outputBytes = f.pixelformat == cc("010P") ? 2 : 1; break; }
+    }
+    if (r) { failed(92, r); return -12911; }
+// (before anchor 14)
+    if (announce && !tiles) encoderPixelBufferAttributes(s);   // OneiOS: Epba; a tile session's TEsa went at ests
+    trace("encoder session %u %ux%u%s coded %ux%u %s %c%c%c%c", s->v4l2, width, height, tiles ? " tiles" : "", s->codedWidth,
+          s->codedHeight, s->outputBytes == 2 ? "P010" : tenBit ? "NV12 (10-bit pictures, the device takes no P010)" : "NV12",
+          s->codec >> 24, s->codec >> 16, s->codec >> 8, s->codec);
+// (before anchor 15)
+// OneiOS (kernel gen codec): the IOSurface of a frame or tile to encode (the app's, given to the codec process), looked up
+// once and kept by ID (upstream's lookup of efrm, shared with etil).
+bool encodeSurface(Session *s, uint32_t id, SurfaceView &view) {
+    bool surface = false;
+    IOLockLock(s->surfaceLock);
+    for (unsigned i = 0; i < s->knownCount && !surface; ++i)
+        if (s->known[i].id == id) { view = s->known[i].view; surface = true; }
+    if (!surface) {
+        if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);
+        if (!s->holder) s->holder = processSurfaceClient(s->client->pid);
+        surface = s->surfaces && s->holder && lookupSurface(s->surfaces, id, view, s->holder);
+        if (surface && s->knownCount < 48) s->known[s->knownCount++] = {id, view};
+    }
+    IOLockUnlock(s->surfaceLock);
+    return surface;
+}
+
+// OneiOS (kernel gen codec, 2026-11-23): the device opened for the samples of a session's first picture: at a tile
+// session's first tile (not open yet), or again at a session's first picture when it is 10-bit and the device was opened
+// for 8-bit ones (or the other way). A later picture of the other depth is converted by the copy. The view is looked up
+// again after an open that closed the session's surface client. A tile session's failed open fails its later tiles too.
+int openForPicture(Session *s, uint32_t surface, SurfaceView &view) {
+    const bool tenBit = surfaceSampleBytes(view.format) == 2;
+    if (s->tiles && s->tileOpenError) return s->tileOpenError;
+    if (s->outputStreaming && (tenBit == s->tenBit || s->frameHead != 0)) return 0;
+    const bool closesSurfaces = s->open || s->workerRunning;
+    const int error = openEncoder(s, s->width, s->height, s->tiles, tenBit, false);
+    if (error) {
+        if (s->tiles) s->tileOpenError = error;
+        return error;
+    }
+    if (closesSurfaces && !encodeSurface(s, surface, view)) { failed(97, int32_t(surface)); return -12902; }
+    return 0;
+}
+
+// OneiOS (kernel gen codec): etil, a tile (,til its ID, ,tio its origin in the surface, ,tia its size: at most the tile
+// size, ,uui its pixel buffer's UUID, the surface with it), queued as a frame is, with no times (a tile has none). Its
+// surface 420v, 420f, x420 or xf20 (2026-11-23: 10-bit, P010 to the device).
+int queueEncodeTile(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
+    int64_t tile = 0;
+    Param origin, area, uuid;
+    if (!surfaceCount || !paramS64(m, n, cc(",til"), tile) || !param(m, n, cc(",tio"), origin) ||
+        origin.size < 8 || !param(m, n, cc(",tia"), area) || area.size < 8 || !param(m, n, cc(",uui"), uuid) || uuid.size < 16) {
+        failed(100, int32_t(n));
+        return -12902;
+    }
+    const int32_t x = int32_t(be32(origin.value)), y = int32_t(be32(origin.value + 4));
+    const int32_t width = int32_t(be32(area.value)), height = int32_t(be32(area.value + 4));
+    if (x < 0 || y < 0 || width < 1 || height < 1 || uint32_t(width) > s->width || uint32_t(height) > s->height) {
+        failed(100, width);
+        return -12902;
+    }
+    SurfaceView view;
+    if (!encodeSurface(s, surfaces[0], view)) { failed(97, int32_t(surfaces[0])); return -12902; }
+    if (!surfaceSampleBytes(view.format)) { failed(101, int32_t(view.format)); return -12902; }
+    if (const int error = openForPicture(s, surfaces[0], view)) return error;
+    IOLockLock(s->lock);
+    if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
+    Session::Frame &f = s->frames[s->frameHead++ % 64];
+    f.frame = tile;
+    memcpy(f.uuid, uuid.value, 16);
+    memset(f.pts, 0, 24);
+    memset(f.duration, 0, 24);
+    f.view = view;
+    f.fed = false;
+    f.originX = uint32_t(x);
+    f.originY = uint32_t(y);
+    f.areaWidth = uint32_t(width);
+    f.areaHeight = uint32_t(height);
+    IOLockUnlock(s->lock);
+    IOLockWakeup(s->lock, &s->events, false);
+    droidvm_vthost_frames_in = droidvm_vthost_frames_in + 1;
+    return 0;
+}
+
+// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
+// (before anchor 16)
+    SurfaceView view;
+    if (!encodeSurface(s, surfaces[0], view)) { failed(97, int32_t(surfaces[0])); return -12902; }   // OneiOS: the shared lookup
+    // OneiOS (2026-11-23): a 10-bit first frame opens the device again for P010.
+    if (surfaceSampleBytes(view.format) == 2) {
+        if (const int error = openForPicture(s, surfaces[0], view)) return error;
+    }
+    IOLockLock(s->lock);
+    if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
+    Session::Frame &f = s->frames[s->frameHead++ % 64];
+    f.frame = frame;
+    f.originX = f.originY = 0;   // OneiOS: a frame is all of its surface
+    f.areaWidth = s->width;
+    f.areaHeight = s->height;
+// (before anchor 17)
+    case cc("esta"): replyStatus(c, h, s ? startEncoder(s, m, n) : -12903); break;
+    // OneiOS (kernel gen codec): iOS 27's tile session (CMPhoto's HEIC) and its JPEG sessions' capability query.
+    case cc("ests"): replyStatus(c, h, s ? startTiles(s, m, n) : -12903); break;
+    case cc("epti"): replyStatus(c, h, s && s->tiles ? 0 : -12903); break;   // the device opens at the first tile
+    case cc("etil"): {
+        const int error = s && s->tiles ? queueEncodeTile(s, m, n, surfaces, surfaceCount) : -12903;
+        uint8_t buffer[128];
+        Writer w(buffer, sizeof buffer);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), error);
+        w.u32(cc(",efl"), error ? 0 : 1);   // kVTEncodeInfo_Asynchronous: the tile comes in a TEem
+        sendToGuest(c, w, buffer);
+        break;
+    }
+    case cc("jcap"): replyStatus(c, h, -12908); break;   // kVTCouldNotFindVideoEncoderErr: no JPEG codec here
+// (before anchor 18)
+    case cc("ecfr"): case cc("ecti"):   // OneiOS: ecti, a tile session's, answered as ecfr
+        if (s && s->workerRunning) {
+            IOLockLock(s->lock);
+            s->finishType = h.type;
+            s->finishWanted = true;
+// (the end)
+// (before decoder anchor 0)
+volatile uint32_t droidvm_vthost_trace_count;
+// OneiOS (kernel gen codec, 2026-11-24): the decoder's frames by codec (avc1, hvc1, vp09, av01), handed over decoded and
+// dropped; the time from a frame's dfrm to its Demt, in microseconds (sum, count, the largest since OneiOSCodec.c's last
+// line, which sets it back to 0).
+volatile uint32_t oneios_decode_frames[4], oneios_decode_dropped[4];
+volatile uint64_t oneios_decode_us_sum;
+volatile uint32_t oneios_decode_us_count, oneios_decode_us_max;
+}
+// (before decoder anchor 1)
+    bool replyHasSurface = false;
+    SurfaceView replySurface;
+    // OneiOS (kernel gen codec, 2026-11-24): a decoder session's configuration record (the avcC, hvcC, vpcC or av1C body
+    // dsta took, for dcan), when each frame was given (dfrm, for the time to its Demt), and the surfaces mapped into the
+    // kernel for it (kept until the session ends).
+    uint8_t record[512] = {};
+    uint32_t recordSize = 0;
+    struct { int64_t frame; uint64_t at; } given[64] = {};
+    unsigned givenNext = 0;
+    struct { uint32_t id; uint64_t base; IOMemoryDescriptor *memory; IOMemoryMap *map; uint8_t *bytes; } mappedSurfaces[16] = {};
+    unsigned mappedCount = 0;
+};
+// (before decoder anchor 2)
+// OneiOS (kernel gen codec, 2026-11-24): the decoder's codecs, in the order of the counters and of the device's bits:
+// avc1, hvc1 (hev1 too), vp09, av01; -1 for another type.
+int codecIndex(uint32_t codec) {
+    if (codec == cc("avc1")) return 0;
+    if (codec == cc("hvc1") || codec == cc("hev1")) return 1;
+    if (codec == cc("vp09")) return 2;
+    if (codec == cc("av01")) return 3;
+    return -1;
+}
+
+// The V4L2 format of each (little endian): V4L2_PIX_FMT_H264, _HEVC, _VP9 ('VP90'), and 'AV01' (xnuhost's device).
+uint32_t decoderFourcc(uint32_t codec) {
+    static const uint32_t fourcc[4] = {cc("462H"), cc("CVEH"), cc("09PV"), cc("10VA")};
+    const int index = codecIndex(codec);
+    return index < 0 ? 0 : fourcc[index];
+}
+
+// A VP9 or AV1 sample is the codec's frame as it is, with no NAL length prefixes.
+bool rawStream(uint32_t codec) { return codecIndex(codec) >= 2; }
+
+// The codecs the decoder device offers (bit i: codecIndex i): its OUTPUT queue's formats (VIDIOC_ENUM_FMT, asked once in a
+// session of its own); H.264 and HEVC, upstream's two, when it cannot be asked.
+uint32_t decoderCodecs() {
+    static uint32_t codecs;
+    static bool asked;
+    const unsigned device = decoderDevice();
+    if (device == ~0u) return 0;
+    if (asked) return codecs;
+    uint32_t found = 0, session = 0;
+    if (droidvm_media_open(device, &session) == 0) {
+        for (uint32_t index = 0; index < 16; ++index) {
+            uint32_t desc[16] = {index, 10 /* TypeOutputMplane */};   // struct v4l2_fmtdesc; pixelformat at 44
+            if (droidvm_media_ioctl(device, session, 2 /* VIDIOC_ENUM_FMT */, desc, sizeof desc, sizeof desc)) break;
+            for (int i = 0; i < 4; ++i) {
+                static const uint32_t fourcc[4] = {cc("462H"), cc("CVEH"), cc("09PV"), cc("10VA")};
+                if (desc[11] == fourcc[i]) found |= 1u << i;
+            }
+        }
+        droidvm_media_close(device, session);
+    }
+    codecs = found ? found : 3;
+    asked = true;
+    trace("decoder codecs %#x (avc1 hvc1 vp09 av01)", codecs);
+    return codecs;
+}
+
+int ioctl(Session *s, uint32_t code, void *payload, uint32_t out, uint32_t in) {
+// (before decoder anchor 3)
+// OneiOS (kernel gen codec, 2026-11-24): a decoded picture into its surface through the surface's kernel mapping, made at
+// the surface's first picture and kept for the session (the guest's pool hands the same few surfaces out again and again;
+// upstream mapped and unmapped the whole surface for every frame). The pages are wired only while the mapping is made: a
+// process that frees the surface must not wait for this session. A 17th surface is mapped for its picture alone.
+void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
+    IOMemoryDescriptor *memory = nullptr;
+    IOMemoryMap *map = nullptr;
+    uint8_t *surface = nullptr;
+    for (unsigned i = 0; i < s->mappedCount && !surface; ++i)
+        if (s->mappedSurfaces[i].id == to.id && s->mappedSurfaces[i].base == to.base) surface = s->mappedSurfaces[i].bytes;
+    if (!surface) {
+        memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, s->client->task);
+        if (!memory || memory->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(memory); failed(60, 0); return; }
+        map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+        memory->complete();
+        surface = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
+        if (surface && s->mappedCount < 16) {
+            s->mappedSurfaces[s->mappedCount++] = {to.id, to.base, memory, map, surface};
+            memory = nullptr;
+            map = nullptr;
+        }
+    }
+    if (surface) {
+// (before decoder anchor 4)
+    } else {
+        failed(61, 0);
+    }
+    OSSafeReleaseNULL(map);
+    OSSafeReleaseNULL(memory);
+}
+
+// OneiOS (kernel gen codec, 2026-11-24): the time from the frame's dfrm (the lock held).
+uint32_t givenMicroseconds(Session *s, int64_t frame) {
+    for (auto &g : s->given) {
+        if (g.at && g.frame == frame) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - g.at, &ns);
+            g.at = 0;
+            return uint32_t(ns / 1000 > 0xffffffffull ? 0xffffffffull : ns / 1000);
+        }
+    }
+    return 0;
+}
+
+void countDecoded(Session *s, int64_t frame, bool decoded) {
+    const int index = codecIndex(s->codec);
+    if (index < 0) return;
+    IOLockLock(s->lock);
+    const uint32_t us = givenMicroseconds(s, frame);
+    IOLockUnlock(s->lock);
+    if (!decoded) { oneios_decode_dropped[index] = oneios_decode_dropped[index] + 1; return; }
+    oneios_decode_frames[index] = oneios_decode_frames[index] + 1;
+    if (!us) return;
+    __atomic_fetch_add(&oneios_decode_us_sum, uint64_t(us), __ATOMIC_RELAXED);
+    __atomic_fetch_add(&oneios_decode_us_count, 1u, __ATOMIC_RELAXED);
+    if (us > oneios_decode_us_max) oneios_decode_us_max = us;
+}
+// (before decoder anchor 5)
+    if (!hostRequest(s, w, message, request) || s->replyError || !s->replyHasSurface) {
+        failed(31, s->replyError);
+        countDecoded(s, frame, false);   // OneiOS: counted
+        return;
+    }
+// (before decoder anchor 6)
+    if (hostRequest(s, e, message, emit)) droidvm_vthost_frames_out = droidvm_vthost_frames_out + 1;
+    countDecoded(s, frame, bytesused != 0);   // OneiOS (2026-11-24): the decoder's counters
+}
+// (before decoder anchor 7)
+        e.u32(cc(",inf"), 2);   // kVTDecodeInfo_FrameDropped
+        countDecoded(s, frame, false);   // OneiOS: counted
+// (before decoder anchor 8)
+// OneiOS (kernel gen codec, 2026-11-24): a SOURCE_CHANGE while CAPTURE streams: the device's new geometry, when its
+// pictures fit the buffers already mapped (upstream kept the first one; a picture larger than the buffers is not taken).
+void refreshCapture(Session *s) {
+    V4l2Format f = {};
+    f.type = TypeCaptureMplane;
+    const int r = ioctl(s, IocGFmt, &f, sizeof f, sizeof f);
+    if (r) { failed(57, r); return; }
+    const uint32_t stride = f.planes[0].bytesperline ? f.planes[0].bytesperline : f.width;
+    uint64_t smallest = ~0ull;
+    for (unsigned i = 0; i < s->captureCount; ++i) if (s->capture[i].length < smallest) smallest = s->capture[i].length;
+    if (uint64_t(stride) * f.height * 3 / 2 > smallest) { failed(58, int32_t(f.width)); return; }
+    s->captureWidth = f.width;
+    s->captureHeight = f.height;
+    s->captureStride = stride;
+    trace("decoder capture now %ux%u stride %u", f.width, f.height, stride);
+}
+
+void workerMain(void *argument, wait_result_t) {
+// (before decoder anchor 9)
+            if (!s->captureStreaming) setUpCapture(s);
+            else refreshCapture(s);   // OneiOS (2026-11-24)
+// (before decoder anchor 10)
+        // OneiOS (kernel gen codec, 2026-11-24): H.264, HEVC, VP9 and AV1, those the virtio-media decoder takes (its
+        // OUTPUT formats, decoderCodecs).
+        static const char *const codecs[4][3] = {
+            {"avc1", "com.droidvm.videodecoder.virtio-media.avc", "DroidVM Video Decoder - AVC (virtio-media)"},
+            {"hvc1", "com.droidvm.videodecoder.virtio-media.hevc", "DroidVM Video Decoder - HEVC (virtio-media)"},
+            {"vp09", "com.oneios.videodecoder.virtio-media.vp9", "OneiOS Video Decoder - VP9 (virtio-media)"},
+            {"av01", "com.oneios.videodecoder.virtio-media.av1", "OneiOS Video Decoder - AV1 (virtio-media)"},
+        };
+        const uint32_t offered = decoderCodecs();
+        int entries[4];
+        uint32_t count = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (!(offered & (1u << i))) continue;
+// (before decoder anchor 11)
+            entries[count++] = p->dict(keys, values, 5);
+        }
+        const int list = p->array(entries, count);
+// (before decoder anchor 12)
+    // OneiOS (kernel gen codec, 2026-11-24): VP9 profile 0 (8-bit 4:2:0: the vpcC, a full box, its profile, level, then
+    // bit depth (4 bits), chroma subsampling (3) and full range (1)) and AV1 Main 8-bit 4:2:0 (the av1C: marker and
+    // version, seq_profile (3 bits) and seq_level_idx_0 (5), then tier, high_bitdepth, twelve_bit, monochrome,
+    // chroma_subsampling_x, _y, chroma_sample_position (2)). A description without its record is not taken.
+    if (find(d.extensions, d.extensionsSize, cc("vpcC"), record)) {
+        if (record.size < 12) return false;
+        const uint8_t profile = record.body[4], depth = record.body[6] >> 4, chroma = (record.body[6] >> 1) & 7;
+        return profile == 0 && depth == 8 && chroma <= 1;   // 4:2:0 vertical or colocated
+    }
+    if (find(d.extensions, d.extensionsSize, cc("av1C"), record)) {
+        if (record.size < 4 || record.body[0] != 0x81) return false;
+        const uint8_t profile = record.body[1] >> 5, flags = record.body[2];
+        const bool high = flags & 0x40, mono = flags & 0x10, x = flags & 0x08, y = flags & 0x04;
+        return profile == 0 && !high && !mono && x && y;
+    }
+    return false;
+}
+
+// OneiOS (kernel gen codec, 2026-11-24): the configuration record of a description (the avcC, hvcC, vpcC or av1C).
+bool configurationAtom(const ImageDescription &d, Atom &record) {
+    const uint8_t *e = d.extensions;
+    const uint32_t n = d.extensionsSize;
+    return find(e, n, cc("avcC"), record) || find(e, n, cc("hvcC"), record) || find(e, n, cc("vpcC"), record) || find(e, n, cc("av1C"), record);
+}
+
+// A VP9 or AV1 stream's headers: none for VP9 (every key frame carries its own); for AV1 the av1C's configOBUs (its sequence
+// header), which go before the first frame. No length prefixes (nalLength 0).
+bool streamHeaders(Session *s, const ImageDescription &d) {
+    Atom record;
+    s->nalLength = 0;
+    s->parameterSetsSize = 0;
+    if (d.codec != cc("av01")) return true;
+    if (!find(d.extensions, d.extensionsSize, cc("av1C"), record) || record.size < 4) return false;
+    const uint32_t n = record.size - 4;
+    if (n > sizeof s->parameterSets) return false;
+    memcpy(s->parameterSets, record.body + 4, n);
+    s->parameterSetsSize = n;
+    return true;
+}
+
+bool decodableSize(Session *s, uint32_t pixelformat) {
+// (before decoder anchor 13)
+    // OneiOS (kernel gen codec, 2026-11-24): any codec the device offers (H.264, HEVC, VP9, AV1)
+    if (codecIndex(d.codec) < 0 || !(decoderCodecs() & (1u << codecIndex(d.codec)))) return -12906;
+// (before decoder anchor 14)
+    if (!(rawStream(d.codec) ? streamHeaders(s, d) : parameterSets(s, d))) return -12909;   // OneiOS: VP9 and AV1 have no NAL units
+    {   // OneiOS: the record, for dcan
+        Atom record;
+        s->recordSize = configurationAtom(d, record) && record.size <= sizeof s->record ? record.size : 0;
+        if (s->recordSize) memcpy(s->record, record.body, s->recordSize);
+    }
+// (before decoder anchor 15)
+    if (!decodableSize(s, decoderFourcc(d.codec))) { teardown(s); return -12910; }   // OneiOS: the codec's V4L2 format
+// (before decoder anchor 16)
+    f.pixelformat = decoderFourcc(d.codec);   // OneiOS: V4L2_PIX_FMT_H264 'H264', _HEVC 'HEVC', _VP9 'VP90', 'AV01' (little endian)
+// (before decoder anchor 17)
+    IOLog("DroidVMVTHost: session %u %ux%u %c%c%c%c\n", s->v4l2, s->width, s->height, d.codec >> 24, d.codec >> 16, d.codec >> 8, d.codec);
+    trace("decoder session %u %ux%u %c%c%c%c", s->v4l2, s->width, s->height, d.codec >> 24, d.codec >> 16, d.codec >> 8, d.codec);   // OneiOS
+// (before decoder anchor 18)
+    const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
+    if (!s->nalLength && at + sdat.size <= capacity) {   // OneiOS (2026-11-24): a VP9 or AV1 frame, as it is
+        memcpy(bytes + at, sdat.body, sdat.size);
+        at += sdat.size;
+    }
+    while (s->nalLength && uint32_t(end - p) > s->nalLength) {
+// (before decoder anchor 19)
+    if (s->outstandingCount < 64) s->outstanding[s->outstandingCount++] = frame;
+    s->given[s->givenNext++ % 64] = {frame, mach_absolute_time()};   // OneiOS: for the time to its Demt
+// (before decoder anchor 20)
+// OneiOS (kernel gen codec, 2026-11-24): dcap, a codec's capabilities as 24A446's own host answers them (,cda): the profiles
+// the device decodes, each hardware accelerated, with the highest level it plays (the media pool's size bounds it: 4K).
+// H.264 Baseline, Main, High at level 5.1 (51); HEVC Main and Main 10 at 5.1 (general_level_idc 153); VP9 profile 0 at 5.1
+// (51, VideoToolbox's own figure); AV1 Main at 5.1 (seq_level_idx 13).
+void decoderCapabilities(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
+    int32_t codec = 0;
+    paramS32(m, n, cc(",cod"), codec);
+    const int index = codecIndex(uint32_t(codec));
+    if (index < 0 || !(decoderCodecs() & (1u << index))) { replyStatus(c, h, -12906); return; }   // kVTCouldNotFindVideoDecoderErr
+    static const struct { uint8_t count; uint8_t profiles[3]; const char *names[3]; int level; } table[4] = {
+        {3, {66, 77, 100}, {"66", "77", "100"}, 51},
+        {2, {1, 2}, {"1", "2"}, 153},
+        {1, {0}, {"0"}, 51},
+        {1, {0}, {"0"}, 13},
+    };
+    Plist *p = new Plist();
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(2048));
+    if (p && buffer) {
+        const auto &t = table[index];
+        int profiles[3], names[3], entries[3];
+        for (unsigned i = 0; i < t.count; ++i) {
+            profiles[i] = p->integer(t.profiles[i]);
+            names[i] = p->string(t.names[i]);
+            const int keys[3] = {p->string("VTIsHardwareAccelerated"), p->string("VTMaxDecodeLevel"), p->string("VTMaxPlaybackLevel")};
+            const int values[3] = {p->boolean(true), p->integer(t.level), p->integer(t.level)};
+            entries[i] = p->dict(keys, values, 3);
+        }
+        const int keys[2] = {p->string("VTSupportedProfiles"), p->string("VTPerProfileSupport")};
+        const int values[2] = {p->array(profiles, t.count), p->dict(names, entries, t.count)};
+        const int capabilities = p->dict(keys, values, 2);
+        Writer w(buffer, 2048);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), 0);
+        w.plist(cc(",cda"), *p, capabilities);
+        sendToGuest(c, w, buffer);
+    } else {
+        replyStatus(c, h, -12904);
+    }
+    delete p;
+    if (buffer) IOFree(buffer, 2048);
+}
+
+// dcan: whether the session takes the new description (,fds) as it is: the same codec and size, in a format the device
+// decodes. Its parameter sets (an AV1 sequence header) go before the next frame. ,can 0: VideoToolbox makes a new session.
+int32_t acceptFormat(Session *s, const uint8_t *m, uint32_t n) {
+    Param fds;
+    ImageDescription d;
+    if (!s || !s->outputStreaming || !param(m, n, cc(",fds"), fds) || !imageDescription(fds.value, fds.size, d)) return 0;
+    if (codecIndex(d.codec) != codecIndex(s->codec) || d.width != s->width || d.height != s->height || !decodableFormat(d)) return 0;
+    Atom record;
+    if (!configurationAtom(d, record) || record.size > sizeof s->record) return 0;
+    if (record.size == s->recordSize && !memcmp(record.body, s->record, record.size)) return 1;
+    if (!(rawStream(d.codec) ? streamHeaders(s, d) : parameterSets(s, d))) return 0;
+    memcpy(s->record, record.body, record.size);
+    s->recordSize = record.size;
+    s->parametersSent = false;
+    trace("decoder session %u takes a new description", s->v4l2);
+    return 1;
+}
+
+}  // namespace
+
+extern "C" {
+
+// Whether crosvm gave the guest
+// (before decoder anchor 21)
+    case cc("+dec"): createDecoder(c, h, m, n); break;
+    // OneiOS (kernel gen codec, 2026-11-24): the decoder's capabilities (WebCore asks them) and a new description.
+    case cc("dcap"): decoderCapabilities(c, h, m, n); break;
+    case cc("dcan"): {
+        uint8_t buffer[128];
+        Writer w(buffer, sizeof buffer);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), 0);
+        w.s32(cc(",can"), acceptFormat(s, m, n));
+        sendToGuest(c, w, buffer);
+        break;
+    }
+// (before decoder anchor 22)
+    OSSafeReleaseNULL(s->holder);
+    // OneiOS (kernel gen codec, 2026-11-24): the surfaces' kernel mappings (the worker has stopped).
+    for (unsigned i = 0; i < s->mappedCount; ++i) {
+        OSSafeReleaseNULL(s->mappedSurfaces[i].map);
+        OSSafeReleaseNULL(s->mappedSurfaces[i].memory);
+    }
+    s->mappedCount = 0;
+    memset(s->given, 0, sizeof s->given);   // a new session's frame IDs start again
+}

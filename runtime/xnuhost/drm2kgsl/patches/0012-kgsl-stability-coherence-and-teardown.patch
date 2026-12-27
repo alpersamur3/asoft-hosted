@@ -1,0 +1,237 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -1425,10 +1425,36 @@
+    if (obj->nr_chunks) {
+       if (obj->map)
+          munmap(obj->map, obj->blob_size);
++      if (kctx->unbind_freed && obj->guest_alloc) {
++         /* ONEIOS (0012): unbind all chunks in one BIND_RANGES ioctl instead of one per chunk. */
++         struct kgsl_gpumem_bind_range *ranges = calloc(obj->nr_chunks, sizeof(*ranges));
++         if (ranges) {
++            for (uint32_t i = 0; i < obj->nr_chunks; i++) {
++               ranges[i] = (struct kgsl_gpumem_bind_range) {
++                  .child_offset = 0,
++                  .target_offset = kctx->va_slice_base - kctx->vbo_base,
++                  .length = kctx->va_slice_size,
++                  .child_id = obj->chunks[i].mem_id,
++                  .op = KGSL_GPUMEM_RANGE_OP_UNBIND,
++               };
++            }
++            struct kgsl_gpumem_bind_ranges req = {
++               .ranges = (uintptr_t)ranges,
++               .ranges_nents = obj->nr_chunks,
++               .ranges_size = sizeof(*ranges),
++               .id = kctx->vbo_id,
++               .flags = 0,
++            };
++            if (kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_GPUMEM_BIND_RANGES, &req))
++               drm_err("BIND_RANGES(unbind %u chunks) failed: %s", obj->nr_chunks, strerror(errno));
++            free(ranges);
++         } else {
++            for (uint32_t i = 0; i < obj->nr_chunks; i++)
++               kgsl_vbo_op(kctx, obj->chunks[i].mem_id, kctx->va_slice_base, kctx->va_slice_size,
++                           KGSL_GPUMEM_RANGE_OP_UNBIND);
++         }
++      }
+       for (uint32_t i = 0; i < obj->nr_chunks; i++) {
+-         if (kctx->unbind_freed && obj->guest_alloc)
+-            kgsl_vbo_op(kctx, obj->chunks[i].mem_id, kctx->va_slice_base, kctx->va_slice_size,
+-                        KGSL_GPUMEM_RANGE_OP_UNBIND);
+          kgsl_free_gpuobj(dctx->fd, obj->chunks[i].mem_id);
+          if (obj->chunks[i].fd >= 0)
+             close(obj->chunks[i].fd);
+@@ -2039,8 +2065,10 @@
+    if (!__atomic_load_n(&g_oneios_driven, __ATOMIC_ACQUIRE))
+       oneios_hold_extend();                /* ONEIOS (0008): xnuhost holds the clock itself (drm2kgsl_renderer_set_level) */
+    if (kctx->oneios_lowest) {
+-      if (kctx->constraint_on && kgsl_set_pwr_constraint(kctx->base.fd, drawctxt_id, false))
++      if (kctx->constraint_on && kgsl_set_pwr_constraint(kctx->base.fd, drawctxt_id, false)) {
+          kctx->constraint_on = false;
++         kgsl_vcpu_animating(-1);   /* ONEIOS (0012): release vCPU boost refcount when lowest-level clears constraint */
++      }
+       oneios_lowest_update(kctx, drawctxt_id);
+       return;
+    }
+@@ -2190,6 +2218,12 @@
+          break;
+       }
+       kgsl_drawctxt_destroy(kctx, id);
++      for (unsigned i = 0; i < 4; i++) {   /* ONEIOS (0012): clear cached slot before KGSL reuses drawctxt id */
++         if (kctx->oneios_low_queue[i] == id) {
++            kctx->oneios_low_queue[i] = 0;
++            kctx->oneios_low_on[i] = false;
++         }
++      }
+       _mesa_hash_table_remove_key(kctx->sq_to_ring_idx_table,
+                                   (void *)(uintptr_t)id);
+       rsp->ret = 0;
+@@ -2971,23 +3005,25 @@
+    /* Import an externally-created dmabuf (another context, or the display) so
+     * this context can reference it.  Its iova arrives later via GEM_SET_IOVA.
+     */
+-   uint32_t mem_id = kgsl_import_dmabuf(dctx->fd, fd, 0);
+-   if (!mem_id) {
++   off_t size = lseek(fd, 0, SEEK_END);
++   if (size < 0) {
++      drm_err("lseek failed: %s", strerror(errno));
+       close(fd);
+       return;
+    }
+ 
+-   if (kgsl_diag_enabled())
+-      p_atomic_inc(&g_kgsl_diag.stats.dmabuf_imports);
+-
+-   off_t size = lseek(fd, 0, SEEK_END);
+-   if (size < 0) {
+-      drm_err("lseek failed: %s", strerror(errno));
+-      kgsl_free_gpuobj(dctx->fd, mem_id);
++   /* ONEIOS (0012): guest/display dmabufs are write-back cached in guest RAM;
++    * import with IO coherence so Adreno snoops CPU caches on cross-context reads. */
++   uint32_t kgsl_flags = kgsl_guest_memflags(true, (uint64_t)size);
++   uint32_t mem_id = kgsl_import_dmabuf(dctx->fd, fd, kgsl_flags);
++   if (!mem_id) {
+       close(fd);
+       return;
+    }
+ 
++   if (kgsl_diag_enabled())
++      p_atomic_inc(&g_kgsl_diag.stats.dmabuf_imports);
++
+    struct kgsl_object *nobj =
+       kgsl_object_create(mem_id, fd, 0, size, ALIGN_POT(size, getpagesize()));
+    if (!nobj) {
+@@ -3101,17 +3137,33 @@
+ }
+ 
+ /* Park the VMM's dma-buf for the guest-allocated blob whose get_blob() comes next. */
++static void kgsl_chunks_drop(int fd, struct kgsl_chunk *chunks, uint32_t n);
++
++static void
++kgsl_drop_pending_guest(struct kgsl_context *kctx)
++{
++   if (kctx->pending_chunks) {
++      kgsl_chunks_drop(kctx->base.fd, kctx->pending_chunks, kctx->pending_nr_chunks);
++      kctx->pending_chunks = NULL;
++      kctx->pending_nr_chunks = 0;
++   }
++   if (kctx->pending_guest_fd >= 0) {
++      close(kctx->pending_guest_fd);
++      kctx->pending_guest_fd = -1;
++   }
++}
++
+ static int
+ drm2kgsl_renderer_set_guest_blob_fd(struct virgl_context *vctx, uint64_t blob_id, int fd)
+ {
+    struct kgsl_context *kctx = to_kgsl_context(to_drm_context(vctx));
+ 
+-   if (kctx->pending_guest_fd >= 0) {
++   if (kctx->pending_guest_fd >= 0 || kctx->pending_chunks) {
+       /* Two sets without an intervening get_blob means the pairing assumption is wrong, and
+        * dropping the older fd would leak it silently. */
+       drm_err("guest blob fd already pending (blob_id=%" PRIu64 "); dropping the stale one",
+               blob_id);
+-      close(kctx->pending_guest_fd);
++      kgsl_drop_pending_guest(kctx);
+    }
+    kctx->pending_guest_fd = fd;
+    return 0;
+@@ -3179,12 +3231,10 @@
+ 
+    if (!n)
+       return -EINVAL;
+-   if (kctx->pending_chunks) {
++   if (kctx->pending_chunks || (n > 1 && kctx->pending_guest_fd >= 0)) {
+       drm_err("guest blob chunks already pending (blob_id=%" PRIu64 "); dropping the stale ones",
+               blob_id);
+-      kgsl_chunks_drop(kctx->base.fd, kctx->pending_chunks, kctx->pending_nr_chunks);
+-      kctx->pending_chunks = NULL;
+-      kctx->pending_nr_chunks = 0;
++      kgsl_drop_pending_guest(kctx);
+    }
+    if (n == 1)
+       return drm2kgsl_renderer_set_guest_blob_fd(vctx, blob_id, fds[0]);
+@@ -3219,7 +3269,8 @@
+    struct kgsl_chunk *chunks = kgsl_chunks_new(fds, sizes, n, true, &total);
+    if (!chunks)
+       return -ENOMEM;
+-   if (kgsl_chunks_import(dctx->fd, chunks, n, 0)) {
++   /* ONEIOS (0012): import cross-context/display chunks IO-coherently like single blobs. */
++   if (kgsl_chunks_import(dctx->fd, chunks, n, kgsl_guest_memflags(true, total))) {
+       kgsl_chunks_drop(dctx->fd, chunks, n);
+       return -ENOMEM;
+    }
+@@ -3247,6 +3298,7 @@
+ 
+    if ((blob_id >> 32) != 0) {
+       drm_err("invalid blob_id: %" PRIu64, blob_id);
++      kgsl_drop_pending_guest(kctx);
+       return -EINVAL;
+    }
+ 
+@@ -3266,6 +3318,7 @@
+ 
+    if (!res_id || !drm_context_res_id_unused(dctx, res_id)) {   /* ONEIOS: 0, the reserved key, is no res_id */
+       drm_err("Invalid res_id %u", res_id);
++      kgsl_drop_pending_guest(kctx);
+       return -EINVAL;
+    }
+ 
+@@ -3274,16 +3327,19 @@
+     * or it (and a chunked BO's KGSL objects and dma-bufs) would be reachable from nowhere. */
+    if (!obj) {
+       drm_err("No object for blob_id %" PRIu64, blob_id);
++      kgsl_drop_pending_guest(kctx);
+       return -ENOENT;
+    }
+ 
+    if (obj->exported) {
+       drm_err("Already exported!");   /* ONEIOS: not freed here: an exported object is a resource's too (res_id table) */
++      kgsl_drop_pending_guest(kctx);
+       return -EINVAL;
+    }
+ 
+    if (obj->blob_size != blob_size) {
+       drm_err("Invalid blob size 0x%" PRIx64 " != 0x%" PRIx64, obj->blob_size, blob_size);
++      kgsl_drop_pending_guest(kctx);
+       kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+       return -EINVAL;
+    }
+@@ -3542,21 +3598,27 @@
+       kctx->shmem_arena_backed = false;
+    }
+ 
++   /* ONEIOS (0012): destroy all KGSL draw contexts BEFORE unbinding the VBO slice
++    * or freeing GPU objects, so KGSL detaches and drains any in-flight GPU work
++    * instead of taking SMMU page faults on torn-down VBO ranges. */
++   if (kctx->sq_to_ring_idx_table) {
++      hash_table_foreach(kctx->sq_to_ring_idx_table, entry) {
++         uint32_t drawctxt_id = (uint32_t)(uintptr_t)entry->key;
++         if (drawctxt_id)
++            kgsl_drawctxt_destroy(kctx, drawctxt_id);
++      }
++   }
++
+    /* A context that unbinds freed BOs leaves nothing bound in its slice either: an unbind of
+     * child 0 clears the whole range, whatever it maps (ranges of BOs it moved or imported), so
+     * the next context to claim the slice starts from the zero page. */
+-   if (kctx->unbind_freed && kctx->va_slice_idx >= 0)
+-      kgsl_vbo_op(kctx, 0, kctx->va_slice_base, kctx->va_slice_size, KGSL_GPUMEM_RANGE_OP_UNBIND);
+-
+-   if (kctx->pending_chunks) {          /* ONEIOS */
+-      kgsl_chunks_drop(dctx->fd, kctx->pending_chunks, kctx->pending_nr_chunks);
+-      kctx->pending_chunks = NULL;
+-   }
+-   if (kctx->pending_guest_fd >= 0) {   /* ONEIOS: a dma-buf parked for a get_blob that never came */
+-      close(kctx->pending_guest_fd);
+-      kctx->pending_guest_fd = -1;
++   if (kctx->unbind_freed && kctx->va_slice_idx >= 0) {
++      if (!kgsl_vbo_op(kctx, 0, kctx->va_slice_base, kctx->va_slice_size, KGSL_GPUMEM_RANGE_OP_UNBIND))
++         kctx->unbind_freed = false;   /* slice is empty; skip redundant per-object unbinds in deinit */
+    }
+ 
++   kgsl_drop_pending_guest(kctx);
++
+    drm_context_deinit(dctx); /* frees remaining objects via free_object */
+ 
+ 
