@@ -1,0 +1,571 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -444,6 +444,16 @@
+     * chunk 0 (so that mem_id != 0 still means "has backing"), and the chunks own the ids and fds. */
+    struct kgsl_chunk *chunks;
+    uint32_t nr_chunks;
++   /* ONEIOS (patch 0007): every iova a BO of address chunks was successfully bound at (normally one; a
++    * GEM_SET_IOVA to a new iova leaves the old ranges by design, and SET_IOVA 0 only clears `iova`).
++    * The free unbinds exactly these, naming the children, in one BIND_RANGES. */
++   uint64_t *bound_iovas;
++   uint32_t nr_bound, room_bound;
++   bool bound_lost;   /* a place could not be remembered (no memory): the free unbinds by slice */
++   /* ONEIOS (patch 0007): a BO of address chunks imported as ONE KGSL object over a stitched view of
++    * all its runs (see kgsl_chunks_import_runs): its id, also `mem_id`; the chunks' own mem_id are 0
++    * (the run table stays for the CPU view and the sizes). 0 = one object per chunk. */
++   uint32_t stitched_id;
+ };
+ DEFINE_CAST(drm_object, kgsl_object)
+ 
+@@ -451,6 +461,12 @@
+    uint32_t mem_id;
+    int fd;
+    uint64_t size;
++   /* ONEIOS: a chunk given by address (patch 0007) has no dma-buf: `addr` is where its pages are in
++    * the VMM's own mapping of guest RAM (KGSL_USER_MEM_TYPE_ADDR), `fd_off` where they are in the RAM
++    * memfd (the arena's fd), which is what a CPU view of the chunk maps. addr != 0 tells the two
++    * kinds apart; such a chunk's fd is -1. */
++   uint64_t addr;
++   uint64_t fd_off;
+ };
+ 
+ struct kgsl_context {
+@@ -507,6 +523,8 @@
+     * submissions made before the close finish.  Host-allocated BOs keep the no-unbind rule below.
+     * NCTX_KEEP_FREED_RANGES=1 leaves freed guest BOs bound as well (the earlier behavior). */
+    bool unbind_freed;
++   bool unbind_err_logged;   /* ONEIOS: the targeted unbind of a freed address BO failed once (logged once per context) */
++   bool stitch_err_logged;   /* ONEIOS: a stitch of address runs failed once (logged once per context) */
+ 
+    /* Maps submitqueue-id (== KGSL drawctxt id) to ring_idx. */
+    struct hash_table *sq_to_ring_idx_table;
+@@ -906,6 +924,40 @@
+    return req.id;
+ }
+ 
++/* ONEIOS: import pages of the VMM's own mapping of guest RAM by address, returning the GPU memory id
++ * (0 on failure, errno kept). KGSL pins the pages of the VMA for as long as the object lives; a
++ * sealed memfd mapped MAP_SHARED is fine where /dev/udmabuf is not open to the process. */
++static uint32_t
++kgsl_import_useraddr_log(int fd, uint64_t addr, uint64_t size, uint32_t kgsl_flags, bool log)
++{
++   struct kgsl_gpuobj_import_useraddr priv = {
++      .virtaddr = addr,
++   };
++   struct kgsl_gpuobj_import req = {
++      .priv = (uintptr_t)&priv,
++      .priv_len = size,
++      .flags = kgsl_flags,
++      .type = KGSL_USER_MEM_TYPE_ADDR,
++   };
++
++   if (kgsl_ioctl(fd, IOCTL_KGSL_GPUOBJ_IMPORT, &req)) {
++      int error = errno;
++      if (log)
++         drm_err("GPUOBJ_IMPORT (address 0x%" PRIx64 ", 0x%" PRIx64 " bytes) failed: %s",
++                 addr, size, strerror(error));
++      errno = error;
++      return 0;
++   }
++
++   return req.id;
++}
++
++static uint32_t
++kgsl_import_useraddr(int fd, uint64_t addr, uint64_t size, uint32_t kgsl_flags)
++{
++   return kgsl_import_useraddr_log(fd, addr, size, kgsl_flags, true);
++}
++
+ #ifndef MADV_HUGEPAGE
+ #define MADV_HUGEPAGE 14
+ #endif
+@@ -1172,12 +1224,23 @@
+       return -EINVAL;
+    }
+ 
+-   struct kgsl_gpumem_bind_range *ranges = calloc(obj->nr_chunks, sizeof(*ranges));
++   struct kgsl_gpumem_bind_range *ranges = calloc(obj->stitched_id ? 1 : obj->nr_chunks, sizeof(*ranges));
+    if (!ranges)
+       return -ENOMEM;
+ 
+    uint64_t off = 0;
+    uint32_t n = 0;
++   if (obj->stitched_id) {
++      /* ONEIOS: the one object of a stitched BO is the whole BO: one range. */
++      ranges[n++] = (struct kgsl_gpumem_bind_range) {
++         .child_offset = 0,
++         .target_offset = iova - kctx->vbo_base,
++         .length = obj->blob_size,
++         .child_id = obj->stitched_id,
++         .op = KGSL_GPUMEM_RANGE_OP_BIND,
++      };
++      off = obj->blob_size;
++   }
+    for (uint32_t i = 0; i < obj->nr_chunks && off < obj->blob_size; i++) {
+       uint64_t len = MIN2(obj->chunks[i].size, obj->blob_size - off);
+       ranges[n++] = (struct kgsl_gpumem_bind_range) {
+@@ -1214,11 +1277,106 @@
+    int ret = obj->nr_chunks ? kgsl_vbo_bind_chunks(kctx, obj, iova) :
+              kgsl_vbo_op(kctx, obj->mem_id, iova, obj->blob_size,
+                          KGSL_GPUMEM_RANGE_OP_BIND);
+-   if (!ret)
++   if (!ret) {
+       obj->iova = iova;
++      /* ONEIOS: remember the place of a BO of address chunks, for the targeted unbind at its free. */
++      if (obj->nr_chunks && obj->chunks[0].addr) {
++         bool known = false;
++         for (uint32_t i = 0; i < obj->nr_bound; i++)
++            known |= obj->bound_iovas[i] == iova;
++         if (!known) {
++            if (obj->nr_bound == obj->room_bound) {
++               uint32_t room = obj->room_bound ? obj->room_bound * 2 : 2;
++               uint64_t *more = realloc(obj->bound_iovas, room * sizeof(*more));
++               if (!more)
++               { obj->bound_lost = true; return ret; }    /* not remembered: the free then falls back to the whole-slice unbind */
++               obj->bound_iovas = more;
++               obj->room_bound = room;
++            }
++            obj->bound_iovas[obj->nr_bound++] = iova;
++         }
++      }
++   }
+    return ret;
+ }
+ 
++/* ONEIOS (patch 0007): the free of a BO of address chunks. Such a BO has one chunk per run of pages
++ * (hundreds to thousands), and the VBO one range per run of every live BO. The whole-slice unbind per
++ * chunk (below, the udmabuf way) is one synchronous BIND_RANGES per chunk, each naming the child over
++ * the context's whole slice: it costs chunks x ranges-in-the-slice. This is ONE BIND_RANGES with an
++ * entry per (remembered place, chunk), each exactly the range the bind made (clipped to the BO, as
++ * kgsl_vbo_bind_chunks() clips), naming the child, so a BO bound since over part of the place keeps its
++ * own ranges. DRM2KGSL_UNBIND_BY_SLICE=1 (read once) keeps the old way for A/B runs. */
++static bool
++kgsl_unbind_by_slice(void)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      const char *env = getenv("DRM2KGSL_UNBIND_BY_SLICE");
++      mode = env && env[0] == '1';
++   }
++   return mode;
++}
++
++static int
++kgsl_vbo_unbind_chunks_at(struct kgsl_context *kctx, struct kgsl_object *obj)
++{
++   if (!obj->nr_bound)
++      return 0;     /* never bound (a failed bind): nothing to unbind */
++
++   struct kgsl_gpumem_bind_range *ranges =
++      calloc((size_t)obj->nr_bound * (obj->stitched_id ? 1 : obj->nr_chunks), sizeof(*ranges));
++   if (!ranges)
++      return -ENOMEM;
++
++   uint32_t n = 0;
++   for (uint32_t b = 0; b < obj->nr_bound; b++) {
++      uint64_t off = 0;
++      if (obj->stitched_id) {
++         /* ONEIOS: a stitched BO was bound as one range of the one object: that range, exactly. */
++         ranges[n++] = (struct kgsl_gpumem_bind_range) {
++            .child_offset = 0,
++            .target_offset = obj->bound_iovas[b] - kctx->vbo_base,
++            .length = obj->blob_size,
++            .child_id = obj->stitched_id,
++            .op = KGSL_GPUMEM_RANGE_OP_UNBIND,
++         };
++         continue;
++      }
++      for (uint32_t i = 0; i < obj->nr_chunks && off < obj->blob_size; i++) {
++         uint64_t len = MIN2(obj->chunks[i].size, obj->blob_size - off);
++         ranges[n++] = (struct kgsl_gpumem_bind_range) {
++            .child_offset = 0,
++            .target_offset = (obj->bound_iovas[b] + off) - kctx->vbo_base,
++            .length = len,
++            .child_id = obj->chunks[i].mem_id,
++            .op = KGSL_GPUMEM_RANGE_OP_UNBIND,
++         };
++         off += len;
++      }
++   }
++
++   struct kgsl_gpumem_bind_ranges req = {
++      .ranges = (uintptr_t)ranges,
++      .ranges_nents = n,
++      .ranges_size = sizeof(*ranges),
++      .id = kctx->vbo_id,
++      .flags = 0, /* synchronous */
++   };
++   int ret = kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_GPUMEM_BIND_RANGES, &req);
++   int error = errno;
++   free(ranges);
++   if (ret) {
++      if (!kctx->unbind_err_logged) {
++         kctx->unbind_err_logged = true;
++         drm_err("targeted unbind of a freed BO (%u ranges) failed: %s; falling back to the whole-slice unbind",
++                 n, strerror(error));
++      }
++      return -error;
++   }
++   return 0;
++}
++
+ static inline void
+ kgsl_vbo_unbind(UNUSED struct kgsl_context *kctx, UNUSED struct kgsl_object *obj)
+ {
+@@ -1351,14 +1509,29 @@
+    if (obj->nr_chunks) {
+       if (obj->map)
+          munmap(obj->map, obj->blob_size);
++      /* ONEIOS: address chunks: one targeted unbind for all of them (see kgsl_vbo_unbind_chunks_at);
++       * if it fails, or the remembered places could not be kept, the old per-chunk whole-slice unbind. */
++      bool unbound = false;
++      if (kctx->unbind_freed && obj->guest_alloc && obj->chunks[0].addr && !kgsl_unbind_by_slice())
++         unbound = !obj->bound_lost && !kgsl_vbo_unbind_chunks_at(kctx, obj);
++      /* ONEIOS: a stitched BO: its one object (no chunk has an id of its own then). */
++      if (obj->stitched_id) {
++         if (kctx->unbind_freed && obj->guest_alloc && !unbound)
++            kgsl_vbo_op(kctx, obj->stitched_id, kctx->va_slice_base, kctx->va_slice_size,
++                        KGSL_GPUMEM_RANGE_OP_UNBIND);
++         kgsl_free_gpuobj(dctx->fd, obj->stitched_id);
++      }
+       for (uint32_t i = 0; i < obj->nr_chunks; i++) {
+-         if (kctx->unbind_freed && obj->guest_alloc)
++         if (obj->stitched_id)
++            break;
++         if (kctx->unbind_freed && obj->guest_alloc && !unbound)
+             kgsl_vbo_op(kctx, obj->chunks[i].mem_id, kctx->va_slice_base, kctx->va_slice_size,
+                         KGSL_GPUMEM_RANGE_OP_UNBIND);
+          kgsl_free_gpuobj(dctx->fd, obj->chunks[i].mem_id);
+          if (obj->chunks[i].fd >= 0)
+             close(obj->chunks[i].fd);
+       }
++      free(obj->bound_iovas);
+       free(obj->chunks);
+       free(obj);
+       return;
+@@ -2189,8 +2362,12 @@
+       uint64_t off = 0;
+       for (uint32_t i = 0; i < obj->nr_chunks && off < obj->blob_size; i++) {
+          uint64_t len = MIN2(obj->chunks[i].size, obj->blob_size - off);
++         /* ONEIOS: a chunk given by address is the RAM memfd at its offset (KGSL does not map an
++          * address-imported object through its own fd). */
++         const struct kgsl_chunk *ch = &obj->chunks[i];
+          if (mmap(span + off, len, PROT_READ | PROT_WRITE,
+-                  MAP_SHARED | MAP_FIXED, obj->chunks[i].fd, 0) == MAP_FAILED) {
++                  MAP_SHARED | MAP_FIXED, ch->addr ? g_blob_arena.fd : ch->fd,
++                  ch->addr ? (off_t)ch->fd_off : 0) == MAP_FAILED) {
+             drm_err("chunk mmap failed: %s", strerror(errno));
+             munmap(span, obj->blob_size);
+             return -ENOMEM;
+@@ -2923,13 +3100,126 @@
+ kgsl_chunks_import(int fd, struct kgsl_chunk *chunks, uint32_t n, uint32_t kgsl_flags)
+ {
+    for (uint32_t i = 0; i < n; i++) {
+-      chunks[i].mem_id = kgsl_import_dmabuf(fd, chunks[i].fd, kgsl_flags);
++      chunks[i].mem_id = chunks[i].addr
++         ? kgsl_import_useraddr(fd, chunks[i].addr, chunks[i].size, kgsl_flags)
++         : kgsl_import_dmabuf(fd, chunks[i].fd, kgsl_flags);
+       if (!chunks[i].mem_id)
+          return -ENOMEM;
+    }
+    return 0;
+ }
+ 
++/* ONEIOS (patch 0007): totals since the start, for the stats line (drm2kgsl_renderer_stitch_stats). */
++static struct {
++   uint64_t blobs, runs, failures, view_ns, import_ns, unmap_ns;
++} g_stitch_stats;
++
++#define STITCH_ADD(f, v) __atomic_fetch_add(&g_stitch_stats.f, (uint64_t)(v), __ATOMIC_RELAXED)
++
++/* From this many runs a blob of address runs is imported as ONE object (DRM2KGSL_STITCH_MIN_RUNS, read
++ * once; 0 = never: one object per run). */
++static uint32_t
++kgsl_stitch_min_runs(void)
++{
++   static int64_t min_runs = -1;
++   if (min_runs < 0) {
++      const char *env = getenv("DRM2KGSL_STITCH_MIN_RUNS");
++      min_runs = 2;
++      if (env && env[0]) {
++         char *end;
++         long v = strtol(env, &end, 10);
++         if (*end == 0 && v >= 0)
++            min_runs = v;
++      }
++   }
++   return (uint32_t)min_runs;
++}
++
++/* Totals since the start: BOs imported as one stitched object, the runs in them, stitches that fell back
++ * to one object per run, and the nanoseconds spent building the views, importing them, unmapping them. */
++void drm2kgsl_renderer_stitch_stats(uint64_t *blobs, uint64_t *runs, uint64_t *failures,
++                                    uint64_t *view_ns, uint64_t *import_ns, uint64_t *unmap_ns);
++void
++drm2kgsl_renderer_stitch_stats(uint64_t *blobs, uint64_t *runs, uint64_t *failures,
++                               uint64_t *view_ns, uint64_t *import_ns, uint64_t *unmap_ns)
++{
++   *blobs = __atomic_load_n(&g_stitch_stats.blobs, __ATOMIC_RELAXED);
++   *runs = __atomic_load_n(&g_stitch_stats.runs, __ATOMIC_RELAXED);
++   *failures = __atomic_load_n(&g_stitch_stats.failures, __ATOMIC_RELAXED);
++   *view_ns = __atomic_load_n(&g_stitch_stats.view_ns, __ATOMIC_RELAXED);
++   *import_ns = __atomic_load_n(&g_stitch_stats.import_ns, __ATOMIC_RELAXED);
++   *unmap_ns = __atomic_load_n(&g_stitch_stats.unmap_ns, __ATOMIC_RELAXED);
++}
++
++/* One KGSL object for all the runs: a fresh address range gets each run of the RAM memfd mapped in order,
++ * KGSL imports that range once (it keeps the pages from then on, so the view can go straight away), and
++ * the BO is bound and unbound as one range and freed with one GPUOBJ_FREE instead of one per run (a free
++ * of thousands of runs was most of the cost). 0 and errno on failure, nothing left mapped or imported. */
++static uint32_t
++kgsl_runs_stitch(int fd, const struct kgsl_chunk *chunks, uint32_t n, uint32_t kgsl_flags)
++{
++   uint64_t total = 0;
++   for (uint32_t i = 0; i < n; i++)
++      total += chunks[i].size;
++
++   uint64_t t0 = oneios_now_ns();
++   uint8_t *span = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++   int error = errno;
++   uint32_t id = 0;
++   bool ok = span != MAP_FAILED;
++   uint64_t off = 0;
++   for (uint32_t i = 0; ok && i < n; i++) {
++      if (mmap(span + off, chunks[i].size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
++               g_blob_arena.fd, (off_t)chunks[i].fd_off) == MAP_FAILED) {
++         error = errno;
++         ok = false;
++      }
++      off += chunks[i].size;
++   }
++   uint64_t t1 = oneios_now_ns();
++   if (ok) {
++      /* quiet: a refusal is logged once per context by the caller, then the runs go one by one */
++      id = kgsl_import_useraddr_log(fd, (uintptr_t)span, total, kgsl_flags, false);
++      error = errno;
++   }
++   uint64_t t2 = oneios_now_ns();
++   if (span != MAP_FAILED)
++      munmap(span, total);
++   uint64_t t3 = oneios_now_ns();
++   STITCH_ADD(view_ns, t1 - t0);
++   STITCH_ADD(import_ns, t2 - t1);
++   STITCH_ADD(unmap_ns, t3 - t2);
++   errno = error;
++   return id;
++}
++
++/* kgsl_chunks_import() for a BO's chunks, stitched when they are address runs and there are enough of
++ * them: then `*stitched_id` is the one object and no chunk has an id. If the stitch fails (the mapping
++ * limit, an import KGSL refuses) the runs are imported one by one as before. */
++static int
++kgsl_chunks_import_runs(struct kgsl_context *kctx, int fd, struct kgsl_chunk *chunks, uint32_t n,
++                        uint32_t kgsl_flags, uint32_t *stitched_id)
++{
++   const uint32_t min_runs = kgsl_stitch_min_runs();
++   *stitched_id = 0;
++   if (chunks[0].addr && min_runs && n >= min_runs && g_blob_arena.fd >= 0) {
++      uint32_t id = kgsl_runs_stitch(fd, chunks, n, kgsl_flags);
++      if (id) {
++         *stitched_id = id;
++         STITCH_ADD(blobs, 1);
++         STITCH_ADD(runs, n);
++         return 0;
++      }
++      int error = errno;
++      STITCH_ADD(failures, 1);
++      if (!kctx->stitch_err_logged) {
++         kctx->stitch_err_logged = true;
++         drm_err("stitched import of %u runs failed: %s; importing them one by one", n, strerror(error));
++      }
++   }
++   return kgsl_chunks_import(fd, chunks, n, kgsl_flags);
++}
++
+ static struct kgsl_chunk *
+ kgsl_chunks_new(const int *fds, const uint64_t *sizes, unsigned n, bool dup_fds, uint64_t *total)
+ {
+@@ -3025,6 +3315,136 @@
+    return 0;
+ }
+ 
++/* ONEIOS (patch 0007): guest pages by address. An ordinary Android app may not open /dev/udmabuf, so
++ * the pages of a blob reach KGSL as objects imported by the address they have in the VMM's mapping
++ * of guest RAM (KGSL_USER_MEM_TYPE_ADDR): one chunk per run of adjacent pages, no limit of a
++ * udmabuf's kind. Every blob of this kind is chunked, also a single run: there is no one fd for
++ * set_guest_blob_fd(). The CPU view of such a BO maps the RAM memfd (the arena's fd) at the runs'
++ * offsets, as KGSL maps an address-imported object through no fd of its own. */
++static struct kgsl_chunk *
++kgsl_runs_new(const uint64_t *addrs, const uint64_t *offsets, const uint64_t *sizes, unsigned n,
++              uint64_t *total)
++{
++   struct kgsl_chunk *chunks = calloc(n, sizeof(*chunks));
++   *total = 0;
++   if (!chunks)
++      return NULL;
++   for (unsigned i = 0; i < n; i++) {
++      if (!addrs[i] || !sizes[i] || ((addrs[i] | offsets[i] | sizes[i]) & 0xfff)) {
++         free(chunks);
++         return NULL;
++      }
++      chunks[i] = (struct kgsl_chunk) {
++         .fd = -1, .size = sizes[i], .addr = addrs[i], .fd_off = offsets[i],
++      };
++      *total += sizes[i];
++   }
++   return chunks;
++}
++
++/* Whether KGSL takes pages by address from this process: one import of `size` bytes at `addr`
++ * on the caller's fd, freed again. 0, or a negative errno. Called by xnuhost at its start. */
++int drm2kgsl_renderer_probe_pages_by_address(int fd, void *addr, uint64_t size);
++int
++drm2kgsl_renderer_probe_pages_by_address(int fd, void *addr, uint64_t size)
++{
++   uint32_t id = kgsl_import_useraddr(fd, (uintptr_t)addr, size, kgsl_guest_memflags(true, size));
++   if (!id)
++      return -errno;
++   kgsl_free_gpuobj(fd, id);
++   return 0;
++}
++
++/* The arena's fd is the RAM memfd the runs' offsets are in; without it there is no CPU view. */
++static bool
++kgsl_runs_possible(void)
++{
++   return kgsl_blob_arena_init();
++}
++
++/* set_guest_blob_chunks() for a blob whose pages come as `n` runs of the VMM's mapping of guest RAM
++ * (`addrs[i]`, the offset in the RAM memfd `offsets[i]`, `sizes[i]` bytes; whole pages), in the
++ * blob's order. Always chunked, also for n == 1. 0 or a negative errno. */
++int drm2kgsl_renderer_set_guest_blob_runs(struct virgl_context *vctx, uint64_t blob_id,
++                                          const uint64_t *addrs, const uint64_t *offsets,
++                                          const uint64_t *sizes, unsigned n);
++int
++drm2kgsl_renderer_set_guest_blob_runs(struct virgl_context *vctx, uint64_t blob_id,
++                                      const uint64_t *addrs, const uint64_t *offsets,
++                                      const uint64_t *sizes, unsigned n)
++{
++   struct kgsl_context *kctx = to_kgsl_context(to_drm_context(vctx));
++
++   if (!n)
++      return -EINVAL;
++   if (kctx->pending_chunks) {
++      drm_err("guest blob chunks already pending (blob_id=%" PRIu64 "); dropping the stale ones",
++              blob_id);
++      kgsl_chunks_drop(kctx->base.fd, kctx->pending_chunks, kctx->pending_nr_chunks);
++      kctx->pending_chunks = NULL;
++      kctx->pending_nr_chunks = 0;
++   }
++   if (!kgsl_runs_possible())
++      return -ENODEV;
++
++   uint64_t total;
++   struct kgsl_chunk *chunks = kgsl_runs_new(addrs, offsets, sizes, n, &total);
++   if (!chunks)
++      return -EINVAL;
++   kctx->pending_chunks = chunks;
++   kctx->pending_nr_chunks = n;
++   return 0;
++}
++
++/* attach_chunks() for a resource another context (or the display) made from `n` runs: this context
++ * imports each by address and knows the resource by `res_id`. Imported coherent, as a context's own
++ * guest blobs are (the dma-buf kind of attach passes no flags, and the address kind has only been
++ * seen to take the coherent ones). Nothing happens when the context already has the resource. */
++int drm2kgsl_renderer_attach_runs(struct virgl_context *vctx, uint32_t res_id,
++                                  const uint64_t *addrs, const uint64_t *offsets,
++                                  const uint64_t *sizes, unsigned n);
++int
++drm2kgsl_renderer_attach_runs(struct virgl_context *vctx, uint32_t res_id,
++                              const uint64_t *addrs, const uint64_t *offsets,
++                              const uint64_t *sizes, unsigned n)
++{
++   struct drm_context *dctx = to_drm_context(vctx);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++
++   if (!n)
++      return -EINVAL;
++   if (kgsl_object_from_res_id(kctx, res_id))
++      return 0;
++   if (!kgsl_runs_possible())
++      return -ENODEV;
++
++   uint64_t total;
++   struct kgsl_chunk *chunks = kgsl_runs_new(addrs, offsets, sizes, n, &total);
++   if (!chunks)
++      return -EINVAL;
++   uint32_t sid;
++   if (kgsl_chunks_import_runs(kctx, dctx->fd, chunks, n, kgsl_guest_memflags(true, total), &sid)) {
++      int error = errno ? errno : ENOMEM;
++      kgsl_chunks_drop(dctx->fd, chunks, n);
++      return -error;
++   }
++   struct kgsl_object *nobj = kgsl_object_create(sid ? sid : chunks[0].mem_id, -1, 0, total, total);
++   if (!nobj) {
++      if (sid)
++         kgsl_free_gpuobj(dctx->fd, sid);
++      kgsl_chunks_drop(dctx->fd, chunks, n);
++      return -ENOMEM;
++   }
++   nobj->stitched_id = sid;
++   nobj->chunks = chunks;
++   nobj->nr_chunks = n;
++   if (kgsl_diag_enabled())
++      p_atomic_inc(&g_kgsl_diag.stats.dmabuf_imports);
++   drm_context_object_set_res_id(dctx, &nobj->base, res_id);
++   drm_dbg("by-address cross-ctx import res_id=%u runs=%u size=0x%" PRIx64, res_id, n, total);
++   return 0;
++}
++
+ static int
+ drm2kgsl_renderer_get_blob(struct virgl_context *vctx, uint32_t res_id, uint64_t blob_id,
+                        uint64_t blob_size, uint32_t blob_flags,
+@@ -3102,14 +3522,16 @@
+          return -EINVAL;
+       }
+       uint32_t kgsl_flags = kgsl_guest_memflags(obj->flags & (MSM_BO_CACHED_COHERENT | MSM_BO_CACHED), obj->blob_size);
+-      if (kgsl_chunks_import(dctx->fd, chunks, n, kgsl_flags)) {
++      uint32_t sid;
++      if (kgsl_chunks_import_runs(kctx, dctx->fd, chunks, n, kgsl_flags, &sid)) {
+          kgsl_chunks_drop(dctx->fd, chunks, n);
+          kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+          return -ENOMEM;
+       }
+       obj->chunks = chunks;
+       obj->nr_chunks = n;
+-      obj->mem_id = chunks[0].mem_id;
++      obj->stitched_id = sid;
++      obj->mem_id = sid ? sid : chunks[0].mem_id;
+       obj->dmabuf_fd = chunks[0].fd;   /* the resource gets a dup of it below; the chunks own it */
+ 
+       int bret = kgsl_vbo_bind(kctx, obj, obj->iova);
+@@ -3200,6 +3622,26 @@
+       return 0;
+    }
+ 
++   /* ONEIOS: a BO of guest pages given by address has no fd of its own: the resource is known by a
++    * dup of the RAM memfd (the arena's), a SHM resource, so that nothing takes it for a dma-buf to
++    * import. Its pages are reached through the chunks, never through this fd. */
++   if (obj->nr_chunks && obj->chunks[0].addr) {
++      int rfd = os_dupfd_cloexec(g_blob_arena.fd);
++      if (rfd < 0) {
++         drm_err("RAM memfd dup failed: %s", strerror(errno));
++         return -EINVAL;
++      }
++      blob->type = VIRGL_RESOURCE_FD_SHM;
++      blob->u.fd = rfd;
++      blob->fd_offset = 0;
++      blob->map_info = (obj->flags & (MSM_BO_CACHED | MSM_BO_CACHED_COHERENT))
++         ? VIRGL_RENDERER_MAP_CACHE_CACHED
++         : VIRGL_RENDERER_MAP_CACHE_WC;
++      obj->exported = true;
++      obj->exportable = !!(blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE);
++      return 0;
++   }
++
+    /* Hand back the backing fd for the guest to map through GuestAccept.  Our own
+     * BOs are THP memfds (SHM); externally-imported BOs are dmabufs.
+     */

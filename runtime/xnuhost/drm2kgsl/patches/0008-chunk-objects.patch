@@ -1,0 +1,779 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -59,6 +59,7 @@
+ #include <unistd.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <sys/syscall.h>
+ #include <sys/types.h>
+ 
+@@ -454,9 +455,43 @@
+     * all its runs (see kgsl_chunks_import_runs): its id, also `mem_id`; the chunks' own mem_id are 0
+     * (the run table stays for the CPU view and the sizes). 0 = one object per chunk. */
+    uint32_t stitched_id;
++   /* ONEIOS (patch 0008, DRM2KGSL_CHUNK_KB): a BO of address runs bound from kept "chunk objects" (see the block
++    * before kgsl_vbo_bind): one piece per stretch of the BO inside one chunk. `chunks` stays the run table (the CPU
++    * view, the sizes); none of its mem_id is set and stitched_id is 0. `mem_id` mirrors the first piece's chunk
++    * object, which this BO does NOT own: the free never frees or unbinds it as its own. */
++   struct kgsl_piece *pieces;
++   uint32_t nr_pieces;
+ };
+ DEFINE_CAST(drm_object, kgsl_object)
+ 
++/* ONEIOS (patch 0008): one KGSL object imported by address over chunk `idx` of the RAM memfd (bytes
++ * [idx * U, (idx + 1) * U)), kept by its context for the BOs that bind pieces of it. Everything in it is protected by
++ * g_cobj_lock, except that the thread that imports it writes mem_id first (nothing else reads mem_id of an object
++ * that has refs, and an object with none was imported). */
++struct kgsl_ctab;
++struct kgsl_cobj {
++   uint32_t mem_id;               /* 0 while it is being imported */
++   uint32_t flags;                /* the import flags: (idx, flags) is the key */
++   uint64_t idx;
++   uint64_t size;
++   uint32_t refs;                 /* pieces of live BOs bound (or about to be bound) from it */
++   bool retired;                  /* its pages were given back while pieces were bound: out of the table, freed by its last unbind */
++   bool in_keep;
++   struct kgsl_ctab *tab;
++   struct kgsl_cobj *hnext;       /* table chain */
++   struct kgsl_cobj *prev, *next; /* the keep list (refs == 0) or the retired list (retired) */
++   struct kgsl_cobj *fnext;       /* the objects one BO still has to import */
++   struct kgsl_cobj *dnext;       /* the objects to free once the lock is off */
++};
++
++struct kgsl_piece {
++   struct kgsl_cobj *co;
++   uint64_t idx;                  /* chunk index (the lookup before `co` is known) */
++   uint64_t child_off;            /* inside the chunk object */
++   uint64_t len;
++   uint64_t bo_off;               /* inside the BO */
++};
++
+ struct kgsl_chunk {
+    uint32_t mem_id;
+    int fd;
+@@ -525,6 +560,8 @@
+    bool unbind_freed;
+    bool unbind_err_logged;   /* ONEIOS: the targeted unbind of a freed address BO failed once (logged once per context) */
+    bool stitch_err_logged;   /* ONEIOS: a stitch of address runs failed once (logged once per context) */
++   bool chunk_err_logged;    /* ONEIOS (0008): a BO of pieces was not unbound at its free, so its chunk objects stay (logged once per context) */
++   struct kgsl_ctab *ctab;   /* ONEIOS (0008): this context's chunk objects; NULL until its first BO of pieces and again after its end */
+ 
+    /* Maps submitqueue-id (== KGSL drawctxt id) to ring_idx. */
+    struct hash_table *sq_to_ring_idx_table;
+@@ -1271,12 +1308,574 @@
+    return 0;
+ }
+ 
++/*
++ * ONEIOS (patch 0008): blobs bound from kept "chunk objects" (DRM2KGSL_CHUNK_KB = U in KiB; unset/0 = off, and then nothing
++ * below runs). A blob of scattered pages costs one mmap or one import per run either way (8-12 us each in a running guest:
++ * the RAM memfd's mapping tree is shared with every guest process), ~200 ms for 16,384 pages. Here the RAM memfd is cut
++ * into chunks of U bytes and each chunk is ONE long-lived KGSL object imported by address (host address = the linear RAM
++ * mapping + k * U); a BO binds PIECES of those objects (GPUMEM_BIND_RANGES with child_offset; any number of binds of one
++ * child, at several places) in ONE call, and its free is ONE call of UNBIND entries (child_offset 0, the exact range). A
++ * chunk object whose last piece went stays on a per-context keep list (DRM2KGSL_CHUNK_KEEP_MB), so the same pages again
++ * need no import at all. Rules KGSL showed: an object is never freed while a piece of it is bound (the piece could then no
++ * longer be unbound by id), and an UNBIND entry takes child_offset 0.
++ *
++ * The guest gives pages back by punching the RAM memfd (drm2kgsl_renderer_ram_discarded, called right AFTER the punch): a kept
++ * object pins the OLD page while the guest's next touch gets a new one. So every object overlapping a punched range goes:
++ * freed at once without refs, else retired (out of the table so no new BO takes it; freed with its last unbind).
++ *
++ * One mutex (g_cobj_lock) protects every table, keep list and the registry of tables; it is never held across an ioctl.
++ */
++static uint64_t oneios_now_ns(void);
++
++static struct {
++   uint64_t blobs, fellback, pieces, imported, import_ns, alive, kept_bytes, freed, retired, evicted, failed_unbinds;
++} g_cstats;
++
++#define CSTAT_ADD(f, v) __atomic_fetch_add(&g_cstats.f, (uint64_t)(v), __ATOMIC_RELAXED)
++#define CSTAT_SUB(f, v) __atomic_fetch_sub(&g_cstats.f, (uint64_t)(v), __ATOMIC_RELAXED)
++
++struct kgsl_ctab {
++   int fd;                           /* the context's KGSL fd: its objects are freed through it */
++   struct kgsl_cobj **buckets;       /* chained by hnext, hashed by chunk index alone (all flag variants of a chunk share a chain) */
++   size_t nbuckets, count;
++   struct kgsl_cobj *keep_head, *keep_tail;   /* refs == 0, not retired, oldest first */
++   uint64_t keep_bytes;
++   struct kgsl_cobj *ret_head, *ret_tail;     /* retired, with refs */
++   unsigned busy;                    /* objects another thread is about to free through `fd`: the context's end waits for 0 */
++   struct kgsl_ctab *reg_next;
++};
++
++static pthread_mutex_t g_cobj_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_cobj_idle = PTHREAD_COND_INITIALIZER;
++static struct kgsl_ctab *g_ctabs;     /* every context's table */
++static unsigned g_ntabs;              /* their count: the discard hook's one flag test (read without the lock) */
++static uint64_t g_chunk_bytes;        /* U; 0 = off */
++static uint64_t g_chunk_keep;         /* bytes of unbound chunk objects a context may keep */
++static uint64_t g_ram_bytes;          /* the RAM memfd's size (fstat once): a chunk may not reach past it */
++static pthread_once_t g_chunk_once = PTHREAD_ONCE_INIT;
++
++static void
++kgsl_chunk_config(void)
++{
++   uint64_t kb = 0, mb = 1024;
++   kgsl_parse_u64_env("DRM2KGSL_CHUNK_KEEP_MB", &mb);
++   g_chunk_keep = MIN2(mb, (uint64_t)1 << 30) << 20;
++   if (kgsl_parse_u64_env("DRM2KGSL_CHUNK_KB", &kb) && kb) {
++      if (kb >= 4 && kb <= 4096 && !(kb & (kb - 1))) {
++         g_chunk_bytes = kb << 10;
++         drm_log("blobs bound from kept chunk objects of %" PRIu64 " KiB (keeping up to %" PRIu64 " MiB unbound)", kb, g_chunk_keep >> 20);
++      } else {
++         drm_err("DRM2KGSL_CHUNK_KB=%" PRIu64 " is not a power of two from 4 to 4096: blobs are made the ordinary way", kb);
++      }
++   }
++}
++
++/* U in bytes, 0 when off. Read from the environment once. */
++static uint64_t
++kgsl_chunk_bytes(void)
++{
++   pthread_once(&g_chunk_once, kgsl_chunk_config);
++   return g_chunk_bytes;
++}
++
++static inline size_t
++cobj_bucket(const struct kgsl_ctab *tab, uint64_t idx)
++{
++   return (size_t)((idx * 0x9e3779b97f4a7c15ull) >> 32) & (tab->nbuckets - 1);
++}
++
++static struct kgsl_cobj *
++cobj_find(const struct kgsl_ctab *tab, uint64_t idx, uint32_t flags)
++{
++   for (struct kgsl_cobj *co = tab->buckets[cobj_bucket(tab, idx)]; co; co = co->hnext)
++      if (co->idx == idx && co->flags == flags)
++         return co;
++   return NULL;
++}
++
++static void
++cobj_insert(struct kgsl_ctab *tab, struct kgsl_cobj *co)
++{
++   if (tab->count >= tab->nbuckets * 2 && tab->nbuckets < ((size_t)1 << 30)) {
++      size_t nb = tab->nbuckets * 2;
++      struct kgsl_cobj **more = calloc(nb, sizeof(*more));
++      if (more) {            /* (if not, the chains just get longer) */
++         struct kgsl_cobj **old = tab->buckets;
++         const size_t old_nb = tab->nbuckets;
++         tab->buckets = more;
++         tab->nbuckets = nb;
++         for (size_t i = 0; i < old_nb; i++)
++            for (struct kgsl_cobj *c = old[i], *nx; c; c = nx) {
++               nx = c->hnext;
++               size_t b = cobj_bucket(tab, c->idx);
++               c->hnext = more[b];
++               more[b] = c;
++            }
++         free(old);
++      }
++   }
++   size_t b = cobj_bucket(tab, co->idx);
++   co->hnext = tab->buckets[b];
++   tab->buckets[b] = co;
++   tab->count++;
++}
++
++static void
++cobj_remove(struct kgsl_ctab *tab, struct kgsl_cobj *co)
++{
++   struct kgsl_cobj **at = &tab->buckets[cobj_bucket(tab, co->idx)];
++   while (*at && *at != co)
++      at = &(*at)->hnext;
++   if (*at) {
++      *at = co->hnext;
++      tab->count--;
++   }
++   co->hnext = NULL;
++}
++
++static void
++cobj_list_add(struct kgsl_cobj **head, struct kgsl_cobj **tail, struct kgsl_cobj *co)
++{
++   co->prev = *tail;
++   co->next = NULL;
++   if (*tail)
++      (*tail)->next = co;
++   else
++      *head = co;
++   *tail = co;
++}
++
++static void
++cobj_list_del(struct kgsl_cobj **head, struct kgsl_cobj **tail, struct kgsl_cobj *co)
++{
++   if (co->prev)
++      co->prev->next = co->next;
++   else
++      *head = co->next;
++   if (co->next)
++      co->next->prev = co->prev;
++   else
++      *tail = co->prev;
++   co->prev = co->next = NULL;
++}
++
++static void
++cobj_keep_add(struct kgsl_ctab *tab, struct kgsl_cobj *co)
++{
++   cobj_list_add(&tab->keep_head, &tab->keep_tail, co);
++   co->in_keep = true;
++   tab->keep_bytes += co->size;
++   CSTAT_ADD(kept_bytes, co->size);
++}
++
++static void
++cobj_keep_del(struct kgsl_ctab *tab, struct kgsl_cobj *co)
++{
++   if (!co->in_keep)
++      return;
++   cobj_list_del(&tab->keep_head, &tab->keep_tail, co);
++   co->in_keep = false;
++   tab->keep_bytes -= co->size;
++   CSTAT_SUB(kept_bytes, co->size);
++}
++
++/* With the lock held: `co` is out of the table and every list; it goes to the list to free once the lock is off. The
++ * table's `busy` keeps the context's end (which closes its fd) from running before that free. */
++static void
++cobj_doom(struct kgsl_cobj **doomed, struct kgsl_cobj *co)
++{
++   co->tab->busy++;
++   co->dnext = *doomed;
++   *doomed = co;
++}
++
++/* With the lock OFF. `tracked`: the objects were doomed under the lock (see cobj_doom). */
++static void
++cobj_free_list(struct kgsl_cobj *list, bool tracked)
++{
++   while (list) {
++      struct kgsl_cobj *co = list;
++      struct kgsl_ctab *tab = co->tab;
++      list = co->dnext;
++      if (co->mem_id) {
++         kgsl_free_gpuobj(tab->fd, co->mem_id);
++         CSTAT_SUB(alive, 1);
++      }
++      free(co);
++      if (tracked) {
++         pthread_mutex_lock(&g_cobj_lock);
++         tab->busy--;
++         pthread_cond_broadcast(&g_cobj_idle);
++         pthread_mutex_unlock(&g_cobj_lock);
++      }
++   }
++}
++
++static struct kgsl_ctab *
++kgsl_ctab_get(struct kgsl_context *kctx)
++{
++   if (kctx->ctab)
++      return kctx->ctab;
++   struct kgsl_ctab *tab = calloc(1, sizeof(*tab));
++   if (!tab)
++      return NULL;
++   tab->nbuckets = 64;
++   tab->buckets = calloc(tab->nbuckets, sizeof(*tab->buckets));
++   if (!tab->buckets) {
++      free(tab);
++      return NULL;
++   }
++   tab->fd = kctx->base.fd;
++   pthread_mutex_lock(&g_cobj_lock);
++   tab->reg_next = g_ctabs;
++   g_ctabs = tab;
++   __atomic_fetch_add(&g_ntabs, 1, __ATOMIC_RELEASE);
++   pthread_mutex_unlock(&g_cobj_lock);
++   kctx->ctab = tab;
++   return tab;
++}
++
++/* The context's end, after its slice was unbound: every chunk object it still has goes (the BOs freed after this find
++ * kctx->ctab NULL and release nothing). Waits for a discard on another thread that is freeing objects through its fd. */
++static void
++kgsl_ctab_destroy(struct kgsl_context *kctx)
++{
++   struct kgsl_ctab *tab = kctx->ctab;
++   struct kgsl_cobj *all = NULL;
++   if (!tab)
++      return;
++   kctx->ctab = NULL;
++   pthread_mutex_lock(&g_cobj_lock);
++   for (struct kgsl_ctab **at = &g_ctabs; *at; at = &(*at)->reg_next)
++      if (*at == tab) {
++         *at = tab->reg_next;
++         break;
++      }
++   __atomic_fetch_sub(&g_ntabs, 1, __ATOMIC_RELEASE);
++   while (tab->busy)
++      pthread_cond_wait(&g_cobj_idle, &g_cobj_lock);
++   for (size_t i = 0; i < tab->nbuckets; i++)
++      for (struct kgsl_cobj *co = tab->buckets[i], *nx; co; co = nx) {
++         nx = co->hnext;
++         co->dnext = all;
++         all = co;
++      }
++   for (struct kgsl_cobj *co = tab->ret_head, *nx; co; co = nx) {
++      nx = co->next;
++      co->dnext = all;
++      all = co;
++   }
++   CSTAT_SUB(kept_bytes, tab->keep_bytes);
++   pthread_mutex_unlock(&g_cobj_lock);
++   cobj_free_list(all, false);
++   free(tab->buckets);
++   free(tab);
++}
++
++/* One ref less for each of `np` pieces: an object that reaches 0 is kept (oldest first, up to the cap), or freed at once
++ * when it was retired (its pages are gone) or never imported (a make that failed half way). */
++static void
++kgsl_pieces_unref(struct kgsl_ctab *tab, const struct kgsl_piece *pieces, uint32_t np)
++{
++   struct kgsl_cobj *doomed = NULL;
++   pthread_mutex_lock(&g_cobj_lock);
++   for (uint32_t i = 0; i < np; i++) {
++      struct kgsl_cobj *co = pieces[i].co;
++      if (--co->refs)
++         continue;
++      if (co->retired) {
++         cobj_list_del(&tab->ret_head, &tab->ret_tail, co);
++         cobj_doom(&doomed, co);
++      } else if (!co->mem_id) {
++         cobj_remove(tab, co);
++         free(co);
++      } else {
++         cobj_keep_add(tab, co);
++      }
++   }
++   while (tab->keep_head && tab->keep_bytes > g_chunk_keep) {
++      struct kgsl_cobj *co = tab->keep_head;
++      cobj_keep_del(tab, co);
++      cobj_remove(tab, co);
++      cobj_doom(&doomed, co);
++      CSTAT_ADD(evicted, 1);
++   }
++   pthread_mutex_unlock(&g_cobj_lock);
++   cobj_free_list(doomed, true);
++}
++
++/* A chunk object overlapping punched pages, with the lock held. */
++static void
++cobj_punched(struct kgsl_ctab *tab, struct kgsl_cobj *co, struct kgsl_cobj **doomed)
++{
++   cobj_remove(tab, co);
++   if (!co->refs) {
++      cobj_keep_del(tab, co);
++      cobj_doom(doomed, co);
++      CSTAT_ADD(freed, 1);
++   } else {
++      co->retired = true;
++      cobj_list_add(&tab->ret_head, &tab->ret_tail, co);
++      CSTAT_ADD(retired, 1);
++   }
++}
++
++/* The BO (made from `chunks`, `n` runs of the RAM memfd) as pieces of chunk objects, with the objects it needs imported or
++ * taken from the context's table and one ref held per piece. False (nothing held, nothing imported that stays unowned) when
++ * the switch is off, which counts nothing, or when this BO goes the ordinary way: counted as a fall back. */
++static bool
++kgsl_pieces_make(struct kgsl_context *kctx, struct kgsl_object *obj, const struct kgsl_chunk *chunks, uint32_t n, bool cached)
++{
++   const uint64_t U = kgsl_chunk_bytes();
++   if (!U || !chunks[0].addr)
++      return false;
++
++   struct kgsl_piece *pieces = NULL;
++   struct kgsl_ctab *tab = NULL;
++   struct kgsl_cobj *fresh = NULL;
++   uint32_t np = 0;
++
++   if (g_blob_arena.fd < 0)
++      goto fallback;
++   if (!g_ram_bytes) {
++      struct stat st;
++      if (!fstat(g_blob_arena.fd, &st))
++         g_ram_bytes = (uint64_t)st.st_size;
++      if (!g_ram_bytes)
++         goto fallback;
++   }
++
++   /* the host address of the RAM memfd's byte 0: the same for every run of the BO, or this BO is not what we think */
++   const uint64_t base = chunks[0].addr - chunks[0].fd_off;
++   uint64_t off = 0, most = 0;
++   for (uint32_t i = 0; i < n && off < obj->blob_size; i++) {
++      uint64_t len = MIN2(chunks[i].size, obj->blob_size - off);
++      if (chunks[i].addr - chunks[i].fd_off != base)
++         goto fallback;
++      most += len / U + 2;
++      off += len;
++   }
++   if (most > UINT32_MAX)
++      goto fallback;
++   pieces = calloc(most, sizeof(*pieces));
++   if (!pieces)
++      goto fallback;
++
++   /* every run cut at chunk boundaries (a stretch that continues the last piece in the same chunk joins it) */
++   off = 0;
++   for (uint32_t i = 0; i < n && off < obj->blob_size; i++) {
++      uint64_t len = MIN2(chunks[i].size, obj->blob_size - off);
++      uint64_t at = chunks[i].fd_off;
++      while (len) {
++         const uint64_t idx = at / U, coff = at % U, take = MIN2(U - coff, len);
++         if ((idx + 1) * U > g_ram_bytes)
++            goto fallback;
++         struct kgsl_piece *last = np ? &pieces[np - 1] : NULL;
++         if (last && last->idx == idx && last->child_off + last->len == coff && last->bo_off + last->len == off) {
++            last->len += take;
++         } else {
++            pieces[np++] = (struct kgsl_piece) { .idx = idx, .child_off = coff, .len = take, .bo_off = off };
++         }
++         at += take;
++         off += take;
++         len -= take;
++      }
++   }
++   /* a mostly contiguous BO is cheaper as one import: pieces far past the runs, and not a few */
++   if (!np || (np > 8 * (uint64_t)n && np >= 256))
++      goto fallback;
++
++   tab = kgsl_ctab_get(kctx);
++   if (!tab)
++      goto fallback;
++   const uint32_t flags = kgsl_guest_memflags(cached, U);
++
++   /* the table: a kept object is taken off the keep list and referenced; a missing one is made (not yet imported, with a ref,
++    * so a discard that comes meanwhile retires it instead of freeing it) */
++   uint32_t k = 0;
++   pthread_mutex_lock(&g_cobj_lock);
++   for (; k < np; k++) {
++      struct kgsl_piece *p = &pieces[k];
++      struct kgsl_cobj *co = cobj_find(tab, p->idx, flags);
++      if (co) {
++         cobj_keep_del(tab, co);
++         co->refs++;
++      } else {
++         co = calloc(1, sizeof(*co));
++         if (!co)
++            break;
++         co->idx = p->idx;
++         co->flags = flags;
++         co->size = U;
++         co->refs = 1;
++         co->tab = tab;
++         cobj_insert(tab, co);
++         co->fnext = fresh;
++         fresh = co;
++      }
++      p->co = co;
++   }
++   pthread_mutex_unlock(&g_cobj_lock);
++   if (k < np) {
++      kgsl_pieces_unref(tab, pieces, k);
++      goto fallback;
++   }
++
++   /* import the missing ones (outside the lock) */
++   const uint64_t t0 = oneios_now_ns();
++   uint64_t imported = 0;
++   bool failed = false;
++   for (struct kgsl_cobj *co = fresh; co; co = co->fnext) {
++      uint32_t id = kgsl_import_useraddr(tab->fd, base + co->idx * U, U, flags);
++      if (!id) {
++         failed = true;
++         break;
++      }
++      co->mem_id = id;
++      imported++;
++      CSTAT_ADD(alive, 1);
++   }
++   CSTAT_ADD(imported, imported);
++   CSTAT_ADD(import_ns, oneios_now_ns() - t0);
++   if (failed) {
++      kgsl_pieces_unref(tab, pieces, np);   /* what was imported stays kept, the rest is dropped */
++      goto fallback;
++   }
++
++   obj->pieces = pieces;
++   obj->nr_pieces = np;
++   CSTAT_ADD(blobs, 1);
++   return true;
++
++fallback:
++   free(pieces);
++   CSTAT_ADD(fellback, 1);
++   return false;
++}
++
++/* The BO's pieces bound at `iova`: one BIND_RANGES call, one entry per piece. */
++static int
++kgsl_vbo_bind_pieces(struct kgsl_context *kctx, struct kgsl_object *obj, uint64_t iova)
++{
++   if (!kgsl_iova_in_slice(kctx, iova, obj->blob_size)) {
++      drm_err("BO of pieces: iova 0x%" PRIx64 " (size 0x%" PRIx64 ") outside ctx slice %d",
++              iova, obj->blob_size, kctx->va_slice_idx);
++      if (!kgsl_relax_slice_checks())
++         return -EINVAL;
++   }
++   if (obj->blob_size > g_va_size || iova < kctx->vbo_base ||
++       iova - kctx->vbo_base > g_va_size - obj->blob_size) {
++      drm_err("iova 0x%" PRIx64 " (size 0x%" PRIx64 ") outside VBO", iova, obj->blob_size);
++      return -EINVAL;
++   }
++
++   struct kgsl_gpumem_bind_range *ranges = calloc(obj->nr_pieces, sizeof(*ranges));
++   if (!ranges)
++      return -ENOMEM;
++   for (uint32_t i = 0; i < obj->nr_pieces; i++) {
++      const struct kgsl_piece *p = &obj->pieces[i];
++      ranges[i] = (struct kgsl_gpumem_bind_range) {
++         .child_offset = p->child_off,
++         .target_offset = (iova + p->bo_off) - kctx->vbo_base,
++         .length = p->len,
++         .child_id = p->co->mem_id,
++         .op = KGSL_GPUMEM_RANGE_OP_BIND,
++      };
++   }
++   struct kgsl_gpumem_bind_ranges req = {
++      .ranges = (uintptr_t)ranges,
++      .ranges_nents = obj->nr_pieces,
++      .ranges_size = sizeof(*ranges),
++      .id = kctx->vbo_id,
++      .flags = 0, /* synchronous */
++   };
++   int ret = kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_GPUMEM_BIND_RANGES, &req);
++   int error = errno;
++   free(ranges);
++   if (ret) {
++      drm_err("BIND_RANGES(%u pieces @ 0x%" PRIx64 ") failed: %s", obj->nr_pieces, iova, strerror(error));
++      return -error;
++   }
++   return 0;
++}
++
++/* ONE BIND_RANGES of UNBIND entries: for every remembered place and every piece, the child and exactly the range the bind
++ * made, child_offset 0 (KGSL refuses another). Never the whole-slice unbind: a chunk object is shared with other BOs whose
++ * pieces it would tear out. */
++static int
++kgsl_vbo_unbind_pieces(struct kgsl_context *kctx, struct kgsl_object *obj)
++{
++   struct kgsl_gpumem_bind_range *ranges =
++      calloc((size_t)obj->nr_bound * obj->nr_pieces, sizeof(*ranges));
++   if (!ranges)
++      return -ENOMEM;
++   uint32_t n = 0;
++   for (uint32_t b = 0; b < obj->nr_bound; b++)
++      for (uint32_t i = 0; i < obj->nr_pieces; i++) {
++         const struct kgsl_piece *p = &obj->pieces[i];
++         ranges[n++] = (struct kgsl_gpumem_bind_range) {
++            .child_offset = 0,
++            .target_offset = (obj->bound_iovas[b] + p->bo_off) - kctx->vbo_base,
++            .length = p->len,
++            .child_id = p->co->mem_id,
++            .op = KGSL_GPUMEM_RANGE_OP_UNBIND,
++         };
++      }
++   struct kgsl_gpumem_bind_ranges req = {
++      .ranges = (uintptr_t)ranges,
++      .ranges_nents = n,
++      .ranges_size = sizeof(*ranges),
++      .id = kctx->vbo_id,
++      .flags = 0, /* synchronous */
++   };
++   int ret = kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_GPUMEM_BIND_RANGES, &req);
++   int error = errno;
++   free(ranges);
++   return ret ? -error : 0;
++}
++
++/* The free of a BO of pieces: unbind, then drop its refs. If it cannot be unbound (the call fails, a place was not
++ * remembered, or NCTX_KEEP_FREED_RANGES) the refs stay: its chunk objects are never freed or kept for others while a piece
++ * of them may still be bound (a leak until the context ends, but nothing is torn out from under the GPU). After the
++ * context's end (kctx->ctab NULL) its slice was unbound and every chunk object freed already. */
++static void
++kgsl_pieces_free(struct kgsl_context *kctx, struct kgsl_object *obj)
++{
++   struct kgsl_ctab *tab = kctx->ctab;
++   if (!tab)
++      return;
++   bool release = true;
++   if (obj->nr_bound) {
++      int error = 0;
++      if (!kctx->unbind_freed)
++         error = -EBUSY;
++      else if (obj->bound_lost)
++         error = -ENOMEM;
++      else
++         error = kgsl_vbo_unbind_pieces(kctx, obj);
++      if (error) {
++         release = false;
++         CSTAT_ADD(failed_unbinds, 1);
++         if (!kctx->chunk_err_logged) {
++            kctx->chunk_err_logged = true;
++            drm_err("BO of %u pieces not unbound at its free (%s): its chunk objects stay until the context ends",
++                    obj->nr_pieces, strerror(-error));
++         }
++      }
++   }
++   if (release)
++      kgsl_pieces_unref(tab, obj->pieces, obj->nr_pieces);
++}
++
+ static inline int
+ kgsl_vbo_bind(struct kgsl_context *kctx, struct kgsl_object *obj, uint64_t iova)
+ {
+-   int ret = obj->nr_chunks ? kgsl_vbo_bind_chunks(kctx, obj, iova) :
++   int ret = obj->nr_pieces ? kgsl_vbo_bind_pieces(kctx, obj, iova) :
++             obj->nr_chunks ? kgsl_vbo_bind_chunks(kctx, obj, iova) :
+              kgsl_vbo_op(kctx, obj->mem_id, iova, obj->blob_size,
+                          KGSL_GPUMEM_RANGE_OP_BIND);
++   if (!ret && obj->nr_pieces)
++      CSTAT_ADD(pieces, obj->nr_pieces);
+    if (!ret) {
+       obj->iova = iova;
+       /* ONEIOS: remember the place of a BO of address chunks, for the targeted unbind at its free. */
+@@ -1509,6 +2108,16 @@
+    if (obj->nr_chunks) {
+       if (obj->map)
+          munmap(obj->map, obj->blob_size);
++      /* ONEIOS (0008): a BO of pieces owns no KGSL object: its pieces are unbound (one call) and its refs dropped; the chunk
++       * objects are the context's. Never the whole-slice unbind below, and no GPUOBJ_FREE of anything. */
++      if (obj->nr_pieces) {
++         kgsl_pieces_free(kctx, obj);
++         free(obj->pieces);
++         free(obj->bound_iovas);
++         free(obj->chunks);
++         free(obj);
++         return;
++      }
+       /* ONEIOS: address chunks: one targeted unbind for all of them (see kgsl_vbo_unbind_chunks_at);
+        * if it fails, or the remembered places could not be kept, the old per-chunk whole-slice unbind. */
+       bool unbound = false;
+@@ -3151,6 +3760,67 @@
+    *unmap_ns = __atomic_load_n(&g_stitch_stats.unmap_ns, __ATOMIC_RELAXED);
+ }
+ 
++/* ONEIOS (patch 0008): totals since the start of the BOs made from kept chunk objects (DRM2KGSL_CHUNK_KB), as 11 numbers:
++ *  [0] BOs made that way   [1] BOs that fell back to the ordinary way while it was on   [2] pieces bound
++ *  [3] pieces whose chunk object had to be imported   [4] ns spent in those imports
++ *  [5] chunk objects alive now   [6] bytes of the ones kept with no bind now
++ *  [7] chunk objects freed at once because their pages were punched   [8] retired by a punch while bound
++ *  [9] evicted by the keep cap   [10] BO frees whose unbind failed (their chunk objects stay). */
++void drm2kgsl_renderer_chunk_stats(uint64_t out[11]);
++void
++drm2kgsl_renderer_chunk_stats(uint64_t out[11])
++{
++   out[0] = __atomic_load_n(&g_cstats.blobs, __ATOMIC_RELAXED);
++   out[1] = __atomic_load_n(&g_cstats.fellback, __ATOMIC_RELAXED);
++   out[2] = __atomic_load_n(&g_cstats.pieces, __ATOMIC_RELAXED);
++   out[3] = __atomic_load_n(&g_cstats.imported, __ATOMIC_RELAXED);
++   out[4] = __atomic_load_n(&g_cstats.import_ns, __ATOMIC_RELAXED);
++   out[5] = __atomic_load_n(&g_cstats.alive, __ATOMIC_RELAXED);
++   out[6] = __atomic_load_n(&g_cstats.kept_bytes, __ATOMIC_RELAXED);
++   out[7] = __atomic_load_n(&g_cstats.freed, __ATOMIC_RELAXED);
++   out[8] = __atomic_load_n(&g_cstats.retired, __ATOMIC_RELAXED);
++   out[9] = __atomic_load_n(&g_cstats.evicted, __ATOMIC_RELAXED);
++   out[10] = __atomic_load_n(&g_cstats.failed_unbinds, __ATOMIC_RELAXED);
++}
++
++/* ONEIOS (patch 0008): the guest's pages [fd_off, fd_off + size) of the RAM memfd were given back: the caller has just punched the hole (not "is about
++ * to": an object imported between this call and the punch, for a BO over other pages of the same chunk, would pin the old pages unseen) and the guest
++ * cannot use them again before this returns. Every chunk object overlapping them, in every context, is out of use for good: an unbound one is freed now; one
++ * with pieces bound is retired (the next BO needing that chunk imports a fresh object) and freed by its last unbind. Any thread; one flag test without tables. */
++void drm2kgsl_renderer_ram_discarded(uint64_t fd_off, uint64_t size);
++void
++drm2kgsl_renderer_ram_discarded(uint64_t fd_off, uint64_t size)
++{
++   if (!size || !__atomic_load_n(&g_ntabs, __ATOMIC_ACQUIRE))
++      return;
++   const uint64_t U = g_chunk_bytes;      /* set before the first table existed */
++   if (!U)
++      return;
++   const uint64_t last = fd_off + size < fd_off ? UINT64_MAX : fd_off + size - 1;
++   const uint64_t lo = fd_off / U, hi = last / U;
++   struct kgsl_cobj *doomed = NULL;
++   pthread_mutex_lock(&g_cobj_lock);
++   for (struct kgsl_ctab *tab = g_ctabs; tab; tab = tab->reg_next) {
++      if (hi - lo < tab->count) {          /* a small range: look the chunks up */
++         for (uint64_t idx = lo; idx <= hi; idx++)
++            for (struct kgsl_cobj *co = tab->buckets[cobj_bucket(tab, idx)], *nx; co; co = nx) {
++               nx = co->hnext;
++               if (co->idx == idx)
++                  cobj_punched(tab, co, &doomed);
++            }
++      } else {                             /* a large one: look at every object */
++         for (size_t b = 0; b < tab->nbuckets; b++)
++            for (struct kgsl_cobj *co = tab->buckets[b], *nx; co; co = nx) {
++               nx = co->hnext;
++               if (co->idx >= lo && co->idx <= hi)
++                  cobj_punched(tab, co, &doomed);
++            }
++      }
++   }
++   pthread_mutex_unlock(&g_cobj_lock);
++   cobj_free_list(doomed, true);
++}
++
+ /* One KGSL object for all the runs: a fresh address range gets each run of the RAM memfd mapped in order,
+  * KGSL imports that range once (it keeps the pages from then on, so the view can go straight away), and
+  * the BO is bound and unbound as one range and freed with one GPUOBJ_FREE instead of one per run (a free
+@@ -3422,6 +4092,22 @@
+    struct kgsl_chunk *chunks = kgsl_runs_new(addrs, offsets, sizes, n, &total);
+    if (!chunks)
+       return -EINVAL;
++   /* ONEIOS (0008): from kept chunk objects when DRM2KGSL_CHUNK_KB is set and this BO suits it. The object is made first: its
++    * pieces hold refs on the context's chunk objects, which the free of the object gives back. */
++   if (kgsl_chunk_bytes()) {
++      struct kgsl_object *pobj = kgsl_object_create(0, -1, 0, total, total);
++      if (pobj && kgsl_pieces_make(kctx, pobj, chunks, n, true)) {
++         pobj->mem_id = pobj->base.handle = pobj->pieces[0].co->mem_id;
++         pobj->chunks = chunks;
++         pobj->nr_chunks = n;
++         if (kgsl_diag_enabled())
++            p_atomic_inc(&g_kgsl_diag.stats.dmabuf_imports);
++         drm_context_object_set_res_id(dctx, &pobj->base, res_id);
++         drm_dbg("by-address cross-ctx import res_id=%u runs=%u size=0x%" PRIx64 " as pieces of chunk objects", res_id, n, total);
++         return 0;
++      }
++      free(pobj);
++   }
+    uint32_t sid;
+    if (kgsl_chunks_import_runs(kctx, dctx->fd, chunks, n, kgsl_guest_memflags(true, total), &sid)) {
+       int error = errno ? errno : ENOMEM;
+@@ -3522,8 +4208,10 @@
+          return -EINVAL;
+       }
+       uint32_t kgsl_flags = kgsl_guest_memflags(obj->flags & (MSM_BO_CACHED_COHERENT | MSM_BO_CACHED), obj->blob_size);
+-      uint32_t sid;
+-      if (kgsl_chunks_import_runs(kctx, dctx->fd, chunks, n, kgsl_flags, &sid)) {
++      uint32_t sid = 0;
++      /* ONEIOS (0008): from kept chunk objects when DRM2KGSL_CHUNK_KB is set and this BO suits it (else the ordinary way) */
++      const bool by_pieces = kgsl_pieces_make(kctx, obj, chunks, n, !!(obj->flags & (MSM_BO_CACHED_COHERENT | MSM_BO_CACHED)));
++      if (!by_pieces && kgsl_chunks_import_runs(kctx, dctx->fd, chunks, n, kgsl_flags, &sid)) {
+          kgsl_chunks_drop(dctx->fd, chunks, n);
+          kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+          return -ENOMEM;
+@@ -3531,7 +4219,7 @@
+       obj->chunks = chunks;
+       obj->nr_chunks = n;
+       obj->stitched_id = sid;
+-      obj->mem_id = sid ? sid : chunks[0].mem_id;
++      obj->mem_id = by_pieces ? obj->pieces[0].co->mem_id : sid ? sid : chunks[0].mem_id;
+       obj->dmabuf_fd = chunks[0].fd;   /* the resource gets a dup of it below; the chunks own it */
+ 
+       int bret = kgsl_vbo_bind(kctx, obj, obj->iova);
+@@ -3782,6 +4470,9 @@
+       kgsl_chunks_drop(dctx->fd, kctx->pending_chunks, kctx->pending_nr_chunks);
+       kctx->pending_chunks = NULL;
+    }
++   /* ONEIOS (0008): every chunk object of this context goes now, while its fd is open (the slice was unbound above; drm_context_deinit
++    * closes the fd). The BOs of pieces freed by the deinit then find no table and release nothing. */
++   kgsl_ctab_destroy(kctx);
+    if (kctx->pending_guest_fd >= 0) {   /* ONEIOS: a dma-buf parked for a get_blob that never came */
+       close(kctx->pending_guest_fd);
+       kctx->pending_guest_fd = -1;

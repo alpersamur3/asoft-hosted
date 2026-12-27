@@ -1,0 +1,12 @@
+--- a/src/drm/drm_context.c
++++ b/src/drm/drm_context.c
+@@ -458,8 +458,7 @@
+ struct drm_object *
+ drm_context_retrieve_object_from_blob_id(struct drm_context *dctx, uint64_t blob_id)
+ {
+-   assert((blob_id >> 32) == 0);
+-
++   /* ONEIOS: a blob id of more than 32 bits is a guest's word, not an abort: no object (the assert here ended xnuhost). */
+    if ((blob_id >> 32) != 0)
+       return NULL;
+ 

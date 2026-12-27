@@ -1,0 +1,23 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -99,6 +99,11 @@
+ #include "drm2kgsl/drm2kgsl_renderer.h"
+ #include "oneios_blobcache.h"   /* ONEIOS (patch 0010): the kept objects of stitched blobs */
+ 
++/* ASOFT (patch 0017, src/kgsl_import.c): every KGSL_USER_MEM_TYPE_ADDR import of guest pages goes through here. KGSL of msm-5.4 and older
++ * refuses (EINVAL) a pointer into a memfd whose descriptor is open in the calling thread; the helper then imports from a thread
++ * that holds no descriptor but its own KGSL one. A plain ioctl where the kernel takes the pointer as it is. */
++int xh_kgsl_import_ioctl(int fd, unsigned long request, void *arg);
++
+ /*
+  * The VBO reserves the guest's entire GPU VA range.  It is virtual-only
+  * (no backing until children are bound), so a large reservation is cheap.
+@@ -1170,7 +1175,7 @@
+       .type = KGSL_USER_MEM_TYPE_ADDR,
+    };
+ 
+-   if (kgsl_ioctl(fd, IOCTL_KGSL_GPUOBJ_IMPORT, &req)) {
++   if (xh_kgsl_import_ioctl(fd, IOCTL_KGSL_GPUOBJ_IMPORT, &req)) {
+       int error = errno;
+       if (log)
+          drm_err("GPUOBJ_IMPORT (address 0x%" PRIx64 ", 0x%" PRIx64 " bytes) failed: %s",

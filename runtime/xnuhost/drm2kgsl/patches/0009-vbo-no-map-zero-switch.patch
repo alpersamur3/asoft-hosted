@@ -1,0 +1,28 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -4525,6 +4525,16 @@
+    return fits;
+ }
+ 
++/* ONEIOS (patch 0009, an A/B switch): DRM2KGSL_VBO_NO_MAP_ZERO=1 makes the VBO without KGSL's zero page mapped over its unbound
++ * ranges. A bind then has no zero-page mapping to take out first and an unbind none to put back (with the GPU powered each of
++ * those is a change of live page tables); the price: a GPU access to an unbound address faults instead of reading zeros. */
++static uint64_t
++kgsl_vbo_extra_flags(void)
++{
++   const char *env = getenv("DRM2KGSL_VBO_NO_MAP_ZERO");
++   return env && env[0] == '1' ? KGSL_MEMFLAGS_VBO_NO_MAP_ZERO : 0;
++}
++
+ static int
+ kgsl_alloc_vbo(int fd, uint32_t *out_id, uint64_t *out_base, uint64_t *out_size)
+ {
+@@ -4538,7 +4548,7 @@
+    for (unsigned i = 0; i < ARRAY_SIZE(vbo_size_ladder); i++) {
+       struct kgsl_gpuobj_alloc req = {
+          .size = vbo_size_ladder[i],
+-         .flags = KGSL_MEMFLAGS_VBO,
++         .flags = KGSL_MEMFLAGS_VBO | kgsl_vbo_extra_flags(),
+       };
+ 
+       if (!kgsl_vbo_leaves_room(fd, vbo_size_ladder[i])) {   /* ONEIOS */

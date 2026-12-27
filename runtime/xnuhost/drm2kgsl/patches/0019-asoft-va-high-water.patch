@@ -1,0 +1,56 @@
+--- c/drm2kgsl_renderer.c
++++ d/drm2kgsl_renderer.c
+@@ -536,6 +536,9 @@
+    int va_slice_idx;
+    char slice_name[24];      /* the context's name, for kgsl_va_slice_release */
+    bool slice_had_bo;        /* a GEM_NEW came: the guest uses this context's slice */
++   /* ASOFT (0019): the highest end of a BO the guest placed in the slice so far, and the last 256 MiB step logged. */
++   uint64_t asoft_va_top;
++   uint64_t asoft_va_logged;
+ 
+    /* The context's first commands, printed when it goes (kgsl_trace). */
+    struct { char kind; int32_t ret; uint64_t a, b; } trace[40];
+@@ -683,6 +686,27 @@
+    return iova - kctx->va_slice_base <= kctx->va_slice_size - size;
+ }
+ 
++/* ASOFT (0019): how far into its slice a context's BOs reach (its own, GEM_NEW, and others' it imports, GEM_SET_IOVA),
++ * logged at each new 256 MiB from 1 GiB on. Turnip places ordinary BOs at the lowest free addresses, so with the same
++ * work a smaller slice would have failed the BO that reached past it (macOS's WindowServer in a 2 GiB slice:
++ * notes/MACOS-MONITOR-LOGOUT.md). */
++static void
++asoft_va_note(struct kgsl_context *kctx, uint64_t iova, uint64_t size)
++{
++   if (iova < kctx->va_slice_base)
++      return;
++   const uint64_t end = iova - kctx->va_slice_base + size;
++   if (end <= kctx->asoft_va_top)
++      return;
++   kctx->asoft_va_top = end;
++   const uint64_t step = end >> 28;
++   if (end >= (1ull << 30) && step > kctx->asoft_va_logged) {
++      kctx->asoft_va_logged = step;
++      _drm_log(VIRGL_LOG_LEVEL_WARNING, "asoft-va: context %s: its BOs reach %llu MiB of its %llu MiB of GPU addresses\n",
++               kctx->trace_name, (unsigned long long)(end >> 20), (unsigned long long)(kctx->va_slice_size >> 20));
++   }
++}
++
+ static bool
+ kgsl_relax_slice_checks(void)
+ {
+@@ -3054,6 +3078,7 @@
+            (void *)obj, req->blob_id, req->iova, blob_size);
+    kgsl_trace(kctx, 'N', 0, req->iova, blob_size);
+    kctx->slice_had_bo = true;
++   asoft_va_note(kctx, req->iova, blob_size);
+    return 0;
+ 
+ out_error:
+@@ -3117,6 +3142,7 @@
+       if (!kgsl_relax_slice_checks())
+          goto out_error;
+    }
++   asoft_va_note(kctx, req->iova, obj->blob_size);
+ 
+    /* Paged arena BOs: re-stitch the same runs at the new iova (old ranges
+     * stay until overwritten, per the no-unbind rule). */

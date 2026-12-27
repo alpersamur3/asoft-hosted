@@ -1,0 +1,25 @@
+--- b/drm2kgsl_renderer.c
++++ c/drm2kgsl_renderer.c
+@@ -344,7 +344,8 @@
+  * Every process that draws with Metal on an iOS guest holds two contexts, so 32 equal slices of 6 GiB were 16 processes,
+  * too few once every process may use the GPU. The render server maps every client's surfaces into its own address space
+  * (an iPadOS one held 1.8 GB of a 2 GB slice at an idle home screen), a client only its own work. A context whose name
+- * (the guest's "xnu:<process>") is in DRM2KGSL_VA_RENDER_NAMES (default "xnu:backboardd", comma-separated) gets
++ * (the guest's "xnu:<process>") is in DRM2KGSL_VA_RENDER_NAMES (default "xnu:backboardd,xnu:WindowServer",
++ * comma-separated) gets
+  * DRM2KGSL_VA_RENDER_GB (default 12); any other DRM2KGSL_VA_CLIENT_GB (default 2, KGSL_VA_SLICE_MIN: turnip takes va_size
+  * as the context's whole budget). On a 192 GiB VBO: 2 x 12 for the render server and 84 contexts of 2 GiB, 42 processes.
+  * A context that finds no room fails to be made (an error the guest's Metal plug-in reports as no device, and the process
+@@ -383,7 +384,11 @@
+       kgsl_parse_u64_env("DRM2KGSL_VA_CLIENT_GB", &client_gb);
+       names = getenv("DRM2KGSL_VA_RENDER_NAMES");
+       if (!names)
+-         names = "xnu:backboardd";
++         /* ASOFT: macOS's render server is WindowServer (iOS has no process of that name). In the 2 GiB client
++          * slice a 3120x1440 panel plus a 1920x1080 monitor took WindowServer to ~2 GB of GPU memory; the next
++          * texture found no addresses and SkyLight aborted ("Failed to add memoryless rendering target"), which
++          * ended the user's session (notes/MACOS-MONITOR-LOGOUT.md). */
++         names = "xnu:backboardd,xnu:WindowServer";
+       if (client_gb < (KGSL_VA_SLICE_MIN >> ONEIOS_VA_UNIT_SHIFT))
+          client_gb = KGSL_VA_SLICE_MIN >> ONEIOS_VA_UNIT_SHIFT;
+       if (render_gb < client_gb)
