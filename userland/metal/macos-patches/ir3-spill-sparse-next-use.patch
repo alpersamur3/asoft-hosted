@@ -1,0 +1,426 @@
+ir3: keep the spiller's next-use distances as sparse sets
+
+compute_next_distance() kept two arrays per block (the distances at the block's start and at its end), each as long
+as the shader has definitions: blocks x definitions x 8 bytes, set to UINT_MAX, and copied whole for every block in
+every round of the fixed-point loop, with one more pass over all definitions per predecessor edge. A shader with
+thousands of blocks and tens of thousands of definitions took gigabytes and minutes there: macOS's Aerial wallpaper
+on the S25 Ultra, 2026-12-13, two pipelines of about 3 minutes each with WindowServer waiting on them
+(notes/MACOS-SETUP-ON-PHONE.md).
+
+A block's two sets now hold only the values that have a next use there (sorted by name), a block is walked again
+only when its end set changed, and the scratch array is put back value by value. The distances are the same ones:
+same order of blocks, same rounds, same unsigned arithmetic; a value that is not in a set stands for UINT_MAX.
+
+diff --git a/src/freedreno/ir3/ir3_spill.c b/src/freedreno/ir3/ir3_spill.c
+index 503f49c..23a2354 100644
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -66,9 +66,29 @@ struct ra_spill_interval {
+    bool can_rematerialize;
+ };
+ 
++/* The next-use distance of one value. */
++struct ra_spill_next_use {
++   unsigned name;
++   unsigned distance;
++};
++
++/* The next-use distances at one end of a block, sorted by name. Only values
++ * that have a next use are here: a value that is absent has the distance
++ * UINT_MAX. That is every value that is not live there, so the size follows
++ * the live set and not the number of definitions in the shader.
++ */
++struct ra_spill_next_use_set {
++   struct ra_spill_next_use *entries;
++   unsigned count;
++   unsigned capacity;
++};
++
+ struct ra_spill_block_state {
+-   unsigned *next_use_end;
+-   unsigned *next_use_start;
++   struct ra_spill_next_use_set next_use_end;
++   struct ra_spill_next_use_set next_use_start;
++
++   /* Whether next_use_end changed since next_use_start was computed from it. */
++   bool next_use_dirty;
+ 
+    unsigned cycles;
+ 
+@@ -125,6 +145,16 @@ struct ra_spill_ctx {
+ 
+    struct ra_spill_block_state *blocks;
+ 
++   /* Scratch for compute_next_distance(). tmp_next_use has one distance per
++    * definition and is all UINT_MAX between blocks; tmp_names lists the names
++    * that may differ from that while a block is walked, and tmp_listed marks
++    * them.
++    */
++   unsigned *tmp_next_use;
++   unsigned *tmp_names;
++   BITSET_WORD *tmp_listed;
++   struct ra_spill_next_use *tmp_phis;
++
+    bool spilling;
+ 
+    bool merged_regs;
+@@ -197,13 +227,147 @@ instr_cycles(struct ir3_instruction *instr)
+    return 1 + instr->repeat;
+ }
+ 
++static void
++next_use_set_reserve(void *mem_ctx, struct ra_spill_next_use_set *set,
++                     unsigned count)
++{
++   if (count <= set->capacity)
++      return;
++
++   unsigned capacity = MAX2(count, set->capacity + set->capacity / 2);
++   set->entries =
++      reralloc(mem_ctx, set->entries, struct ra_spill_next_use, capacity);
++   set->capacity = capacity;
++}
++
++static unsigned
++next_use_set_get(const struct ra_spill_next_use_set *set, unsigned name)
++{
++   unsigned lo = 0, hi = set->count;
++   while (lo < hi) {
++      unsigned mid = lo + (hi - lo) / 2;
++      if (set->entries[mid].name < name)
++         lo = mid + 1;
++      else
++         hi = mid;
++   }
++
++   if (lo < set->count && set->entries[lo].name == name)
++      return set->entries[lo].distance;
++   return UINT_MAX;
++}
++
++/* For every value in src, lower its distance in dst to src's distance plus
++ * "add" where that is smaller. src is sorted by name and names each value
++ * once. Returns whether dst changed.
++ */
++static bool
++next_use_set_lower(void *mem_ctx, struct ra_spill_next_use_set *dst,
++                   const struct ra_spill_next_use *src, unsigned src_count,
++                   unsigned add)
++{
++   bool progress = false;
++   unsigned missing = 0;
++
++   unsigned i = 0;
++   for (unsigned s = 0; s < src_count; s++) {
++      unsigned distance = src[s].distance + add;
++      while (i < dst->count && dst->entries[i].name < src[s].name)
++         i++;
++      if (i < dst->count && dst->entries[i].name == src[s].name) {
++         if (distance < dst->entries[i].distance) {
++            dst->entries[i].distance = distance;
++            progress = true;
++         }
++      } else if (distance < UINT_MAX) {
++         missing++;
++      }
++   }
++
++   if (!missing)
++      return progress;
++
++   /* Some values were not in dst. Make room for them and merge from the back,
++    * which can be done in place.
++    */
++   unsigned in = dst->count;
++   next_use_set_reserve(mem_ctx, dst, in + missing);
++   dst->count = in + missing;
++   unsigned out = dst->count;
++
++   for (unsigned s = src_count; s-- > 0;) {
++      while (in > 0 && dst->entries[in - 1].name > src[s].name) {
++         in--;
++         out--;
++         dst->entries[out] = dst->entries[in];
++      }
++      if (in > 0 && dst->entries[in - 1].name == src[s].name)
++         continue;
++
++      unsigned distance = src[s].distance + add;
++      if (distance < UINT_MAX) {
++         out--;
++         dst->entries[out].name = src[s].name;
++         dst->entries[out].distance = distance;
++      }
++   }
++   assert(out == in);
++
++   return true;
++}
++
++static int
++compare_names(const void *_a, const void *_b)
++{
++   unsigned a = *(const unsigned *)_a, b = *(const unsigned *)_b;
++   return a < b ? -1 : (a > b ? 1 : 0);
++}
++
++static int
++compare_next_use(const void *_a, const void *_b)
++{
++   const struct ra_spill_next_use *a = _a, *b = _b;
++   if (a->name != b->name)
++      return a->name < b->name ? -1 : 1;
++   return a->distance < b->distance ? -1 : (a->distance > b->distance ? 1 : 0);
++}
++
++/* Set a value's distance while walking a block, remembering its name so that
++ * tmp_next_use can be put back to all UINT_MAX afterwards.
++ */
++static void
++set_tmp_next_use(struct ra_spill_ctx *ctx, unsigned *names_count,
++                 unsigned name, unsigned distance)
++{
++   if (!BITSET_TEST(ctx->tmp_listed, name)) {
++      /* Still UINT_MAX, and it stays that. */
++      if (distance == UINT_MAX)
++         return;
++      BITSET_SET(ctx->tmp_listed, name);
++      ctx->tmp_names[(*names_count)++] = name;
++   }
++
++   ctx->tmp_next_use[name] = distance;
++}
++
+ static bool
+-compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
+-                            unsigned *tmp_next_use)
++compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block)
+ {
+    struct ra_spill_block_state *state = &ctx->blocks[block->index];
+-   memcpy(tmp_next_use, state->next_use_end,
+-          ctx->live->definitions_count * sizeof(*tmp_next_use));
++   unsigned *tmp_next_use = ctx->tmp_next_use;
++   unsigned *names = ctx->tmp_names;
++
++   state->next_use_dirty = false;
++
++   /* Start from the distances at the end of the block. */
++   unsigned end_count = state->next_use_end.count;
++   for (unsigned i = 0; i < end_count; i++) {
++      const struct ra_spill_next_use *entry = &state->next_use_end.entries[i];
++      tmp_next_use[entry->name] = entry->distance;
++      BITSET_SET(ctx->tmp_listed, entry->name);
++      names[i] = entry->name;
++   }
++   unsigned names_count = end_count;
+ 
+    unsigned cycle = state->cycles;
+    foreach_instr_rev (instr, &block->instr_list) {
+@@ -221,30 +385,61 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
+          ra_foreach_src_n (src, i, instr) {
+             if (src->def->merge_set == instr->dsts[i]->merge_set &&
+                 src->def->merge_set_offset == instr->dsts[i]->merge_set_offset) {
+-               tmp_next_use[src->def->name] =
+-                  tmp_next_use[instr->dsts[i]->name];
++               set_tmp_next_use(ctx, &names_count, src->def->name,
++                                tmp_next_use[instr->dsts[i]->name]);
+             } else {
+-               tmp_next_use[src->def->name] = cycle;
++               set_tmp_next_use(ctx, &names_count, src->def->name, cycle);
+             }
+          }
+       } else if (instr->opc != OPC_META_PHI) {
+          ra_foreach_src (src, instr) {
+-            tmp_next_use[src->def->name] = cycle;
++            set_tmp_next_use(ctx, &names_count, src->def->name, cycle);
+          }
+       }
+ 
+       ra_foreach_dst (dst, instr) {
+-         tmp_next_use[dst->name] = UINT_MAX;
++         set_tmp_next_use(ctx, &names_count, dst->name, UINT_MAX);
+       }
+    }
+ 
+-   memcpy(state->next_use_start, tmp_next_use,
+-          ctx->live->definitions_count * sizeof(*tmp_next_use));
++   /* What is left are the distances at the start of the block. The names from
++    * the end of the block are sorted already, the ones found in the block are
++    * not, and no name is in both. Merge the two and put tmp_next_use back.
++    */
++   qsort(names + end_count, names_count - end_count, sizeof(*names),
++         compare_names);
++
++   unsigned start_count = 0;
++   for (unsigned i = 0; i < names_count; i++) {
++      if (tmp_next_use[names[i]] < UINT_MAX)
++         start_count++;
++   }
++   next_use_set_reserve(ctx, &state->next_use_start, start_count);
++   state->next_use_start.count = start_count;
++
++   struct ra_spill_next_use *start = state->next_use_start.entries;
++   unsigned a = 0, b = end_count;
++   while (a < end_count || b < names_count) {
++      unsigned name;
++      if (b == names_count || (a < end_count && names[a] < names[b]))
++         name = names[a++];
++      else
++         name = names[b++];
++
++      if (tmp_next_use[name] < UINT_MAX) {
++         start->name = name;
++         start->distance = tmp_next_use[name];
++         start++;
++      }
++      tmp_next_use[name] = UINT_MAX;
++      BITSET_CLEAR(ctx->tmp_listed, name);
++   }
+ 
+    bool progress = false;
+    for (unsigned i = 0; i < block->predecessors_count; i++) {
+       const struct ir3_block *pred = block->predecessors[i];
+       struct ra_spill_block_state *pred_state = &ctx->blocks[pred->index];
++      bool pred_progress = false;
+ 
+       /* Add a large-enough distance in front of edges exiting the loop so that
+        * variables that are live-through the loop but not used inside it are
+@@ -254,29 +449,44 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
+       bool loop_exit = pred->loop_depth < block->loop_depth;
+       unsigned block_distance = pred_state->cycles + (loop_exit ? 100000 : 0);
+ 
+-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
+-         if (state->next_use_start[j] < UINT_MAX &&
+-             state->next_use_start[j] + block_distance <
+-             pred_state->next_use_end[j]) {
+-            pred_state->next_use_end[j] = state->next_use_start[j] +
+-               block_distance;
+-            progress = true;
+-         }
+-      }
++      pred_progress |=
++         next_use_set_lower(ctx, &pred_state->next_use_end,
++                            state->next_use_start.entries,
++                            state->next_use_start.count, block_distance);
+ 
++      /* A phi's source gets the phi's distance at the end of the predecessor.
++       * Gather them and keep the smallest for a value that several phis use.
++       */
++      struct ra_spill_next_use *phis = ctx->tmp_phis;
++      unsigned phis_count = 0;
+       foreach_instr (phi, &block->instr_list) {
+          if (phi->opc != OPC_META_PHI)
+             break;
+          if (!phi->srcs[i]->def)
+             continue;
+-         unsigned src = phi->srcs[i]->def->name;
+-         if (phi->dsts[0]->next_use < UINT_MAX &&
+-             phi->dsts[0]->next_use + block_distance <
+-             pred_state->next_use_end[src]) {
+-            pred_state->next_use_end[src] = phi->dsts[0]->next_use +
+-               block_distance;
+-            progress = true;
++         if (phi->dsts[0]->next_use == UINT_MAX)
++            continue;
++         phis[phis_count].name = phi->srcs[i]->def->name;
++         phis[phis_count].distance = phi->dsts[0]->next_use + block_distance;
++         phis_count++;
++      }
++
++      if (phis_count) {
++         qsort(phis, phis_count, sizeof(*phis), compare_next_use);
++
++         unsigned unique = 1;
++         for (unsigned j = 1; j < phis_count; j++) {
++            if (phis[j].name != phis[unique - 1].name)
++               phis[unique++] = phis[j];
+          }
++
++         pred_progress |=
++            next_use_set_lower(ctx, &pred_state->next_use_end, phis, unique, 0);
++      }
++
++      if (pred_progress) {
++         pred_state->next_use_dirty = true;
++         progress = true;
+       }
+    }
+ 
+@@ -286,39 +496,53 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
+ static void
+ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
+ {
+-   for (unsigned i = 0; i < ctx->live->block_count; i++) {
+-      ctx->blocks[i].next_use_start =
+-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+-      ctx->blocks[i].next_use_end =
+-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+-
+-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
+-         ctx->blocks[i].next_use_start[j] = UINT_MAX;
+-         ctx->blocks[i].next_use_end[j] = UINT_MAX;
+-      }
+-   }
++   unsigned definitions_count = ctx->live->definitions_count;
++   unsigned max_phis = 0;
+ 
+    foreach_block (block, &ir->block_list) {
+       struct ra_spill_block_state *state = &ctx->blocks[block->index];
++      unsigned phis = 0;
+       state->cycles = 0;
++      state->next_use_dirty = true;
+       foreach_instr (instr, &block->instr_list) {
+          state->cycles += instr_cycles(instr);
++         if (instr->opc == OPC_META_PHI)
++            phis++;
+          foreach_dst (dst, instr) {
+             dst->spill_slot = ~0;
+          }
+       }
++      max_phis = MAX2(max_phis, phis);
+    }
+ 
+-   unsigned *tmp_next_use =
+-      ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++   ctx->tmp_next_use = ralloc_array(ctx, unsigned, definitions_count);
++   for (unsigned i = 0; i < definitions_count; i++)
++      ctx->tmp_next_use[i] = UINT_MAX;
++   ctx->tmp_names = ralloc_array(ctx, unsigned, definitions_count);
++   ctx->tmp_listed = BITSET_RZALLOC(ctx, definitions_count);
++   ctx->tmp_phis = ralloc_array(ctx, struct ra_spill_next_use, max_phis);
+ 
++   /* A block whose end did not change since it was last walked would get the
++    * same start and give its predecessors nothing new, so it is skipped.
++    */
+    bool progress = true;
+    while (progress) {
+       progress = false;
+       foreach_block_rev (block, &ir->block_list) {
+-         progress |= compute_block_next_distance(ctx, block, tmp_next_use);
++         if (!ctx->blocks[block->index].next_use_dirty)
++            continue;
++         progress |= compute_block_next_distance(ctx, block);
+       }
+    }
++
++   ralloc_free(ctx->tmp_next_use);
++   ralloc_free(ctx->tmp_names);
++   ralloc_free(ctx->tmp_listed);
++   ralloc_free(ctx->tmp_phis);
++   ctx->tmp_next_use = NULL;
++   ctx->tmp_names = NULL;
++   ctx->tmp_listed = NULL;
++   ctx->tmp_phis = NULL;
+ }
+ 
+ static bool
+@@ -1346,7 +1570,8 @@ handle_live_in(struct ra_spill_ctx *ctx, struct ir3_block *block,
+    ra_spill_interval_init(interval, def);
+    if (ctx->spilling) {
+       interval->next_use_distance =
+-         ctx->blocks[block->index].next_use_start[def->name];
++         next_use_set_get(&ctx->blocks[block->index].next_use_start,
++                          def->name);
+    }
+ 
+    ra_spill_ctx_insert(ctx, interval);

@@ -1,0 +1,26 @@
+# 0087 (ours): the App Store app itself (leaf "AppStore") joins the default sapd inject list. Today, Search and the
+# catalog are signed by AppleMediaServices inside the app; with only the daemons hooked no signing call was ever made
+# (phone run 2026-12-07). Upstream's list came from its launchd-cache route, which only reaches launchd daemons.
+diff -urN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-07 15:36:03.910783300 +0300
++++ b/bsd/kern/kern_exec.c	2026-12-07 15:36:04.280140300 +0300
+@@ -6768,6 +6768,11 @@
+  * names mirror oneios-sapd's DEFAULT_PROCS (labels reduced to their executable leaf, com.apple.weatherd ->
+  * weatherd); the oneios-sapd crate test keeps the two lists from drifting.
+  *
++ * Ours (0087): the App Store app itself ("AppStore") is on the list too. Its Today, Search and catalog requests are
++ * signed by AppleMediaServices inside the app, not in the daemons: with only the daemons hooked no signing call was
++ * ever made and Today stayed on "Loading...". Upstream's list came from its launchd-cache route, which can only reach
++ * launchd daemons, never an app.
++ *
+  * Ours (0082): asoft-sapd-inject-procs=LEAF[,LEAF...] replaces that default list, and asoft-sapd-inject-libs=NAME[,NAME...]
+  * names the libraries below /private/var/oneios/sapd/lib (default libhakios-mescal.dylib). The list helpers and the env
+  * builder are pure functions in oneios_service_addon.inc (host-tested); they are defined there, further down, hence the
+@@ -6778,6 +6783,7 @@
+ static const char * const oneios_sapd_inject_daemons[] = {
+ 	"appstored", "amsaccountsd", "accountsd", "itunesstored",
+ 	"itunescloudd", "jetpackassetd", "weatherd", "weatherservicesd",
++	"AppStore",
+ };
+ #define ONEIOS_SAPD_DEFAULT_LIBS "libhakios-mescal.dylib"
+ #define ONEIOS_SAPD_ENABLED_MARKER "/private/var/oneios/enabled/sapd"

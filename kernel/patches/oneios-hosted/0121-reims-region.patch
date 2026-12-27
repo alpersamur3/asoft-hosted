@@ -1,0 +1,23 @@
+--- a/osfmk/arm64/hosted/hosted_pmap.h	2026-12-15 13:02:13.547226072 +0300
++++ b/osfmk/arm64/hosted/hosted_pmap.h	2026-12-15 13:02:13.563226071 +0300
+@@ -28,6 +28,9 @@
+ 	hosted_hc(HOSTED_FN(name), hosted_cpu(), (uint64_t)(a1), (uint64_t)(a2), (uint64_t)(a3), (uint64_t)(a4), (uint64_t)(a5))
+ 
+ uint64_t hosted_kva_base, hosted_kva_end;
++/* asoft-reims: the region of /arm-io/reims-gpu (its reims-region: memory of the host's RAM object past the framebuffer, the
++ * device's rings and buffers), set by the driver before it maps the region; 0 = none. */
++uint64_t hosted_reims_base, hosted_reims_size;
+ 
+ static uint32_t hosted_tlb_lock_word;
+ static uint64_t hosted_task_sequence;
+@@ -282,6 +285,10 @@
+ 	uint64_t base = hosted_info.ram_phys + hosted_info.ram_size;
+ 	uint64_t end = hosted_info.video[0] & ~(uint64_t)ARM_PGMASK;
+ 
++	/* asoft-reims: the device's region is mapped as the pool is (any page of the RAM object; not behind phystokv) */
++	if (hosted_reims_size != 0 && pa >= hosted_reims_base && pa - hosted_reims_base < hosted_reims_size) {
++		return true;
++	}
+ 	return hosted_info.video[0] != 0 && end > base && end - base <= (64ull << 20) && pa >= base && pa < end;
+ }
+ 

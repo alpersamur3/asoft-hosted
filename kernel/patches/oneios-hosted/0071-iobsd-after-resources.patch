@@ -1,0 +1,46 @@
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -116,9 +116,42 @@
+ SECURITY_READ_ONLY_LATE(const char*) kdp_corefile_path = kIOCoreDumpPath;
+ #endif
+ 
++#if XNU_HOSTED
++/*
++ * ASoftware hosted (0071): IOBSD is published only after IOResources' first matching has finished.
++ *
++ * apfs matches IOResources on IOBSD, and its start takes apfs's own lock and then waits, without a timeout, for
++ * resourceMatching("IOBSD"): a service found only once IOResources is in kIOServiceMatchedState, which doServiceMatch
++ * sets when its whole loop ends. IOResources' first matching begins at publishResource("IOKit") and starts the kexts
++ * that match on IOKit one after another; a resource published meanwhile only makes that same loop go round again. So
++ * when IOBSD comes while the first loop still runs, apfs's start runs inside it and waits for its end: the containers'
++ * probes wait for apfs's lock, the root device never appears (IOFindBSDRoot: "!BSD" after 30 s, then "Waiting on" the
++ * root's IOMedia), and every CPU sits idle. On the phone this lost the first try of most switches (2026-11-17) and
++ * every try once FairPlayIOKit, probe score 1000 and so the first of those starts, was in the collection (2026-11-18,
++ * nine of nine). Here the publication waits for the first loop's end, as a boot that wins the race has it; after
++ * 30 s it goes on as before.
++ */
++static void
++asoft_iobsd_after_resources(void)
++{
++	OSDictionary * matching = IOService::serviceMatching("IOResources");
++	uint64_t began = mach_absolute_time(), ns = 0;
++	IOService * resources = matching ? IOService::waitForMatchingService(matching, 30ULL * kSecondScale) : NULL;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++	IOLog("asoft-iobsd: IOResources' first matching %s after %llu ms: publishing IOBSD\n",
++	    resources ? "finished" : "not finished", (unsigned long long)(ns / 1000000ULL));
++	OSSafeReleaseNULL(resources);
++	OSSafeReleaseNULL(matching);
++}
++#endif /* XNU_HOSTED */
++
+ kern_return_t
+ IOKitBSDInit( void )
+ {
++#if XNU_HOSTED
++	asoft_iobsd_after_resources();         /* 0071 */
++#endif /* XNU_HOSTED */
+ 	IOService::publishResource("IOBSD");
+ 
+ #if IOPOLLED_COREFILE

@@ -1,0 +1,160 @@
+# OneiOS build profile: macOS 27.2.1 (26B131) for VirtualMac2,1 (vma2macosap, chip 0xFE00): the hosted macOS guest.
+#
+# Made by asoft-macos's x33-imgprofile.py from the owner's IPSW (D:\macos27\UniversalMac_27.2.1_26B131_Restore.ipsw):
+#   member names, sizes and CRC-32: the IPSW's ZIP directory; component -> member and digest: BuildManifest.plist,
+#   identity of vma2macosap. Format of this file: docs/image-format.md, "Profile".
+schema = 1
+
+[os]
+name = "macos-27.2.1-26B131-VirtualMac2,1"
+version = "27.2.1"
+build = "26B131"
+device = "VirtualMac2,1"
+board = "vma2macosap"
+platform = "vma2"
+chip_id = 0xFE00
+board_id = 0x20
+arch = "arm64e"
+
+[ipsw]
+# The owner's download; the image build reads the members from inputs/ (decrypted on the PC).
+url = "file:///mnt/d/macos27/UniversalMac_27.2.1_26B131_Restore.ipsw"
+size = 25595954706
+sha256 = "233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f"
+metadata = "none: the owner's own download"
+variant = "Customer Erase Install (IPSW)"
+need_gib = 40
+
+[[member]]
+role = "os"
+component = "OS"
+path = "141-12228-174.dmg.aea"
+size = 11274289152
+crc32 = "8906fe31"
+aea = true
+buildmanifest_digest = "15a9b120e51dd9111129e33c567f57957e3b5566503a127c481d0faa83d627b96e453bd79ce25a4c4402b817b98d4f1d"
+
+[[member]]
+role = "systemos"
+component = "Cryptex1,SystemOS"
+path = "141-12293-176.dmg.aea"
+size = 2415919104
+crc32 = "c49342c8"
+aea = true
+buildmanifest_digest = "443e90ed2deb2d749c45d348b1fa7d01faf11c94a2305e6eef2785c9f823f941be09086b6c4606f6c92920ddd5a44cd2"
+
+[[member]]
+role = "app"
+component = "Cryptex1,AppOS"
+path = "141-12233-179.dmg"
+size = 54525952
+crc32 = "14289136"
+sha384 = "1276bea9380d9188e626e413fb21ca565151486ac11755a9499d33ba94a13d3a4bf77e888ede700104a5dc8cea85e30b"
+
+[[member]]
+role = "trust-static"
+component = "StaticTrustCache"
+path = "Firmware/141-12228-174.dmg.aea.trustcache"
+size = 443569
+crc32 = "586ad73a"
+sha384 = "7033fbc6096deb1771bf09bd5ae67e89dd4c19e9e1a041fbbfa33f8bed2fe0d37e36a746e430226f2be89cea96478b71"
+
+[[member]]
+role = "trust-system"
+component = "Cryptex1,SystemTrustCache"
+path = "Firmware/141-12293-176.dmg.aea.trustcache"
+size = 3503
+crc32 = "45ad6091"
+sha384 = "8fde861b319406330c5cf659516091cab21db8f02b2c67f8eedf7bf58f2704867a96abbc4fd7ad339034fed83d38b5e4"
+
+[[member]]
+role = "trust-app"
+component = "Cryptex1,AppTrustCache"
+path = "Firmware/141-12233-179.dmg.trustcache"
+size = 2159
+crc32 = "d3a535d0"
+sha384 = "b3ef72ce7725457c7299ef8c549147f78c5d072061a07a987a464300450a54c566893e942d4ba280cedbe31dafcdf33e"
+
+[[member]]
+role = "roothash-os"
+component = "SystemVolume"
+path = "Firmware/141-12228-174.dmg.aea.root_hash"
+size = 229
+crc32 = "8aecbdd3"
+sha384 = "9e76b252f05084e5585a64869cc655f8b181767bd4e65113cbeb8016c8dde52e4e31ad585b1eb2966464b71d5062b5aa"
+
+[[member]]
+role = "roothash-system"
+component = "Cryptex1,SystemVolume"
+path = "Firmware/141-12293-176.dmg.aea.root_hash"
+size = 229
+crc32 = "b0e10235"
+sha384 = "42533ccc1c9390b0eb75fd0087f4340d4116e3c7c8a7c6b57bdab9fd2c7fab9878cfc9d6f329eb221f95187cc78e677f"
+
+[[member]]
+role = "roothash-app"
+component = "Cryptex1,AppVolume"
+path = "Firmware/141-12233-179.dmg.root_hash"
+size = 229
+crc32 = "111b3b5a"
+sha384 = "e0b87aa5d3f6bbe9ba06d2f5f03f6fac6b7d2d898930555253202b36bbb20b9418075fe9f0c6a95667d6ab7faa3167dc"
+
+[[member]]
+role = "kernelcache"
+component = "KernelCache"
+path = "kernelcache.release.vma2"
+size = 23221549
+crc32 = "02bd7efb"
+sha384 = "67bc72391cb8f982bd34e5b6a9194b17f63f50fb0d40930fb1b9ef47efd9e7f5ff334f8bfad702c8f775620cc305a9fa"
+
+[[member]]
+role = "devicetree"
+component = "DeviceTree"
+path = "Firmware/all_flash/DeviceTree.vma2macosap.im4p"
+size = 6587
+crc32 = "54bff890"
+sha384 = "96db988903c58d64dc5dcf9ba5460247f9db4a99cb88e7ca86625eca367d2c94de84920e40421562156c2b39d94a389d"
+
+[[member]]
+role = "buildmanifest"
+path = "BuildManifest.plist"
+size = 31197074
+crc32 = "be17a3a0"
+sha256 = "45be69d19a69efd09e7ccf75664e524117604dc8257a4e1a03e6462f952face2"
+
+[[member]]
+role = "restore"
+path = "Restore.plist"
+size = 24130
+crc32 = "5d7f27ab"
+sha256 = "ae6da520efefc8be502ad6c041113688bab9d51bcccfc55348575caf5f45b733"
+
+[image]
+format = 1
+id = "macos-27.2.1-26B131-VirtualMac2-1"
+stage = "/data/local/tmp/oneios/image"
+archive = "ASoftware_macOS27.2.1_26B131_VirtualMac2-1.tar.zst"
+chunk = 1048576
+seed = "data.seed"
+kernel = "kernel.kc"
+
+[image.files]
+os = "os.img"
+systemos = "systemos.img"
+app = "app.img"
+trust-static = "trust/static.trustcache"
+trust-system = "trust/system.trustcache"
+trust-app = "trust/app.trustcache"
+roothash-os = "trust/os.root_hash"
+roothash-system = "trust/system.root_hash"
+roothash-app = "trust/app.root_hash"
+
+[data]
+# The macOS Data volume (mounted at /System/Volumes/Data, reached through the OS volume's firmlinks), made from the
+# OS volume's template of a fresh Data volume.
+volume_uuid = "5F556AE2-1874-4076-831F-7CC525F855FC"
+volume_name = "Data"
+store_gib = 24
+source = "System/Library/Templates/Data"
+# time of every seed file the build adds or rewrites (2026-10-14T00:00:00Z, the week of the build's device trees)
+epoch = 1791936000

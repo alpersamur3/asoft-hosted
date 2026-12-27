@@ -1,0 +1,289 @@
+diff --git a/package/DroidVMVirtioGpu.cpp b/package/DroidVMVirtioGpu.cpp
+index ff85317..74f7cbc 100644
+--- a/package/DroidVMVirtioGpu.cpp
++++ b/package/DroidVMVirtioGpu.cpp
+@@ -4,6 +4,7 @@
+ #include <kern/clock.h>
+ #include <kern/sched_prim.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>
+ #if DROIDVM_VIRTIO_GPU_DYNAMIC
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #endif
+@@ -11,6 +12,9 @@
+ #include <pexpert/device_tree.h>
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ // ArmCpu (the GIC): a handler for one SPI, run in the primary interrupt context before the EOI.
++// DroidVMVirtioGpuDisplay.cpp: a monitor was plugged into the second display or pulled (the display event). This default does
++// nothing, for a kernel without that file; its definition there takes the place of this one at the link.
++extern "C" __attribute__((weak)) void droidvm_virtio_display_changed(void) {}
+ extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
+                                       uint64_t *router);
+ extern "C" {
+@@ -116,6 +120,7 @@ bool attempted;
+ uint64_t returned;
+ // A waiter watches the used ring for every waiter (awaitReturn); the others sleep on `returned` until it moves.
+ bool watching;
++void configChanged();      // the configuration interrupt (below): the reap and the interrupt both see it
+ uint32_t rd(unsigned offset) {
+     uint32_t v; __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(registers + offset) : "memory"); return v;
+ }
+@@ -213,6 +218,7 @@ void reap() {
+     }
+     if (any) {
+         uint32_t interrupts = rd(0x60) & 3; if (interrupts) wr(0x64, interrupts);
++        if (interrupts & 2) configChanged();
+         ++returned;
+         IOLockWakeup(lock, &returned, false);
+     }
+@@ -224,6 +230,19 @@ void interruptsOn(bool on) {
+     __asm__ volatile("dmb osh" ::: "memory");
+ }
+ bool returnPending() { return reinterpret_cast<volatile uint16_t *>(queues[0] + UsedOffset)[1] != consumed; }
++// The configuration interrupt (bit 1 of the interrupt status): xnuhost's display event, a monitor plugged into the second display or
++// pulled. events_read is read and cleared, and the display asks the device again, on a thread call: not in the interrupt context.
++thread_call_t configCall;
++volatile uint64_t configEvents;
++void configWork(thread_call_param_t, thread_call_param_t) {
++    const uint32_t events = rd(0x100);
++    if (events) wr(0x104, events);
++    if (events & 1) droidvm_virtio_display_changed();
++}
++void configChanged() {
++    configEvents = configEvents + 1;
++    if (configCall) thread_call_enter(configCall);
++}
+ // The device's interrupt, in the primary interrupt context: the line is level, so the status is acknowledged here; the watch
+ // reaps. Every waiter is woken, not only the watch: a waiter behind a watch that cannot run (a lower-priority thread) still sees
+ // its command come back.
+@@ -231,6 +250,7 @@ void interrupt(void *) {
+     lastIrqUs = nowUs();
+     uint32_t status = rd(0x60) & 3;
+     if (status) wr(0x64, status);
++    if (status & 2) configChanged();
+     droidvm_virtio_gpu_waits[6] = droidvm_virtio_gpu_waits[6] + 1;
+     thread_wakeup_prim(reinterpret_cast<event_t>(&watching), FALSE, THREAD_AWAKENED);
+     thread_wakeup_prim(reinterpret_cast<event_t>(&returned), FALSE, THREAD_AWAKENED);
+@@ -315,6 +335,7 @@ bool start() {
+     }
+     barrier(); wr(0x70, 15);
+     if ((rd(0x70) & 0x4f) != 15) return fail("device not ready");
++    if (!configCall) configCall = thread_call_allocate(configWork, nullptr);
+     // The window's interrupt (DarwinBoot copies it from the FDT): without one, the watch never sleeps on it and keeps polling.
+     if (SecureDTGetProperty(node, "droidvm,intid", &value, &size) == kSuccess && size == sizeof(uint32_t)) {
+         uint32_t intid; memcpy(&intid, value, sizeof intid);
+diff --git a/package/DroidVMVirtioGpuDisplay.cpp b/package/DroidVMVirtioGpuDisplay.cpp
+index 05b5e52..14567bc 100644
+--- a/package/DroidVMVirtioGpuDisplay.cpp
++++ b/package/DroidVMVirtioGpuDisplay.cpp
+@@ -18,6 +18,11 @@ extern "C" uint64_t droidvm_virtgpu_holds(void);
+ extern "C" bool droidvm_virtgpu_held(uint64_t, uint64_t *);
+ extern "C" {
+ volatile uint32_t droidvm_virtio_display_state, droidvm_virtio_display_blob, droidvm_virtio_display_last_status;
++// The monitor: frames shown from the compositor's surfaces, from its own buffer, refused ones, the last status; the device's scanout 1 (mode).
++volatile uint64_t droidvm_virtio_ext_frames, droidvm_virtio_ext_boot_frames, droidvm_virtio_ext_failures;
++volatile uint32_t droidvm_virtio_ext_last_status, droidvm_virtio_ext_width, droidvm_virtio_ext_height;
++// A monitor on the second display now (scanout 1 enabled), and the display events seen.
++volatile uint32_t droidvm_virtio_ext_connected, droidvm_virtio_ext_events;
+ volatile uint64_t droidvm_virtio_display_frames, droidvm_virtio_display_boot_frames, droidvm_virtio_display_resources;
+ // Every swap waits for the GPU work submitted before it, including the first swap after reboot.
+ // Setting this to 0 is an unsafe diagnostic A/B override, never the normal display path.
+@@ -99,6 +104,15 @@ IOLock *frameLock;
+ Frame pending;
+ bool started, compositor, bootDirty;
+ uint32_t activeResource;
++// The monitor (OneiOS): a second display, virtio-gpu scanout 1. Its frames go through this worker too (one thread owns the scratch
++// entries and the resource cache): extPending is its frame the compositor offered, extBoot the picture of its own buffer (the kernel's
++// test pattern, a CPU-copied or a blank frame), shown while no compositor frame is.
++Frame extPending;
++Resource extBoot;
++IOMemoryDescriptor *extBuffer;
++uint64_t extStride;
++uint32_t extWidth, extHeight, activeExt;
++bool extStarted, extBootDirty;
+ uint64_t nowUs() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000; }
+ 
+ template <typename T> IOReturn send(T &cmd) {
+@@ -247,6 +261,29 @@ IOReturn present(Resource &r, Posted *posted = nullptr) {
+     struct { Header h; Rect rect; uint32_t id, padding; } flush = {{0x104, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, r.id, 0};
+     return send(flush);
+ }
++// A resource on the monitor (scanout 1) and its flush. A blob is shown in place; a 2D resource is transferred first.
++IOReturn presentExternal(Resource &r) {
++    IOReturn status;
++    if (!droidvm_virtio_display_blob) {
++        struct { Header h; Rect rect; uint64_t offset; uint32_t id, padding; }
++            transfer = {{0x105, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, 0, r.id, 0};
++        status = send(transfer); if (status) return status;
++    }
++    if (activeExt != r.id) {
++        if (droidvm_virtio_display_blob) {
++            struct { Header h; Rect rect; uint32_t scanout, id, width, height, format, padding, strides[4], offsets[4]; }
++                scanout = {{0x10d, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, 1, r.id, r.width, r.height, r.format ? r.format : 2u, 0, {uint32_t(r.stride)}, {}};
++            status = send(scanout);
++        } else {
++            struct { Header h; Rect rect; uint32_t scanout, id; } scanout = {{0x103, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, 1, r.id};
++            status = send(scanout);
++        }
++        if (status) return status;
++        activeExt = r.id;
++    }
++    struct { Header h; Rect rect; uint32_t id, padding; } flush = {{0x104, 0, 0, 0, 0, {}}, {0, 0, r.width, r.height}, r.id, 0};
++    return send(flush);
++}
+ Resource *surface(const Frame &frame) {
+     for (auto &r : resources) if (r.memory == frame.memory && r.usable && r.id && r.stride == frame.stride &&
+         r.width == frame.width && r.height == frame.height) { r.used = ++useClock; return &r; }
+@@ -254,7 +291,7 @@ Resource *surface(const Frame &frame) {
+     for (auto &r : resources) if (!r.memory) { slot = &r; break; }
+     if (!slot) {
+         Resource *oldest = nullptr;
+-        for (auto &r : resources) if (r.id != activeResource && (!oldest || r.used < oldest->used)) oldest = &r;
++        for (auto &r : resources) if (r.id != activeResource && r.id != activeExt && (!oldest || r.used < oldest->used)) oldest = &r;
+         if (oldest && release(*oldest)) slot = oldest;
+     }
+     if (!slot) return nullptr;
+@@ -406,12 +443,50 @@ void worker(void *, wait_result_t) {
+             droidvm_virtio_display_last_status = status;
+             if (!status) droidvm_virtio_display_boot_frames = droidvm_virtio_display_boot_frames + 1;
+         }
++        if (extStarted && ready()) {
++            Frame ext;
++            bool showExt;
++            IOLockLock(frameLock);
++            ext = extPending; extPending = {};
++            showExt = extBootDirty; extBootDirty = false;
++            IOLockUnlock(frameLock);
++            if (ext.memory) {
++                // The GPU work before the frame, as the panel's wait (at most 100 ms: a late frame shows torn, not never).
++                const uint64_t begin = nowUs();
++                while (droidvm_virtio_present_wait && !droidvm_virtgpu_finished_by(ext.work, ext.pid) && nowUs() - begin < 100000) {
++                    if (!landEarly()) return;
++                    const uint64_t seen = DroidVMVirtioGpu::returns();
++                    if (!droidvm_virtgpu_finished_by(ext.work, ext.pid)) DroidVMVirtioGpu::awaitReturn(seen, nowUs() + 1000);
++                }
++                Resource *r = surface(ext);
++                const IOReturn done = r ? presentExternal(*r) : kIOReturnIOError;
++                droidvm_virtio_ext_last_status = done;
++                if (!ready()) { droidvm_virtio_display_state = 3; return; }
++                { static unsigned said; if (said < 4 && (done || !said)) { said++; IOLog("virtio-gpu: the monitor's compositor frame %s (status %x, %ux%u, scanout format %x)\n", done ? "REFUSED" : "shown", (unsigned)done, ext.width, ext.height, (unsigned)ext.format); } }
++                if (!done) droidvm_virtio_ext_frames = droidvm_virtio_ext_frames + 1;
++                else droidvm_virtio_ext_failures = droidvm_virtio_ext_failures + 1;
++                native_legacy_gpu_complete(ext.display, done);
++                ext.memory->release(); ext.display->release();
++            } else if (showExt) {
++                if (!extBoot.id && extBuffer) {
++                    const IOReturn made = create(extBoot, extBuffer, extStride, extWidth, extHeight);
++                    droidvm_virtio_ext_last_status = made;
++                    IOLog("virtio-gpu: the monitor's own resource: status %x, id %u\n", (unsigned)made, extBoot.id);
++                }
++                if (extBoot.id) {
++                    const IOReturn done = presentExternal(extBoot);
++                    droidvm_virtio_ext_last_status = done;
++                    { static unsigned said; if (said < 3 && (done || !said)) { said++; IOLog("virtio-gpu: the monitor's own picture %s (status %x, resource %u)\n", done ? "REFUSED" : "shown", (unsigned)done, extBoot.id); } }
++                    if (!done) droidvm_virtio_ext_boot_frames = droidvm_virtio_ext_boot_frames + 1;
++                }
++            }
++        }
+         // Until the next frame is offered (offer() wakes this), or 1 ms for the boot console's cadence: a frame no longer waits
+         // up to a millisecond to be taken. Once a compositor has offered a frame the boot console shows only when made dirty,
+         // which wakes this too, so there is nothing to look at between wakes: the 1 ms steps woke a vCPU a thousand times a
+         // second on a still screen (0.2 s of CPU in 10 s, 2026-11-06).
+         IOLockLock(frameLock);
+-        if (!pending.memory && !bootDirty) {
++        if (!pending.memory && !bootDirty && !extPending.memory && !extBootDirty) {
+             if (compositor) {
+                 IOLockSleep(frameLock, &pending, THREAD_UNINT);
+             } else {
+@@ -476,6 +551,91 @@ extern "C" bool droidvm_virtio_gpu_offer(void *display, IOMemoryDescriptor *memo
+     }
+     IOLockUnlock(frameLock); return accepted;
+ }
++// The device's second scanout: GET_DISPLAY_INFO's mode 1, which has a size when xnuhost has a second display (its display2=auto: always)
++// and is enabled while a monitor is connected (an older xnuhost: there only with one, enabled). The width and height are the scanout's,
++// read once. false: one scanout (no second display, or no virtio GPU).
++extern "C" bool droidvm_virtio_display_external(uint32_t *width, uint32_t *height) {
++    static bool asked, present;
++    if (!asked) {
++        asked = true;
++        if (DroidVMVirtioGpu::start()) {
++            struct { DroidVMVirtioGpu::Header h; } cmd = {{0x100, 0, 0, 0, 0, {}}};
++            struct { DroidVMVirtioGpu::Header h; uint32_t modes[16][6]; } reply = {};
++            if (!DroidVMVirtioGpu::command(&cmd, sizeof cmd, nullptr, 0, &reply, sizeof reply) && reply.h.type == 0x1101 &&
++                reply.modes[1][2] && reply.modes[1][3]) {
++                droidvm_virtio_ext_width = reply.modes[1][2]; droidvm_virtio_ext_height = reply.modes[1][3]; present = true;
++                droidvm_virtio_ext_connected = reply.modes[1][4] ? 1 : 0;
++            }
++        }
++    }
++    if (!present) return false;
++    if (width) *width = droidvm_virtio_ext_width;
++    if (height) *height = droidvm_virtio_ext_height;
++    return true;
++}
++extern "C" bool droidvm_virtio_display_external_connected(void) { return droidvm_virtio_ext_connected != 0; }
++// NativeLegacyDisplay.cpp, the monitor's framebuffer: tells macOS. This default does nothing, for a kernel without the monitor's hot
++// plug; that file's definition takes the place of this one at the link.
++extern "C" __attribute__((weak)) void native_legacy_external_hotplug(bool) {}
++// xnuhost's display event (DroidVMVirtioGpu.cpp, the configuration interrupt, on a thread call): a monitor was plugged into the second
++// display or pulled. GET_DISPLAY_INFO says which: scanout 1 is enabled while one is connected.
++extern "C" void droidvm_virtio_display_changed(void) {
++    droidvm_virtio_ext_events = droidvm_virtio_ext_events + 1;
++    struct { DroidVMVirtioGpu::Header h; } cmd = {{0x100, 0, 0, 0, 0, {}}};
++    struct { DroidVMVirtioGpu::Header h; uint32_t modes[16][6]; } reply = {};
++    if (DroidVMVirtioGpu::command(&cmd, sizeof cmd, nullptr, 0, &reply, sizeof reply) || reply.h.type != 0x1101) {
++        IOLog("asoft-display: the display event: the display information could not be read (%#x)\n", reply.h.type);
++        return;
++    }
++    if (!droidvm_virtio_ext_width || reply.modes[1][2] != droidvm_virtio_ext_width || reply.modes[1][3] != droidvm_virtio_ext_height) {
++        IOLog("asoft-display: the display event: scanout 1 is %ux%u, the monitor's framebuffer %ux%u: not changed\n", reply.modes[1][2],
++              reply.modes[1][3], droidvm_virtio_ext_width, droidvm_virtio_ext_height);
++        return;
++    }
++    const bool connected = reply.modes[1][4] != 0, was = droidvm_virtio_ext_connected != 0;
++    droidvm_virtio_ext_connected = connected ? 1 : 0;
++    IOLog("asoft-display: the display event: %s%s\n", connected ? "a monitor is connected to the second display" : "the second display's monitor is gone",
++          connected == was ? " (as before)" : "");
++    native_legacy_external_hotplug(connected);
++}
++// The monitor's own buffer (rows of stride bytes, width x height, in physical pages the host can read): shown on scanout 1 until
++// the compositor offers a frame of its own. The buffer is retained.
++extern "C" void droidvm_virtio_gpu_external_start(IOMemoryDescriptor *buffer, uint64_t stride, uint32_t width, uint32_t height) {
++    if (!frameLock || !buffer || extStarted) return;
++    buffer->retain();
++    IOLockLock(frameLock);
++    extBuffer = buffer; extStride = stride; extWidth = width; extHeight = height;
++    extStarted = true; extBootDirty = true;
++    IOLockWakeup(frameLock, &pending, true);
++    IOLockUnlock(frameLock);
++}
++// The buffer's picture changed (a CPU copy, a blank frame): show it again.
++extern "C" void droidvm_virtio_gpu_external_dirty(void) {
++    if (!frameLock || !extStarted) return;
++    IOLockLock(frameLock); extBootDirty = true; IOLockWakeup(frameLock, &pending, true); IOLockUnlock(frameLock);
++}
++// A frame of the compositor for the monitor. format: NGP_BGRX8888 (1), or NGP_RGBA16F_LINEAR (2) / _ENCODED (3), as the panel's offers.
++extern "C" bool droidvm_virtio_gpu_offer_external(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height,
++                                                  uint32_t format) {
++    const uint32_t scanout = format == 1 ? 2u : format == 2 ? ASOFT_SCANOUT_RGHL : format == 3 ? ASOFT_SCANOUT_RGHA : 0u;
++    if (!scanout || (scanout != 2u && !droidvm_virtio_display_blob)) return false;
++    if (droidvm_virtio_display_state != 2 || !DroidVMVirtioGpu::ready() || !extStarted) return false;
++    IOLockLock(frameLock);
++    const bool accepted = !extPending.memory;
++    if (accepted) {
++        auto service = static_cast<IOService *>(display);
++        memory->retain(); service->retain();
++        extPending = {};
++        extPending.display = service; extPending.memory = memory; extPending.stride = stride;
++        extPending.width = width; extPending.height = height; extPending.format = scanout;
++        extPending.work = droidvm_virtgpu_submitted(); extPending.holds = droidvm_virtgpu_holds();
++        extPending.pid = droidvm_virtio_present_scope ? droidvm_virtgpu_compositor() : 0;
++        compositor = true;
++        IOLockWakeup(frameLock, &pending, true);
++    }
++    IOLockUnlock(frameLock);
++    return accepted;
++}
+ extern "C" void droidvm_virtio_gpu_boot_dirty(void) {
+     if (!frameLock) return;
+     IOLockLock(frameLock); bootDirty = true; IOLockWakeup(frameLock, &pending, true); IOLockUnlock(frameLock);

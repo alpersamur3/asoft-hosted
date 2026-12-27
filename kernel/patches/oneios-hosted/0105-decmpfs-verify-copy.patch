@@ -1,0 +1,179 @@
+OneiOS hosted 0081: decmpfs decompresses into a copy and verifies the copy when a UPL holds resident pages.
+
+Runs H/I (2026-12-03) and PC run d8: apfs "Data hash mismatch" on shared-cache page-ins. With 4 KiB pages a 16 KiB
+verify block can span resident pages, and a resident code page carries the host's text fixups (hosted_text.c), so
+hashing the UPL as it is fails. The page-in and read() paths now decompress the range into a kernel copy, verify it
+and fill only the absent pages; read() hands out the copy's bytes and no longer overwrites resident pages.
+
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1300,6 +1300,9 @@
+ 	int  num_valid_pages         = 0;
+ 	int  num_invalid_pages       = 0;
+ 	bool file_tail_page_valid    = false;
++#if XNU_HOSTED
++	bool copy_verified           = false;
++#endif /* XNU_HOSTED */
+ 
+ 	if (!decmpfs_trylock_compressed_data(cp, 0)) {
+ 		return EAGAIN;
+@@ -1480,6 +1483,59 @@
+ 			 * the file size.
+ 			 *
+ 			 */
++#if XNU_HOSTED
++			/*
++			 * OneiOS hosted 0081: a resident page of this UPL may not hold the file's bytes. The host's text fixups
++			 * (hosted_text.c) rewrite words of a code page in place when it is first entered executable, so hashing the
++			 * UPL as it is fails apfs's verification of every block that has such a page next to an absent one
++			 * ("Data hash mismatch", the page-in fails, the task dies). Decompress the whole range into a copy, verify
++			 * the copy and fill only the absent pages from it; the resident pages stay as they are.
++			 */
++			copy_verified = false;
++			{
++				int upl_pages = (int)(rounded_uplSize / PAGE_SIZE);
++				int first_pg = (int)(pl_offset / PAGE_SIZE);
++				bool any_valid = false;
++				for (int pg = 0; pg < upl_pages; pg++) {
++					if (upl_valid_page(pl_info, first_pg + pg)) {
++						any_valid = true;
++						break;
++					}
++				}
++				char *copy = any_valid ? kalloc_data((vm_size_t)rounded_uplSize, Z_WAITOK) : NULL;
++				if (copy != NULL) {
++					decmpfs_vector c_vec = { .buf = copy, .size = (size_t)rounded_uplSize };
++					uint64_t c_did_read = 0;
++					err = decmpfs_fetch_uncompressed_data(vp, cp, hdr, uplPos, uplSize, 1, &c_vec, &c_did_read);
++					if (!err) {
++						if (c_did_read < (uint64_t)rounded_uplSize) {
++							memset(copy + c_did_read, 0, (size_t)((uint64_t)rounded_uplSize - c_did_read));
++						}
++						size_t cur_verify_block_size = verify_block_size;
++						err = VNOP_VERIFY(vp, uplPos, copy, (size_t)rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL);
++						if (err) {
++							ErrorLogWithPath("Verification failed with error %d, uplPos = %lld, uplSize = %d (decompressed copy)\n",
++							    err, (long long)uplPos, (int)rounded_uplSize);
++						}
++					}
++					if (!err) {
++						for (int pg = 0; pg < upl_pages; pg++) {
++							if (upl_valid_page(pl_info, first_pg + pg)) {
++								num_valid_pages++;
++							} else {
++								num_invalid_pages++;
++								memcpy((char *)vec.buf + pg * PAGE_SIZE, copy + pg * PAGE_SIZE, PAGE_SIZE);
++							}
++						}
++						did_read = c_did_read;
++						file_tail_page_valid = true;    /* an absent last page came from the copy, its tail zeroed */
++						copy_verified = true;
++					}
++					kfree_data(copy, (vm_size_t)rounded_uplSize);
++					l_uplSize = 0;                          /* done (or failed): nothing for the loop below */
++				}
++			}
++#endif /* XNU_HOSTED */
+ 			while (l_uplSize) {
+ 				uint64_t l_did_read = 0;
+ 				int pl_offset_pg = (int)(l_pl_offset / PAGE_SIZE);
+@@ -1593,7 +1649,11 @@
+ 		}
+ 	}
+ 
++#if XNU_HOSTED
++	if (!err && verify_block_size && !copy_verified) {
++#else
+ 	if (!err && verify_block_size) {
++#endif /* XNU_HOSTED */
+ 		size_t cur_verify_block_size = verify_block_size;
+ 
+ 		if ((err = VNOP_VERIFY(vp, uplPos, vec.buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
+@@ -1825,8 +1885,29 @@
+ 
+ 		/* fetch uncompressed data into the mapped upl */
+ 		decmpfs_vector vec;
++#if XNU_HOSTED
++		/*
++		 * OneiOS hosted 0081: with a verify block larger than a page this UPL can hold resident pages, and a resident
++		 * code page carries the host's text fixups (hosted_text.c). Decompressing over it would put the original words
++		 * back under every task that runs it. Decompress into a copy instead, verify the copy, fill only the absent
++		 * pages and give the reader the copy's bytes (the file's own).
++		 */
++		char *rcopy = NULL;
++		if (alignment_size > PAGE_SIZE) {
++			for (int pg = 0; pg < (int)(curUplSize / PAGE_SIZE); pg++) {
++				if (upl_valid_page(pli, pg)) {
++					rcopy = kalloc_data((vm_size_t)curUplSize, Z_WAITOK);
++					break;
++				}
++			}
++		}
++#endif /* XNU_HOSTED */
+ decompress:
++#if XNU_HOSTED
++		vec = (decmpfs_vector){ .buf = rcopy != NULL ? rcopy : data, .size = curUplSize };
++#else
+ 		vec = (decmpfs_vector){ .buf = data, .size = curUplSize };
++#endif /* XNU_HOSTED */
+ 		err = decmpfs_fetch_uncompressed_data(vp, cp, hdr, curUplPos, curUplSize, 1, &vec, &did_read);
+ 		if (err) {
+ 			ErrorLogWithPath("decmpfs_fetch_uncompressed_data err %d\n", err);
+@@ -1853,16 +1934,25 @@
+ 		}
+ 
+ 		/* zero out the remainder of the last page */
+-		memset((char*)data + did_read, 0, (size_t)(curUplSize - did_read));
++		memset((char*)vec.buf + did_read, 0, (size_t)(curUplSize - did_read));
+ 		if (!err && verify_block_size) {
+ 			size_t cur_verify_block_size = verify_block_size;
+ 
+-			if ((err = VNOP_VERIFY(vp, curUplPos, data, curUplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
++			if ((err = VNOP_VERIFY(vp, curUplPos, vec.buf, curUplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
+ 				ErrorLogWithPath("Verification failed with error %d\n", err);
+ 				abort_read = 1;
+ 			}
+ 			/* XXX : If the verify block size changes, redo the read */
+ 		}
++#if XNU_HOSTED
++		if (rcopy != NULL && !abort_read) {
++			for (int pg = 0; pg < (int)(curUplSize / PAGE_SIZE); pg++) {
++				if (!upl_valid_page(pli, pg)) {
++					memcpy((char *)data + pg * PAGE_SIZE, rcopy + pg * PAGE_SIZE, PAGE_SIZE);
++				}
++			}
++		}
++#endif /* XNU_HOSTED */
+ 
+ 		kr = ubc_upl_unmap(upl);
+ 		if (kr != KERN_SUCCESS) {
+@@ -1892,7 +1982,16 @@
+ 						}
+ 						int icount = (count > INT_MAX) ? INT_MAX : (int)count;
+ 						int io_resid = icount;
++#if XNU_HOSTED
++						if (rcopy != NULL) {
++							err = uiomove(rcopy + uplOff, icount, uio);
++							io_resid = err ? icount : 0;
++						} else {
++							err = cluster_copy_upl_data(uio, upl, (int)uplOff, &io_resid);
++						}
++#else
+ 						err = cluster_copy_upl_data(uio, upl, (int)uplOff, &io_resid);
++#endif /* XNU_HOSTED */
+ 						int copied = icount - io_resid;
+ 						VerboseLogWithPath("uplOff %lld count %lld copied %lld\n", (uint64_t)uplOff, (uint64_t)count, (uint64_t)copied);
+ 						if (err) {
+@@ -1905,6 +2004,12 @@
+ 			}
+ 			kr = commit_upl(upl, 0, curUplSize, UPL_COMMIT_FREE_ON_EMPTY | UPL_COMMIT_INACTIVATE, 0);
+ 		}
++#if XNU_HOSTED
++		if (rcopy != NULL) {
++			kfree_data(rcopy, (vm_size_t)curUplSize);
++			rcopy = NULL;
++		}
++#endif /* XNU_HOSTED */
+ 
+ 		if (err) {
+ 			goto out;

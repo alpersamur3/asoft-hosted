@@ -1,0 +1,320 @@
+# 0085 (ours): what the MAC policies answer for the sapd hook libraries, and access to them for the gated daemons.
+# For a gated daemon (0082's list + marker) and a regular file named libhakios* directly in .../oneios/sapd/lib/:
+# open, stat and file mmap walk the policies themselves, print `asoft-sapd-mac: NAME[PID] WHAT of FILE: <refusing
+# policies, maxprot cuts> -> allowed|allowed (asoft-sapd-lib-allow)|refused (asoft-sapd-lib-allow=0)` and, unless
+# asoft-sapd-lib-allow=0, let a refusal (or a max-protection cut) through. Applies on top of 0084.
+diff -urN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-07 14:05:44.826537600 +0300
++++ b/bsd/kern/kern_exec.c	2026-12-07 14:09:53.352599900 +0300
+@@ -8626,6 +8626,10 @@
+ int asoft_sapd_dyld_policy(proc_t p, user_addr_t arg, int error);
+ int asoft_sapd_hook_say(proc_t p, user_addr_t line);
+ void asoft_sapd_lib_note(vnode_t vp, const char *what, int error);
++/* 0085 (ours), see below */
++int asoft_sapd_lib_target(vnode_t vp);
++int asoft_sapd_lib_mac(vnode_t vp, const char *what, int error, const char *refusers, int reduced, int *overridden);
++void asoft_sapd_refusers_add(char *buf, size_t cap, const char *policy, int error);
+ 
+ /* A per-boot line budget: 1 while the counter is below `limit`. The counter stops growing once the limit is reached. */
+ static int
+@@ -8759,6 +8763,89 @@
+ }
+ 
+ /*
++ * OneiOS hosted (0085, ours): what the MAC policies say about the sapd hook libraries. On the phone dyld in a gated daemon
++ * passed the signature and library-validation steps of libhakios-mescal.dylib, then the executable mmap came back EPERM
++ * (a policy, most likely Sandbox file-map-executable); other daemons never got as far as a lib line.
++ *   asoft_sapd_lib_target: is this vnode one of our hook libraries, asked by a gated process? (gate first: it is cheap)
++ *   asoft_sapd_lib_mac: log every policy's answer for open, stat and file mmap of such a vnode (the callers in
++ *     security/mac_vfs.c and security/mac_file.c collect the refusing policies) and, unless asoft-sapd-lib-allow=0, let the
++ *     request through. Nothing else changes: other processes and other files only pay the gate check.
++ *   asoft_sapd_refusers_add: the pure list helper (oneios_service_addon.inc) for those callers.
++ */
++static TUNABLE(int, asoft_sapd_lib_allow, "asoft-sapd-lib-allow", 1);
++
++int
++asoft_sapd_lib_target(vnode_t vp)
++{
++	int target = 0;
++
++	if (vp == NULLVP || !asoft_sapd_proc_gated(current_proc()) || !vnode_isreg(vp)) {
++		return 0;
++	}
++	const char *name = vnode_getname(vp);
++	if (name == NULL) {
++		return 0;
++	}
++	if (asoft_name_has_prefix(name, "libhakios")) {
++		char *path = zalloc(ZV_NAMEI);
++		int length = MAXPATHLEN;
++		if (vn_getpath(vp, path, &length) == 0) {
++			target = asoft_path_in_sapd_lib(path);
++		}
++		zfree(ZV_NAMEI, path);
++	}
++	vnode_putname(name);
++	return target;
++}
++
++/*
++ * `error` is the policies' combined answer, `reduced` is 1 when a policy also took bits off the max protection (mmap).
++ * *overridden (may be NULL) is set to 1 when asoft-sapd-lib-allow let a refusal or a reduction through.
++ * Returns 0 when the override let an error through, otherwise `error`.
++ */
++int
++asoft_sapd_lib_mac(vnode_t vp, const char *what, int error, const char *refusers, int reduced, int *overridden)
++{
++	static int lines;
++	const int refused = (error != 0 || reduced != 0);
++	const char *verdict;
++	int result = error;
++
++	if (overridden != NULL) {
++		*overridden = 0;
++	}
++	if (!refused) {
++		verdict = "allowed";
++	} else if (asoft_sapd_lib_allow != 0) {
++		verdict = "allowed (asoft-sapd-lib-allow)";
++		result = 0;
++		if (overridden != NULL) {
++			*overridden = 1;
++		}
++	} else {
++		verdict = "refused (asoft-sapd-lib-allow=0)";
++	}
++	if (asoft_sapd_budget(&lines, 256)) {
++		char process[33] = {};
++		const char *name = vnode_getname(vp);
++		proc_selfname(process, sizeof(process));
++		printf("asoft-sapd-mac: %s[%d] %s of %s: %s -> %s\n", process, proc_selfpid(), what,
++		    name != NULL ? name : "?",
++		    (refusers != NULL && refusers[0] != '\0') ? refusers : "allowed by every policy", verdict);
++		if (name != NULL) {
++			vnode_putname(name);
++		}
++	}
++	return result;
++}
++
++void
++asoft_sapd_refusers_add(char *buf, size_t cap, const char *policy, int error)
++{
++	asoft_refusers_add(buf, cap, policy, error);
++}
++
++/*
+  * Refuse to traverse an existing symlink or non-directory below root. A missing tail is allowed: the installer's
+  * ordinary parent creation makes it, after which this check runs again. Thus even a pre-existing Data-store symlink
+  * cannot redirect a service addon write or mount outside the two exact OneiOS directory trees.
+diff -urN a/bsd/kern/oneios_service_addon.inc b/bsd/kern/oneios_service_addon.inc
+--- a/bsd/kern/oneios_service_addon.inc	2026-12-07 14:05:44.682219900 +0300
++++ b/bsd/kern/oneios_service_addon.inc	2026-12-07 14:07:20.776144900 +0300
+@@ -264,3 +264,59 @@
+ {
+ 	return strncmp(name, prefix, strlen(prefix)) == 0;
+ }
++
++/*
++ * OneiOS hosted (0085, ours): is `path` a file directly inside the sapd hook-library directory? True iff it contains
++ * "/oneios/sapd/lib/" followed by at least one more character and no further '/'.
++ */
++__attribute__((unused)) static int
++asoft_path_in_sapd_lib(const char *path)
++{
++	static const char dir[] = "/oneios/sapd/lib/";
++	const size_t dir_length = sizeof(dir) - 1;
++
++	for (const char *p = path; *p != '\0'; ++p) {
++		if (*p == '/' && strncmp(p, dir, dir_length) == 0) {
++			const char *tail = p + dir_length;
++			if (*tail == '\0') {
++				continue;
++			}
++			int slash = 0;
++			for (const char *q = tail; *q != '\0'; ++q) {
++				if (*q == '/') {
++					slash = 1;
++					break;
++				}
++			}
++			if (!slash) {
++				return 1;
++			}
++		}
++	}
++	return 0;
++}
++
++/*
++ * Append "POLICY E" to the NUL-terminated list in buf (cap bytes in all), after ", " when the list is not empty.
++ * Never writes past cap; a piece that does not fit is cut (the list stays NUL-terminated). cap == 0 touches nothing.
++ */
++__attribute__((unused)) static void
++asoft_refusers_add(char *buf, size_t cap, const char *policy, int error)
++{
++	size_t length = 0;
++
++	if (cap == 0) {
++		return;
++	}
++	while (length < cap && buf[length] != '\0') {
++		++length;
++	}
++	if (length >= cap) {
++		buf[cap - 1] = '\0';
++		return;
++	}
++	if (cap - length <= 1) {
++		return;
++	}
++	snprintf(buf + length, cap - length, "%s%s %d", length != 0 ? ", " : "", policy, error);
++}
+diff -urN a/security/mac_file.c b/security/mac_file.c
+--- a/security/mac_file.c	2026-12-07 14:05:45.163398400 +0300
++++ b/security/mac_file.c	2026-12-07 14:08:02.977471200 +0300
+@@ -47,6 +47,13 @@
+ 
+ #include <security/mac_internal.h>
+ 
++#if XNU_HOSTED
++/* OneiOS hosted (0085, ours): the sapd hook libraries' MAC answers, bsd/kern/kern_exec.c */
++extern int asoft_sapd_lib_target(vnode_t vp);
++extern int asoft_sapd_lib_mac(vnode_t vp, const char *what, int error, const char *refusers, int reduced, int *overridden);
++extern void asoft_sapd_refusers_add(char *buf, size_t cap, const char *policy, int error);
++#endif
++
+ int
+ mac_file_check_create(struct ucred *cred)
+ {
+@@ -178,6 +185,51 @@
+ 	int maxp;
+ 
+ 	maxp = *maxprot;
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0085, ours): a gated sapd daemon mapping one of our hook libraries. Same walk as MAC_CHECK, but the
++	 * refusing policies (and any max protection they took away) are recorded; unless asoft-sapd-lib-allow=0 a refusal or a
++	 * reduction is let through, leaving the caller's *maxprot as it was (never raised).
++	 */
++	if (fg != NULL && FILEGLOB_DTYPE(fg) == DTYPE_VNODE) {
++		vnode_t vp = (vnode_t)fg_get_data(fg);
++		if (asoft_sapd_lib_target(vp)) {
++			char refusers[160] = "";
++			char what[40];
++			int overridden = 0;
++			int reduced = 0;
++			error = 0;
++			MAC_POLICY_ITERATE({
++				/* BEGIN IGNORE CODESTYLE */
++				if (mpc->mpc_ops->mpo_file_check_mmap != NULL) {
++					const int before = maxp;
++					int __step_err = mpc->mpc_ops->mpo_file_check_mmap(cred, fg, NULL, prot, flags, offset, &maxp);
++					if (__step_err) {
++						asoft_sapd_refusers_add(refusers, sizeof(refusers), mpc->mpc_name, __step_err);
++					}
++					if (maxp != before) {
++						const size_t used = strlen(refusers);
++						snprintf(refusers + used, sizeof(refusers) - used, "%s%s maxprot 0x%x->0x%x",
++						    used != 0 ? ", " : "", mpc->mpc_name, (unsigned)before, (unsigned)maxp);
++					}
++					error = mac_error_select(__step_err, error);
++				}
++				/* END IGNORE CODESTYLE */
++			});
++			reduced = ((maxp | *maxprot) != *maxprot) ? 0 : (maxp != *maxprot);
++			snprintf(what, sizeof(what), "map (prot 0x%x)", (unsigned)prot);
++			error = asoft_sapd_lib_mac(vp, what, error, refusers, reduced, &overridden);
++			if (overridden) {
++				return error;
++			}
++			if ((maxp | *maxprot) != *maxprot) {
++				panic("file_check_mmap increased max protections");
++			}
++			*maxprot = maxp;
++			return error;
++		}
++	}
++#endif
+ 	MAC_CHECK(file_check_mmap, cred, fg, NULL, prot, flags, offset, &maxp);
+ 	if ((maxp | *maxprot) != *maxprot) {
+ 		panic("file_check_mmap increased max protections");
+diff -urN a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c	2026-12-07 14:05:45.157872800 +0300
++++ b/security/mac_vfs.c	2026-12-07 14:07:48.215764600 +0300
+@@ -91,6 +91,13 @@
+ 
+ #include <security/mac_internal.h>
+ 
++#if XNU_HOSTED
++/* OneiOS hosted (0085, ours): the sapd hook libraries' MAC answers, bsd/kern/kern_exec.c */
++extern int asoft_sapd_lib_target(vnode_t vp);
++extern int asoft_sapd_lib_mac(vnode_t vp, const char *what, int error, const char *refusers, int reduced, int *overridden);
++extern void asoft_sapd_refusers_add(char *buf, size_t cap, const char *policy, int error);
++#endif
++
+ /* convert {R,W,X}_OK values to V{READ,WRITE,EXEC} */
+ #define ACCESS_MODE_TO_VNODE_MASK(m)    (m << 6)
+ 
+@@ -1707,6 +1714,30 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(52, vp);
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0085, ours): a gated sapd daemon asking about one of our hook libraries. Same walk as MAC_CHECK, but the
++	 * refusing policies are recorded, and unless asoft-sapd-lib-allow=0 a refusal is let through.
++	 */
++	if (asoft_sapd_lib_target(vp)) {
++		char refusers[128] = "";
++		error = 0;
++		MAC_POLICY_ITERATE({
++			/* BEGIN IGNORE CODESTYLE */
++			if (mpc->mpc_ops->mpo_vnode_check_open != NULL) {
++				int __step_err = mpc->mpc_ops->mpo_vnode_check_open(cred, vp, mac_vnode_label(vp), acc_mode);
++				if (__step_err) {
++					asoft_sapd_refusers_add(refusers, sizeof(refusers), mpc->mpc_name, __step_err);
++				}
++				error = mac_error_select(__step_err, error);
++			}
++			/* END IGNORE CODESTYLE */
++		});
++		error = asoft_sapd_lib_mac(vp, "open", error, refusers, 0, NULL);
++		VFS_KERNEL_DEBUG_END1(52, vp);
++		return error;
++	}
++#endif
+ 	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
+ 	VFS_KERNEL_DEBUG_END1(52, vp);
+ 	return error;
+@@ -2103,6 +2134,30 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(68, vp);
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0085, ours): a gated sapd daemon asking about one of our hook libraries. Same walk as MAC_CHECK, but the
++	 * refusing policies are recorded, and unless asoft-sapd-lib-allow=0 a refusal is let through.
++	 */
++	if (asoft_sapd_lib_target(vp)) {
++		char refusers[128] = "";
++		error = 0;
++		MAC_POLICY_ITERATE({
++			/* BEGIN IGNORE CODESTYLE */
++			if (mpc->mpc_ops->mpo_vnode_check_stat != NULL) {
++				int __step_err = mpc->mpc_ops->mpo_vnode_check_stat(cred, file_cred, vp, mac_vnode_label(vp));
++				if (__step_err) {
++					asoft_sapd_refusers_add(refusers, sizeof(refusers), mpc->mpc_name, __step_err);
++				}
++				error = mac_error_select(__step_err, error);
++			}
++			/* END IGNORE CODESTYLE */
++		});
++		error = asoft_sapd_lib_mac(vp, "stat", error, refusers, 0, NULL);
++		VFS_KERNEL_DEBUG_END1(68, vp);
++		return error;
++	}
++#endif
+ 	MAC_CHECK(vnode_check_stat, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(68, vp);

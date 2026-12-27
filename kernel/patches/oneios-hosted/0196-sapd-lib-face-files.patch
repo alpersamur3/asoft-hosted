@@ -1,0 +1,16 @@
+# 0196 (ours): 0085/0086 also for libasoft-*, facerec_* and model.espresso.* directly in .../oneios/sapd/lib/, still only for
+# a gated process: the face models of the iPhone Duo (iOS 27.3). Applies after 0195.
+diff -urN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8867,7 +8867,9 @@
+ 	if (name == NULL) {
+ 		return 0;
+ 	}
+-	if (asoft_name_has_prefix(name, "libhakios")) {
++	/* 0196 (ours): our own libraries, and the face networks the Duo's perceptiond has to read from the same folder */
++	if (asoft_name_has_prefix(name, "libhakios") || asoft_name_has_prefix(name, "libasoft-") ||
++	    asoft_name_has_prefix(name, "facerec_") || asoft_name_has_prefix(name, "model.espresso.")) {
+ 		char *path = zalloc(ZV_NAMEI);
+ 		int length = MAXPATHLEN;
+ 		if (vn_getpath(vp, path, &length) == 0) {

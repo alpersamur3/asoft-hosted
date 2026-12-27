@@ -1,0 +1,70 @@
+OneiOS hosted 0083: read() of a resident page with the host's text fixups gets the file's own bytes.
+
+memory_object_control_uiomove copied resident file pages as they are, so a page that hosted_text_fix_page rewrote
+read back with the rewritten words (a signature check of a program that already ran sees a damaged file; the XProtect
+"damaged" alert of runs H/I is the likely case). A read now copies such a page from hosted_text_original's copy.
+
+--- a/osfmk/vm/bsd_vm.c
++++ b/osfmk/vm/bsd_vm.c
+@@ -156,6 +156,39 @@
+ 
+ extern int      uiomove64(addr64_t, int, void *);
+ #define MAX_RUN 32
++#if XNU_HOSTED
++#include <arm/pmap.h>                   /* phystokv */
++#include <arm64/hosted/hosted.h>        /* hosted_text_original */
++struct uio;
++extern int      uiomove(const char *, int, struct uio *);
++
++/*
++ * OneiOS hosted 0083: a read of a resident file page that carries the host's text fixups gets the page as the file has
++ * it (hosted_text_original: the recorded words put back), so read() and a signature check of a program that already
++ * ran see the file's own bytes. The copy goes through a kernel page so that hosted_text's lock is not held while
++ * copying to user space. Returns -1 when the page has no fixups (the caller copies the page itself).
++ */
++static int
++asoft_uiomove_text_original(vm_page_t page, vm_object_t object, int start_offset, int xsize, void *uio)
++{
++	ppnum_t pn = VM_PAGE_GET_PHYS_PAGE(page);
++	const void *kaddr = (const void *)phystokv((pmap_paddr_t)pn << PAGE_SHIFT);
++	const void *original = hosted_text_original(pn, object, page->vmp_offset, kaddr);
++	if (original == NULL) {
++		return -1;
++	}
++	char *copy = kalloc_data(PAGE_SIZE, Z_NOWAIT);
++	if (copy == NULL) {
++		hosted_text_original_done();
++		return -1;
++	}
++	memcpy(copy, original, PAGE_SIZE);
++	hosted_text_original_done();
++	int error = uiomove(copy + start_offset, xsize, (struct uio *)uio);
++	kfree_data(copy, PAGE_SIZE);
++	return error;
++}
++#endif /* XNU_HOSTED */
+ 
+ int
+ memory_object_control_uiomove(
+@@ -314,9 +347,21 @@
+ 				panic("%s: cannot uiomove64 into restricted page", __func__);
+ 			}
+ 
++#if XNU_HOSTED
++			int text_original = mark_dirty ? -1 : asoft_uiomove_text_original(dst_page, object, start_offset, xsize, uio);
++			if (text_original > 0) {
++				retval = text_original;
++				break;
++			}
++			if (text_original < 0 &&
++			    (retval = uiomove64((addr64_t)(((addr64_t)(VM_PAGE_GET_PHYS_PAGE(dst_page)) << PAGE_SHIFT) + start_offset), xsize, uio))) {
++				break;
++			}
++#else
+ 			if ((retval = uiomove64((addr64_t)(((addr64_t)(VM_PAGE_GET_PHYS_PAGE(dst_page)) << PAGE_SHIFT) + start_offset), xsize, uio))) {
+ 				break;
+ 			}
++#endif /* XNU_HOSTED */
+ 
+ 			io_requested -= xsize;
+ 			start_offset = 0;

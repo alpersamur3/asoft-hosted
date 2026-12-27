@@ -1,0 +1,4 @@
+// A made-up source for the edit list "display" SCANOUT: the anchor once, between lines of its own.
+// (before the anchor)
+        if (!pending.memory && !bootDirty) {
+// (the end)

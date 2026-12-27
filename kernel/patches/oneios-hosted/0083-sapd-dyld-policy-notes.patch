@@ -1,0 +1,411 @@
+# 0083 (ours): sapd DYLD insert diagnostics + AMFI dyld policy for the gated daemons. Applies on top of 0082.
+#  - __mac_syscall("AMFI", 90) (dyld's "may I honour DYLD_* variables?") for a gated process: logged as asoft-sapd-dyld:
+#    and, unless asoft-sapd-dyld-policy=0, answered with 0x2 (path variables) | 0x20 (failed insert not fatal) added.
+#  - __mac_syscall("asoft", 1, line): the hook library's kernel log channel (asoft-sapd-hook:), gated processes only,
+#    answered before the sandbox check.
+#  - asoft-sapd-lib: lines for code signature, library validation and executable map of libhakios* in gated processes.
+diff -urN a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+--- a/bsd/kern/kern_descrip.c	2026-12-07 13:29:29.031962300 +0300
++++ b/bsd/kern/kern_descrip.c	2026-12-07 13:32:12.384595600 +0300
+@@ -2877,6 +2877,9 @@
+ }
+ 
+ #if XNU_HOSTED
++/* OneiOS hosted (0083, ours): defined in bsd/kern/kern_exec.c. */
++extern void asoft_sapd_lib_note(vnode_t vp, const char *what, int error);
++
+ /*
+  * OneiOS hosted (0031): dyld's two steps of loading the Metal plug-in, so the log tells "never tried" (no line) from
+  * "the signature was refused" (error on the first) and "library validation refused it" (error on the second):
+@@ -2888,6 +2891,8 @@
+ hosted_gpu_plugin_note(vnode_t vp, const char *what, int error)
+ {
+ 	static int lines;
++	/* 0083 (ours): the same two steps for the gated sapd daemons' libhakios* files (asoft-sapd-lib: lines) */
++	asoft_sapd_lib_note(vp, what, error);
+ 	const char *file = vnode_getname(vp);
+ 	if (!file) {
+ 		return;
+diff -urN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-07 13:29:38.228934100 +0300
++++ b/bsd/kern/kern_exec.c	2026-12-07 13:31:56.406183100 +0300
+@@ -6846,20 +6846,13 @@
+  * Without an add-on and without the marker an exec costs the leaf comparison (the boot arguments are parsed once, by the
+  * first exec that gets this far).
+  */
++/*
++ * 0083 (ours): the leaf-list match and the marker check, split out of oneios_sapd_inject_target() so the process gate
++ * below (asoft_sapd_proc_gated) shares them. Same logic as in 0082.
++ */
+ static int
+-oneios_sapd_inject_target(struct image_params *imgp)
++oneios_sapd_leaf_listed(const char *leaf)
+ {
+-	static int marker_present = 0; /* 0: not yet confirmed; 1: confirmed present (cached) */
+-	if (oneios_sapd_inject == 0) {
+-		return 0;
+-	}
+-	if (!os_atomic_load(&oneios_sapd_ready, acquire)) {
+-		oneios_sapd_inject_init();
+-	}
+-	const char *leaf = oneios_exec_leaf(imgp);
+-	if (leaf == NULL) {
+-		return 0;
+-	}
+ 	int matched = 0;
+ 	if (oneios_sapd_procs[0] != '\0') {
+ 		matched = oneios_list_has(oneios_sapd_procs, leaf);
+@@ -6871,9 +6864,14 @@
+ 			}
+ 		}
+ 	}
+-	if (!matched || oneios_sapd_env[0] == '\0') {
+-		return 0;
+-	}
++	return matched;
++}
++
++/* Is sapd's enabled marker present? Cached only when present (see the comment below). */
++static int
++oneios_sapd_marker_ok(void)
++{
++	static int marker_present = 0; /* 0: not yet confirmed; 1: confirmed present (cached) */
+ 	if (!marker_present) {
+ 		vnode_t vp = NULLVP;
+ 		int error = vnode_lookup(ONEIOS_SAPD_ENABLED_MARKER, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
+@@ -6883,6 +6881,28 @@
+ 		vnode_put(vp);
+ 		marker_present = 1;
+ 	}
++	return 1;
++}
++
++static int
++oneios_sapd_inject_target(struct image_params *imgp)
++{
++	if (oneios_sapd_inject == 0) {
++		return 0;
++	}
++	if (!os_atomic_load(&oneios_sapd_ready, acquire)) {
++		oneios_sapd_inject_init();
++	}
++	const char *leaf = oneios_exec_leaf(imgp);
++	if (leaf == NULL) {
++		return 0;
++	}
++	if (!oneios_sapd_leaf_listed(leaf) || oneios_sapd_env[0] == '\0') {
++		return 0;
++	}
++	if (!oneios_sapd_marker_ok()) {
++		return 0;
++	}
+ 	if (!os_atomic_xchg(&oneios_sapd_announced, 1, relaxed)) {
+ 		printf("OneiOS sapd-inject: processes \"%s\", env \"%s\"\n",
+ 		    oneios_sapd_procs[0] ? oneios_sapd_procs : "default", oneios_sapd_env);
+@@ -8589,6 +8609,156 @@
+ #include "oneios_service_addon.inc"
+ 
+ /*
++ * OneiOS hosted (0083, ours): diagnostics for the sapd DYLD insert, which 0082 sets up but dyld never acted on. Three
++ * pieces, all for the "gated" processes only (the ones 0082 injects into):
++ *   asoft_sapd_dyld_policy: __mac_syscall("AMFI", 90) is dyld's question "may I honour DYLD_INSERT_LIBRARIES?". For a
++ *     gated process the answer is logged and, unless asoft-sapd-dyld-policy=0, forced to allow path variables and failed
++ *     inserts (asoft_sapd_policy_bits in the .inc).
++ *   asoft_sapd_hook_say: the hook library's kernel log channel, __mac_syscall("asoft", 1, line), reached before the
++ *     sandbox check so the line shows even when /dev/console and loopback are closed.
++ *   asoft_sapd_lib_note: a log line when a gated process signs, validates or maps (executable) a libhakios* file.
++ * Every log is bounded per boot. Called from security/mac_base.c, bsd/kern/kern_descrip.c and bsd/kern/kern_mman.c.
++ */
++static TUNABLE(int, asoft_sapd_dyld_override, "asoft-sapd-dyld-policy", 1);
++
++/* Is this process one the sapd injection targets? */
++int asoft_sapd_proc_gated(proc_t p);
++int asoft_sapd_dyld_policy(proc_t p, user_addr_t arg, int error);
++int asoft_sapd_hook_say(proc_t p, user_addr_t line);
++void asoft_sapd_lib_note(vnode_t vp, const char *what, int error);
++
++/* A per-boot line budget: 1 while the counter is below `limit`. The counter stops growing once the limit is reached. */
++static int
++asoft_sapd_budget(int *counter, int limit)
++{
++	if (os_atomic_load(counter, relaxed) >= limit) {
++		return 0;
++	}
++	return os_atomic_inc_orig(counter, relaxed) < limit;
++}
++
++/*
++ * Same gate as the exec-time injection, but by process: after exec p_name is the executable leaf (the exec path's
++ * last component, cut to MAXCOMLEN), and every listed daemon name is at most 16 characters, so the comparison is exact.
++ * Called from hot paths (mmap), so the marker lookup only happens for a name that matched the list.
++ */
++int
++asoft_sapd_proc_gated(proc_t p)
++{
++	if (oneios_sapd_inject == 0) {
++		return 0;
++	}
++	if (!os_atomic_load(&oneios_sapd_ready, acquire)) {
++		oneios_sapd_inject_init();
++	}
++	const char *leaf = proc_best_name(p);
++	return oneios_sapd_leaf_listed(leaf) && oneios_sapd_env[0] != '\0' && oneios_sapd_marker_ok();
++}
++
++/*
++ * Called by __mac_syscall after AMFI handled call 90 (error is AMFI's result). `arg` is dyld's 16 bytes
++ * { input_flags, output_ptr }; AMFI wrote its answer (a uint64) to *output_ptr. Returns the error to hand back to dyld.
++ */
++int
++asoft_sapd_dyld_policy(proc_t p, user_addr_t arg, int error)
++{
++	static int lines;
++	uint64_t a[2] = { 0, 0 };
++	uint64_t amfi = 0, final_bits;
++	const char *suffix = "";
++	const int original_error = error;
++
++	if (!asoft_sapd_proc_gated(p) || !IS_64BIT_PROCESS(p)) {
++		return error;
++	}
++	if (copyin(arg, a, sizeof(a)) != 0) {
++		if (asoft_sapd_budget(&lines, 256)) {
++			printf("asoft-sapd-dyld: %s[%d] AMFI dyld policy: cannot read the argument (error %d)\n",
++			    proc_best_name(p), proc_getpid(p), error);
++		}
++		return error;
++	}
++	if (error == 0 && copyin((user_addr_t)a[1], &amfi, sizeof(amfi)) != 0) {
++		if (asoft_sapd_budget(&lines, 256)) {
++			printf("asoft-sapd-dyld: %s[%d] AMFI dyld policy: cannot read the answer\n",
++			    proc_best_name(p), proc_getpid(p));
++		}
++		return error;
++	}
++	final_bits = asoft_sapd_policy_bits(amfi, error, asoft_sapd_dyld_override);
++	if (asoft_sapd_dyld_override == 0) {
++		suffix = " (override off)";
++	} else if (error != 0 || final_bits != amfi) {
++		if (copyout(&final_bits, (user_addr_t)a[1], sizeof(final_bits)) == 0) {
++			error = 0;
++		} else {
++			suffix = " (write failed)";
++		}
++	}
++	if (asoft_sapd_budget(&lines, 256)) {
++		printf("asoft-sapd-dyld: %s[%d] AMFI dyld policy error %d answer 0x%llx (sugid %d, csflags 0x%x, input 0x%llx) -> 0x%llx%s\n",
++		    proc_best_name(p), proc_getpid(p), original_error, (unsigned long long)amfi,
++		    (p->p_flag & P_SUGID) ? 1 : 0, (unsigned int)proc_getcsflags(p),
++		    (unsigned long long)a[0], (unsigned long long)final_bits, suffix);
++	}
++	return error;
++}
++
++/*
++ * The "asoft" MAC policy, call 1: print one line from the hook library. Only gated processes may use it; for any other
++ * caller the policy does not exist (ENOPOLICY, the same as an unknown policy name).
++ */
++int
++asoft_sapd_hook_say(proc_t p, user_addr_t line)
++{
++	static int lines;
++	char text[320];
++	size_t length = 0;
++	int error;
++
++	if (!asoft_sapd_proc_gated(p)) {
++		return ENOPOLICY;
++	}
++	error = copyinstr(line, text, sizeof(text), &length);
++	if (error == ENAMETOOLONG) {
++		/* a longer line is cut, not dropped (the hook's lines are at most 319 characters, so this is only a guard) */
++		text[sizeof(text) - 1] = '\0';
++		error = 0;
++	}
++	if (error) {
++		return error;
++	}
++	(void)asoft_line_clean(text, sizeof(text));
++	if (asoft_sapd_budget(&lines, 512)) {
++		printf("asoft-sapd-hook: %s[%d] %s\n", proc_best_name(p), proc_getpid(p), text);
++	}
++	return 0;
++}
++
++/*
++ * Log a code-signature / library-validation / executable-map step of a gated process on a file named libhakios*.
++ * The gate comes first: it is cheap, and vnode_getname is not.
++ */
++void
++asoft_sapd_lib_note(vnode_t vp, const char *what, int error)
++{
++	static int lines;
++	if (vp == NULLVP || !asoft_sapd_proc_gated(current_proc())) {
++		return;
++	}
++	const char *name = vnode_getname(vp);
++	if (name == NULL) {
++		return;
++	}
++	if (asoft_name_has_prefix(name, "libhakios") && asoft_sapd_budget(&lines, 128)) {
++		char process[33] = {};
++		proc_selfname(process, sizeof(process));
++		printf("asoft-sapd-lib: %s[%d] %s of %s: error %d\n", process, proc_selfpid(), what, name, error);
++	}
++	vnode_putname(name);
++}
++
++/*
+  * Refuse to traverse an existing symlink or non-directory below root. A missing tail is allowed: the installer's
+  * ordinary parent creation makes it, after which this check runs again. Thus even a pre-existing Data-store symlink
+  * cannot redirect a service addon write or mount outside the two exact OneiOS directory trees.
+diff -urN a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+--- a/bsd/kern/kern_mman.c	2026-12-07 13:29:29.036961500 +0300
++++ b/bsd/kern/kern_mman.c	2026-12-07 13:32:12.384595600 +0300
+@@ -136,6 +136,11 @@
+ #endif
+ #include <os/overflow.h>
+ 
++#if XNU_HOSTED
++/* OneiOS hosted (0083, ours): defined in bsd/kern/kern_exec.c. */
++extern void asoft_sapd_lib_note(vnode_t vp, const char *what, int error);
++#endif
++
+ /*
+  * this function implements the same logic as dyld's "dyld_fall_2020_os_versions"
+  * from dyld_priv.h. Basically, we attempt to draw the line of: "was this code
+@@ -945,6 +950,16 @@
+ 		 */
+ 		memory_object_deallocate(pager);
+ 	}
++#if XNU_HOSTED
++	/*
++	 * 0083 (ours): a gated sapd daemon mapping a file executable. vp is only set once the fd was a vnode, and fp (which
++	 * still holds the open file, hence the vnode) is dropped just below, so the vnode is valid here although its iocount
++	 * may already be gone. prot is the requested protection (read implied by execute).
++	 */
++	if (fpref && vp != NULLVP && (prot & VM_PROT_EXECUTE)) {
++		asoft_sapd_lib_note(vp, "executable map", error);
++	}
++#endif
+ 	if (fpref) {
+ 		fp_drop(p, fd, fp, 0);
+ 	}
+diff -urN a/bsd/kern/oneios_service_addon.inc b/bsd/kern/oneios_service_addon.inc
+--- a/bsd/kern/oneios_service_addon.inc	2026-12-07 13:29:38.412708600 +0300
++++ b/bsd/kern/oneios_service_addon.inc	2026-12-07 13:31:12.831715100 +0300
+@@ -203,3 +203,64 @@
+ 	}
+ 	return 0;
+ }
++
++/*
++ * OneiOS hosted (0083, ours): pure helpers of the sapd diagnostics (the dyld policy override, the hook's kernel log channel
++ * and the library-file name filter). Also host-tested. Only these helpers need size_t and uint64_t.
++ */
++
++/*
++ * The answer AMFI gives to dyld's __mac_syscall("AMFI", 90, ...) is a bit set. Two bits matter for the DYLD insert:
++ * bit 1 (0x2) = environment variables with paths (DYLD_INSERT_LIBRARIES and friends) are allowed,
++ * bit 5 (0x20) = a failed library insertion does not kill the process.
++ */
++#define ASOFT_AMFI_DYLD_ALLOW_PATH_VARS         0x2ULL
++#define ASOFT_AMFI_DYLD_ALLOW_FAILED_INSERT     0x20ULL
++
++/*
++ * The dyld policy answer to hand to a gated process. override == 0: AMFI's own answer (0 if AMFI failed, as dyld does).
++ * Otherwise AMFI's answer (0 if it failed) with the two bits above forced on.
++ */
++__attribute__((unused)) static uint64_t
++asoft_sapd_policy_bits(uint64_t amfi, int error, int override)
++{
++	const uint64_t base = error ? 0 : amfi;
++	if (override == 0) {
++		return base;
++	}
++	return base | ASOFT_AMFI_DYLD_ALLOW_PATH_VARS | ASOFT_AMFI_DYLD_ALLOW_FAILED_INSERT;
++}
++
++/*
++ * Make a user-supplied line safe to print, in place: stop at the first NUL or after cap-1 bytes, drop trailing '\n' and '\r',
++ * replace every byte outside 0x20..0x7e with '?', NUL-terminate. Returns the length. cap == 0 touches nothing.
++ */
++__attribute__((unused)) static size_t
++asoft_line_clean(char *s, size_t cap)
++{
++	size_t n = 0;
++	if (cap == 0) {
++		return 0;
++	}
++	while (n < cap - 1 && s[n] != '\0') {
++		++n;
++	}
++	while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) {
++		--n;
++	}
++	for (size_t i = 0; i < n; ++i) {
++		const unsigned char c = (unsigned char)s[i];
++		if (c < 0x20 || c > 0x7e) {
++			s[i] = '?';
++		}
++	}
++	s[n] = '\0';
++	return n;
++}
++
++/* Does `name` start with `prefix`? An empty prefix matches everything. */
++__attribute__((unused)) static int
++asoft_name_has_prefix(const char *name, const char *prefix)
++{
++	return strncmp(name, prefix, strlen(prefix)) == 0;
++}
+diff -urN a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c	2026-12-07 13:29:29.048983800 +0300
++++ b/security/mac_base.c	2026-12-07 13:32:12.382598000 +0300
+@@ -1560,6 +1560,12 @@
+  *                !0                      Not success
+  *
+  */
++#if XNU_HOSTED
++/* OneiOS hosted (0083, ours): defined in bsd/kern/kern_exec.c. */
++extern int asoft_sapd_hook_say(proc_t p, user_addr_t line);
++extern int asoft_sapd_dyld_policy(proc_t p, user_addr_t arg, int error);
++#endif
++
+ int
+ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ {
+@@ -1576,6 +1582,17 @@
+ 	AUDIT_ARG(value32, uap->call);
+ 	AUDIT_ARG(mac_string, target);
+ 
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0083, ours): the "asoft" channel is answered here, before the sandbox check, so a sandboxed store
++	 * daemon's hook library can still get a line into the kernel log. Only the gated sapd daemons may use it; for any
++	 * other process it is ENOPOLICY, which is what an unknown policy name gives.
++	 */
++	if (strcmp(target, "asoft") == 0) {
++		return asoft_sapd_hook_say(p, uap->arg);
++	}
++#endif
++
+ 	error = mac_proc_check_mac_syscall(p, target, uap->call);
+ 	if (error) {
+ 		return error;
+@@ -1614,6 +1631,15 @@
+ 	}
+ 
+ done:
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0083, ours): dyld's AMFI question (call 90) is logged and, for the gated sapd daemons, overridden
++	 * (bsd/kern/kern_exec.c). Every other process gets AMFI's answer unchanged.
++	 */
++	if (uap->call == 90 && strcmp(target, "AMFI") == 0) {
++		error = asoft_sapd_dyld_policy(p, uap->arg, error);
++	}
++#endif
+ 	return error;
+ }
+ 

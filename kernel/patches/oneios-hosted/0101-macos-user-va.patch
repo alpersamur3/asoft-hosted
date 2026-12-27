@@ -1,0 +1,59 @@
+OneiOS hosted (0077): a macOS task's user range above the kernel's range, up to xnuhost's task layer.
+
+macOS 27.2's libmalloc (xzone) reserves its ranges with VM_FLAGS_FIXED at 455-512 GiB and stops the process with
+brk when the reservation fails (measured: newfs_apfs and launchd with a 63 GiB map). The hosted copyio took user
+addresses only below the kernel's range (128 GiB), so every copyin/copyout to that heap was EFAULT, and the macOS
+target's maps reached 128 TiB, past what the task processes can map. Now a user range only has to stay out of the
+kernel's range and below xh_info.user_va_limit, and arm64_pmap_max_offset_default (the macOS maps' end) is capped
+at user_va_limit. iOS maps end below 64 GiB: nothing changes for them.
+diff --git a/osfmk/arm64/copyio.c b/osfmk/arm64/copyio.c
+--- a/osfmk/arm64/copyio.c
++++ b/osfmk/arm64/copyio.c
+@@ -341,11 +341,14 @@
+ 
+ #if XNU_HOSTED
+ 	/*
+-	 * OneiOS hosted: a user address is below the kernel's range and below what the host gives tasks
++	 * OneiOS hosted: a user range stays out of the kernel's range and below what the host gives tasks
+ 	 * (xh_info.user_va_limit; 0 when the host has no task layer), whatever the map's own bounds say: a kernel address passed as a user
+-	 * pointer is refused here.
++	 * pointer is refused here. (0077) An iOS map ends below the kernel's range. A macOS map goes on above it up to
++	 * user_va_limit (libmalloc's xzone ranges are at 455-512 GiB); the GPU carveout that every 64-bit map reserves
++	 * (64-448 GiB, vm_reserved_regions) keeps user mappings out of the kernel's range in between.
+ 	 */
+-	if (!is_kernel_to_kernel && __improbable(user_addr_last > VM_MIN_KERNEL_ADDRESS ||
++	if (!is_kernel_to_kernel && __improbable(
++	    (canonicalized_user_addr <= VM_MAX_KERNEL_ADDRESS && user_addr_last > VM_MIN_KERNEL_ADDRESS) ||
+ 	    (hosted_info.user_va_limit != 0 && user_addr_last > hosted_info.user_va_limit))) {
+ 		return EFAULT;
+ 	}
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -107,6 +107,9 @@
+ 
+ #include <san/kasan.h>
+ #include <sys/cdefs.h>
++#if XNU_HOSTED
++#include <arm64/hosted/hosted.h>   /* hosted_info (0077) */
++#endif
+ 
+ #if defined(HAS_APPLE_PAC)
+ #include <ptrauth.h>
+@@ -2462,6 +2465,16 @@
+ 		}
+ 	}
+ #endif
++#if XNU_HOSTED && defined(__arm64__)
++	/*
++	 * OneiOS hosted (0077): no user map reaches past what the host's task layer maps (xh_info.user_va_limit,
++	 * where xnuhost's task stub region begins). The macOS target's default is MACH_VM_MAX_ADDRESS (128 TiB);
++	 * iOS's is 0 (the device default, below 64 GiB), which this leaves alone.
++	 */
++	if (hosted_info.user_va_limit != 0 && arm64_pmap_max_offset_default > trunc_page(hosted_info.user_va_limit)) {
++		arm64_pmap_max_offset_default = trunc_page(hosted_info.user_va_limit);
++	}
++#endif
+ 
+ 	PE_parse_boot_argn("pmap_panic_dev_wimg_on_managed", &pmap_panic_dev_wimg_on_managed, sizeof(pmap_panic_dev_wimg_on_managed));
+ 

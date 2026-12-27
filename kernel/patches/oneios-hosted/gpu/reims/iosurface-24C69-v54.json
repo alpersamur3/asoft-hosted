@@ -1,0 +1,19 @@
+{
+ "about": "Ported from the 24A446 record by port-pins.py (addresses only). 24A446: The IOSurface kext's functions upstream reims' accelerator calls (RgfxIOSurfaceKPI.hpp), by the macOS mangled names the source declares, with their addresses in the iPhone18,2 24A446 kernelcache (original VAs; linked = + collection_slide). null = not located: the stub returns 0 (build_oneios_gpu.rs reims()). Kext entries carry no symbols: each address was found by matching the macOS 26B131 (vma2) kernelcache's same kext, whose symbols are there, by instruction-normalized code (branch targets, adrp pages and immediates masked): lookupSurface .920, deviceCacheForAccelerator .951, lockSurface .963, unlockSurface .966, updateLimits .917, generateUniqueAcceleratorID (a 68-byte function, identical but for its two bl) and setCurrent by code and by neighbours; the 12- and 48-byte getters by their neighbours in the same order as macOS's (clientRetain/clientRelease before getClientRetainCount; isPixelSizeCastingAllowed before getLockSeed, getUnlockSeed after it and getLastReadFenceTime after that; flushSurfaceProcessorCache after setControlFunc) and their disassembly; getMemoryDescriptor is the display record's native_legacy_surface_descriptor. Checked by disassembly beside macOS's: setControlFunc, getLockSeed, getUnlockSeed, getClientRetainCount (the field offset differs, 944 against 968), getMemoryDescriptor, setCurrent, generateUniqueAcceleratorID. Not run on a device. Addresses only, no Apple code.",
+ "kernelcache_sha256": "3295a155360bc25d90ac2ce018e16553a5c9c1e4d2f55e4267f7390f5d2253a2",
+ "collection_slide": "0x1f000000000",
+ "functions": {
+  "__ZN13IOSurfaceRoot13lookupSurfaceEjP4task": "0xfffffe000a3cac60",
+  "__ZN13IOSurfaceRoot27generateUniqueAcceleratorIDEPv": "0xfffffe000a3cbaec",
+  "__ZN9IOSurface25deviceCacheForAcceleratorEPvjj": "0xfffffe000a3b7098",
+  "__ZNK9IOSurface20getClientRetainCountEv": "0xfffffe000a3ba810",
+  "__ZNK9IOSurface19getMemoryDescriptorEv": "0xfffffe000a3b9634",
+  "__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE": "0xfffffe000a3c5054",
+  "__ZN20IOSurfaceDeviceCache10setCurrentEv": "0xfffffe000a3c506c",
+  "__ZNK9IOSurface11getLockSeedEv": "0xfffffe000a3c1a80",
+  "__ZNK9IOSurface13getUnlockSeedEv": "0xfffffe000a3c1ab0",
+  "__ZN9IOSurface11lockSurfaceEjPj": "0xfffffe000a3b7d88",
+  "__ZN9IOSurface13unlockSurfaceEjPj": "0xfffffe000a3b82d4",
+  "__ZN13IOSurfaceRoot12updateLimitsEjjjjj": "0xfffffe000a3cbb30"
+ }
+}

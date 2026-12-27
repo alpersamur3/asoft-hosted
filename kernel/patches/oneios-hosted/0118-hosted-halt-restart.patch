@@ -1,0 +1,52 @@
+OneiOS hosted 0118: a halt or restart of the guest reaches xnuhost (exit 0 / exit 3), not the 30 s halt watchdog.
+
+macOS 27.2.1 on the phone (cmb15-run1, 2026-12-14): Apple menu > Shut Down ran launchd's teardown, reboot(2) with flags 0x8,
+vfs_unmountall (0116), "CPU halted", then 30 s of nothing and panic "Halt/Restart Timed Out" @IOPlatformExpert.cpp:892,
+xnuhost "the guest halted on cpu6 (reason 2, code 0)", exit 4.
+
+Cause: halt_all_cpus (osfmk/arm64/machine_routines.c) prints "CPU halted" and calls PEHaltRestart(kPEHaltCPU) (kPERestartCPU
+for a restart). PEHaltRestartInternal arms the 30 s IOShutdownNotificationsTimedOut thread call, runs the PM shutdown
+notifications and ends in IOPlatformExpert::haltRestart, which only calls the function pointer PE_halt_restart. On a real
+board the platform driver sets that pointer. In this tree nothing does: ArmDTPlatform (UniXNU) has no halt code and no other
+driver or patch assigns it, so haltRestart returned -1, halt_all_cpus spun in its while(1), and the timer panicked.
+xnuhost already handles both outcomes (hosted_halt -> XH_HALT_OFF exit 0, XH_HALT_RESTART exit 3: runtime/xnuhost/src/
+hostcalls.c xh_impl_halt, main.c exit code selection; PSCI SYSTEM_OFF/SYSTEM_RESET in sysreg.c): only the kernel never asked.
+
+Fix: with no PE_halt_restart, IOPlatformExpert::haltRestart calls hosted_halt(XH_HALT_OFF, 0) for kPEHaltCPU and
+hosted_halt(XH_HALT_RESTART, 0) for kPERestartCPU (kPEUPSDelayHaltCPU is turned into kPEHaltCPU before). Panic types and
+anything else still return -1 as before. hosted_halt flushes the console buffer, masks interrupts and stops the host call.
+Both kernels (iOS 27 shared the same gap; a restart there also ended in the watchdog panic).
+
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -334,6 +334,9 @@
+ }
+ 
+ int (*PE_halt_restart)(unsigned int type) = NULL;
++#if XNU_HOSTED
++extern "C" void hosted_halt(uint32_t reason, uint32_t code) __attribute__((noreturn));
++#endif
+ 
+ int
+ IOPlatformExpert::haltRestart(unsigned int type)
+@@ -363,6 +366,20 @@
+ 	if (PE_halt_restart) {
+ 		return (*PE_halt_restart)(type);
+ 	} else {
++#if XNU_HOSTED
++		/*
++		 * OneiOS hosted 0118: no driver sets PE_halt_restart here (Apple's platform kext sets it on a real
++		 * board; ArmDTPlatform does not), so halt_all_cpus -> PEHaltRestart returned -1 and the kernel spun
++		 * until IOShutdownNotificationsTimedOut panicked 30 s later ("Halt/Restart Timed Out", xnuhost exit 4
++		 * after a normal macOS shutdown, cmb15-run1 2026-12-14). The board's power controller is xnuhost:
++		 * tell it. XH_HALT_OFF (0) ends the session with exit 0, XH_HALT_RESTART (1) with exit 3.
++		 */
++		if (type == kPEHaltCPU) {
++			hosted_halt(0 /* XH_HALT_OFF */, 0);
++		} else if (type == kPERestartCPU) {
++			hosted_halt(1 /* XH_HALT_RESTART */, 0);
++		}
++#endif /* XNU_HOSTED */
+ 		return -1;
+ 	}
+ }

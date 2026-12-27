@@ -1,0 +1,36 @@
+# Remade in the final names: kit 8b7c683a's 0079-root-domain-grant.patch applied to the build's sources, then rename-ours.py (asoft- instead of
+# oneios- for our switches and log lines).
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -1966,6 +1966,31 @@
+ 	OSSharedPtr<const OSSymbol> ucClassName = OSSymbol::withCStringNoCopy("RootDomainUserClient");
+ 	setProperty(gIOUserClientClassKey, const_cast<OSObject *>(static_cast<const OSObject *>(ucClassName.get())));
+ 
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0120 upstream, 0079 here): the root domain's user client carried no sandbox grant, so its opens fell to the
++	 * sandbox's verdict (0033's native_sandbox_grant returns false without the property). The phone's boot of
++	 * 2026-12-04 (out/session-logs/2026-12-04-owner-new) refused the power-notification open of Safari's
++	 * processes: "IOUC RootDomainUserClient failed MACF in process pid 803, MobileSafari" and twice "pid 823,
++	 * com.apple.Safari" -- IORegisterForSystemPower never succeeded for the browser, which then misses the
++	 * power and thermal notices the rest of the system sees. The grant names the processes that legitimately
++	 * open this service: the render server and home screen (whose profiles admit them anyway: with the grant
++	 * their opens skip the sandbox hop), and the browser family the profiles refused here. Every other process keeps the
++	 * sandbox's verdict.
++	 * Ours (2026-12-07): the entry is com.apple.Safari* here, not upstream's com.apple.Safari. The refusal line names the
++	 * process by proc_name (16 characters at most), while native_sandbox_grant compares the whole proc_selfname (up to 32
++	 * characters). A helper process whose name begins with com.apple.Safari and is longer than 16 characters is logged as
++	 * com.apple.Safari but never equals the entry; the trailing '*' is native_sandbox_grant's prefix form and matches it.
++	 * Ours only: upstream sets the property always; here boot argument asoft-root-domain-grant=1 sets it (default 0:
++	 * nothing is set, nothing is printed), because this kernel cannot be booted on the PC.
++	 */
++	uint32_t rootDomainGrant = 0;
++	if (PE_parse_boot_argn("asoft-root-domain-grant", &rootDomainGrant, sizeof(rootDomainGrant)) && rootDomainGrant != 0) {
++		setProperty("NativeSandboxGrantProcess", "backboardd,SpringBoard,MobileSafari,com.apple.Safari*");
++		IOLog("asoft-root-domain: NativeSandboxGrantProcess published (backboardd,SpringBoard,MobileSafari,com.apple.Safari*)\n");
++	}
++#endif /* XNU_HOSTED */
++
+ 	// IOBacklightDisplay can take a long time to load at boot, or it may
+ 	// not load at all if you're booting with clamshell closed. We publish
+ 	// 'DisplayDims' here redundantly to get it published early and at all.

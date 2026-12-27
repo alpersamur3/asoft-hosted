@@ -1,0 +1,109 @@
+OneiOS hosted 0085: exec-log=1 reports failed image activations; each guest has its own default launchd job list.
+
+xpcproxy exits 78 when its exec of a job's program fails (run J: 143 times in about 12 minutes), and exec-log's line
+was printed only for an image that activated. Now a failed activation prints "exec: pid N failed ERRNO: PATH".
+asoft_jobs_disable_at takes the guest's default list: iOS keeps axassetsd; macOS gets the list the phone's run J
+carried in its conf (usbmuxd, mobileactivationd, cryptexd, lskdd, axassetsd). oneios-disable-jobs= still replaces it.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2954,6 +2954,27 @@
+ 	return regular;
+ }
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted 0085: exec-log=1 (the switch of exec_mach_imgact's "exec: pid N NAME" line) also reports an image
++ * activation that failed, with the path asked for and the error:
++ *   exec: pid 412 failed 1: /usr/libexec/cryptexd      (1 EPERM: deny-exec; 2 ENOENT; 8 ENOEXEC; 13 EACCES; 86 EBADARCH)
++ * xpcproxy exits 78 (EX_CONFIG, "exit: pid N xpcproxy status 0x4e00") when its exec of a job's program fails, and
++ * launchd starts the job again later; the success line names nothing then.
++ */
++static bool
++asoft_exec_log_on(void)
++{
++	static int exec_log = -1;
++	if (exec_log < 0) {
++		int value = 0;
++		PE_parse_boot_argn("exec-log", &value, sizeof(value));
++		exec_log = value;
++	}
++	return exec_log != 0;
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  * exec_activate_image
+  *
+@@ -3171,6 +3192,12 @@
+ 	proc_transend(p, 0);
+ 
+ bad_notrans:
++#if XNU_HOSTED
++	/* OneiOS hosted 0085: a failed activation, under exec-log=1 (asoft_exec_log_on). */
++	if (error != 0 && imgp->ip_strings != NULL && asoft_exec_log_on()) {
++		printf("exec: pid %d failed %d: %.512s\n", proc_getpid(p), error, imgp->ip_strings);
++	}
++#endif /* XNU_HOSTED */
+ 	if (imgp->ip_strings) {
+ 		execargs_free(imgp);
+ 	}
+@@ -9187,7 +9214,7 @@
+ /*
+  * OneiOS hosted (0053): launchd jobs disabled in the Data store's disabled.plist before launchd, for a Data store made
+  * from a seed whose daemon policy did not disable them yet (the roottweak's daemons.toml does, in new seeds); the
+- * counterpart of 0044. The list is oneios-disable-jobs=LABEL[,LABEL...] (default com.apple.accessibility.axassetsd;
++ * counterpart of 0044. The list is oneios-disable-jobs=LABEL[,LABEL...] (default: the guest's list below, 0085;
+  * "-" for none). An entry <false/> becomes <true/>, a missing one is added after the top <dict>, a missing file is
+  * written with only these (root, 0644, as launchd wants it). One line per label:
+  *   oneios-jobs: com.apple.accessibility.axassetsd: disabled in disabled.plist (it was not)    or: disabled there already
+@@ -9197,14 +9224,29 @@
+  * each was killed 3-4 s later while still in dyld (EXC_CRASH, SIGKILL, code 0x9000000), every 8-10 s for about 50 s
+  * (phone, 2026-11-12 14:12); the four corpses at a time filled the kernel's corpse limit, so a later crash had no report.
+  */
++/*
++ * OneiOS hosted 0085: each guest's default list; oneios-disable-jobs= replaces it.
++ * iOS: axassetsd (above).
++ * macOS (the list the phone's run J carried as a boot argument, 2026-12-03; now in every macOS set):
++ *   com.apple.usbmuxd               no USB device ever comes; it was started again and again (run I, 2026-12-02)
++ *   com.apple.mobileactivationd     on the deny-exec list and macOS has no stand-in: xpcproxy's exec fails (EPERM)
++ *   com.apple.security.cryptexd     the same; the kernel mounts the system cryptexes itself (native_owner_macos_*)
++ *   com.apple.lskdd                 started again and again (run I)
++ *   com.apple.accessibility.axassetsd   as on iOS
++ */
++static const char asoft_jobs_ios_default[] = "com.apple.accessibility.axassetsd";
++static const char asoft_jobs_macos_default[] = "com.apple.usbmuxd,com.apple.mobileactivationd,"
++    "com.apple.security.cryptexd,com.apple.lskdd,com.apple.accessibility.axassetsd";
++
+ static void
+-asoft_jobs_disable_at(const char *path)
++asoft_jobs_disable_at(const char *path, const char *defaults)
+ {
+ 	static const char empty[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+ 	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+ 	    "<plist version=\"1.0\">\n<dict>\n</dict>\n</plist>\n";
+-	char labels[256] = "com.apple.accessibility.axassetsd";
++	char labels[256];
+ 	vfs_context_t ctx = vfs_context_current();
++	strlcpy(labels, defaults, sizeof(labels));
+ 	(void)PE_parse_boot_argn("oneios-disable-jobs", labels, sizeof(labels));
+ 	if (labels[0] == 0 || !strcmp(labels, "-")) {
+ 		return;
+@@ -9308,7 +9350,7 @@
+ 	static const char path[] = "/System/Volumes/Data/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ 	printf("oneios-jobs: macOS Data volume mounted: %s\n", path);
+ 	asoft_jobs_enable_at(path);
+-	asoft_jobs_disable_at(path);
++	asoft_jobs_disable_at(path, asoft_jobs_macos_default);      /* 0085 */
+ }
+ #endif /* XNU_HOSTED */
+ #if XNU_HOSTED
+@@ -9953,7 +9995,7 @@
+ 	asoft_jobs_enable_at(asoft_jobs_path);      /* 0044 */
+ 	asoft_log_private(p, scratch);               /* 0074 */
+ 	oneios_feature_flags_off(p, scratch);         /* 0048 */
+-	asoft_jobs_disable_at(asoft_jobs_path);     /* 0053 */
++	asoft_jobs_disable_at(asoft_jobs_path, asoft_jobs_ios_default);     /* 0053, 0085 */
+ 	oneios_swap_folder();                         /* 0057 */
+ #endif
+ }

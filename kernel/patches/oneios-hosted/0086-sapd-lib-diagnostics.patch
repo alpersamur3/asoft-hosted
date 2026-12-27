@@ -1,0 +1,308 @@
+# 0086 (ours): diagnostics + access for the sapd hook libraries in gated daemons, on top of 0085.
+# Attempt 4 showed amsaccountsd/appstored/itunesstored passing stat and open of libhakios-mescal.dylib (Sandbox refusal
+# let through by 0085) and then never mapping it. 0086 adds the same log-and-allow walk (asoft-sapd-mac: lines,
+# asoft-sapd-lib-allow) for read, getattr, getattrlist, fsgetpath, access and fcntl of the hook libraries; an
+# `asoft-sapd-mmap:` line before and after every mmap() a gated daemon makes of one (flags, offset, size, error,
+# address); `asoft-sapd-exec: NAME[PID]` when 0082 injects the hook at an exec; `asoft-sapd-exit: NAME[PID]` with the
+# exit status and the exit reason's namespace and code when a gated daemon exits.
+diff -urN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-07 15:09:38.281042800 +0300
++++ b/bsd/kern/kern_exec.c	2026-12-07 15:12:15.920144000 +0300
+@@ -7130,6 +7130,9 @@
+ 		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
+ 		printf("OneiOS sapd-inject: %s gets the Mescal hook via DYLD_INSERT_LIBRARIES\n", oneios_exec_leaf(imgp));
++		/* OneiOS hosted (0086, ours): the pid of the exec, so a re-exec of a gated daemon shows. */
++		proc_t ep = (imgp->ip_new_thread != NULL) ? (proc_t)get_bsdthreadtask_info(imgp->ip_new_thread) : current_proc();
++		printf("asoft-sapd-exec: %s[%d] exec with the hook\n", oneios_exec_leaf(imgp), ep != NULL ? proc_getpid(ep) : -1);
+ 	}
+ #endif /* XNU_HOSTED */
+ 
+diff -urN a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c	2026-12-07 15:09:38.306088000 +0300
++++ b/bsd/kern/kern_exit.c	2026-12-07 15:11:52.723654100 +0300
+@@ -166,6 +166,11 @@
+ #include <sys/syscall.h>
+ #endif /* CONFIG_MACF */
+ 
++#if XNU_HOSTED
++/* OneiOS hosted (0086, ours): defined in bsd/kern/kern_exec.c. */
++extern int asoft_sapd_proc_gated(proc_t p);
++#endif
++
+ #ifdef CONFIG_EXCLAVES
+ void
+ task_add_conclave_crash_info(task_t task, void *crash_info_ptr);
+@@ -2336,6 +2341,19 @@
+ 
+ 	uth = current_uthread();
+ 
++#if XNU_HOSTED
++	/* OneiOS hosted (0086, ours): log how a gated sapd daemon exits. */
++	if (asoft_sapd_proc_gated(p)) {
++		static int exit_lines;
++		if (os_atomic_inc_orig(&exit_lines, relaxed) < 128) {
++			const unsigned exit_ns = (p->p_exit_reason != OS_REASON_NULL) ? (unsigned)p->p_exit_reason->osr_namespace : 0;
++			const unsigned long long exit_code = (p->p_exit_reason != OS_REASON_NULL) ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL;
++			printf("asoft-sapd-exit: %s[%d] exits: status 0x%x, reason namespace %u code 0x%llx\n",
++			    proc_best_name(p), proc_getpid(p), (unsigned)p->p_xstat, exit_ns, exit_code);
++		}
++	}
++#endif
++
+ 	proc_lock(p);
+ 	proc_transstart(p, 1, 0);
+ 	if (!(p->p_lflag & P_LEXIT)) {
+diff -urN a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+--- a/bsd/kern/kern_mman.c	2026-12-07 15:09:38.272189600 +0300
++++ b/bsd/kern/kern_mman.c	2026-12-07 15:13:33.075851700 +0300
+@@ -280,8 +280,14 @@
+  * XXX usage is PROT_* from an interface perspective.  Thus the values of
+  * XXX VM_PROT_* and PROT_* need to correspond.
+  */
++#if XNU_HOSTED
++/* OneiOS hosted (0086, ours): the real body; mmap() below wraps it to log a gated daemon's maps of our hook libraries. */
++static int
++asoft_mmap_body(proc_t p, struct mmap_args *uap, user_addr_t *retval)
++#else
+ int
+ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
++#endif
+ {
+ 	/*
+ 	 *	Map in special device (must be SHARED) or file
+@@ -972,6 +978,57 @@
+ 	return error;
+ }
+ 
++#if XNU_HOSTED
++/* OneiOS hosted (0086, ours): defined in bsd/kern/kern_exec.c. */
++extern int asoft_sapd_lib_target(vnode_t vp);
++extern int asoft_sapd_proc_gated(proc_t p);
++
++/*
++ * OneiOS hosted (0086, ours): log every file mmap() a gated sapd daemon makes of one of our hook libraries, with its result.
++ */
++int
++mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
++{
++	static int lines;
++	char name[64] = "";
++	int target = 0;
++	int error;
++
++	if ((uap->flags & MAP_ANON) == 0 && asoft_sapd_proc_gated(p)) {
++		struct fileproc *fp;
++		if (fp_lookup(p, uap->fd, &fp, 0) == 0) {
++			if (FILEGLOB_DTYPE(fp->fp_glob) == DTYPE_VNODE) {
++				vnode_t vp = (vnode_t)fp_get_data(fp);
++				if (vnode_getwithref(vp) == 0) {
++					if (asoft_sapd_lib_target(vp)) {
++						const char *n = vnode_getname(vp);
++						strlcpy(name, n != NULL ? n : "?", sizeof(name));
++						if (n != NULL) {
++							vnode_putname(n);
++						}
++						target = 1;
++					}
++					vnode_put(vp);
++				}
++			}
++			fp_drop(p, uap->fd, fp, 0);
++		}
++	}
++	if (target && os_atomic_inc_orig(&lines, relaxed) < 256) {
++		printf("asoft-sapd-mmap: %s[%d] mmap of %s: prot 0x%x flags 0x%x offset 0x%llx size 0x%llx: called\n",
++		    proc_best_name(p), proc_getpid(p), name, (unsigned)uap->prot, uap->flags,
++		    (unsigned long long)uap->pos, (unsigned long long)VM_SANITIZE_UNSAFE_UNWRAP(uap->len));
++	}
++	error = asoft_mmap_body(p, uap, retval);
++	if (target && os_atomic_inc_orig(&lines, relaxed) < 256) {
++		printf("asoft-sapd-mmap: %s[%d] mmap of %s: prot 0x%x -> error %d, address 0x%llx\n",
++		    proc_best_name(p), proc_getpid(p), name, (unsigned)uap->prot, error,
++		    error == 0 ? (unsigned long long)*retval : 0ULL);
++	}
++	return error;
++}
++#endif /* XNU_HOSTED */
++
+ int
+ msync(__unused proc_t p, struct msync_args *uap, int32_t *retval)
+ {
+diff -urN a/security/mac_file.c b/security/mac_file.c
+--- a/security/mac_file.c	2026-12-07 15:09:38.732789600 +0300
++++ b/security/mac_file.c	2026-12-07 15:11:19.094725500 +0300
+@@ -78,6 +78,30 @@
+ {
+ 	int error;
+ 
++#if XNU_HOSTED
++	/* OneiOS hosted (0086, ours): same walk as 0085 for a gated sapd daemon doing an fcntl on one of our hook libraries. */
++	if (fg != NULL && FILEGLOB_DTYPE(fg) == DTYPE_VNODE) {
++		vnode_t vp = (vnode_t)fg_get_data(fg);
++		if (asoft_sapd_lib_target(vp)) {
++			char refusers[128] = "";
++			char what[40];
++			error = 0;
++			MAC_POLICY_ITERATE({
++				/* BEGIN IGNORE CODESTYLE */
++				if (mpc->mpc_ops->mpo_file_check_fcntl != NULL) {
++					int __step_err = mpc->mpc_ops->mpo_file_check_fcntl(cred, fg, NULL, cmd, arg);
++					if (__step_err) {
++						asoft_sapd_refusers_add(refusers, sizeof(refusers), mpc->mpc_name, __step_err);
++					}
++					error = mac_error_select(__step_err, error);
++				}
++				/* END IGNORE CODESTYLE */
++			});
++			snprintf(what, sizeof(what), "fcntl (cmd %d)", cmd);
++			return asoft_sapd_lib_mac(vp, what, error, refusers, 0, NULL);
++		}
++	}
++#endif
+ 	MAC_CHECK(file_check_fcntl, cred, fg, NULL, cmd, arg);
+ 	return error;
+ }
+diff -urN a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c	2026-12-07 15:09:38.727436200 +0300
++++ b/security/mac_vfs.c	2026-12-07 15:11:11.373903800 +0300
+@@ -980,6 +980,27 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(29, vp);
++#if XNU_HOSTED
++	/* OneiOS hosted (0086, ours): same walk as 0085 for a gated sapd daemon asking about one of our hook libraries. */
++	if (asoft_sapd_lib_target(vp)) {
++		char refusers[128] = "";
++		error = 0;
++		MAC_POLICY_ITERATE({
++			/* BEGIN IGNORE CODESTYLE */
++			if (mpc->mpc_ops->mpo_vnode_check_access != NULL) {
++				int __step_err = mpc->mpc_ops->mpo_vnode_check_access(cred, vp, mac_vnode_label(vp), mask);
++				if (__step_err) {
++					asoft_sapd_refusers_add(refusers, sizeof(refusers), mpc->mpc_name, __step_err);
++				}
++				error = mac_error_select(__step_err, error);
++			}
++			/* END IGNORE CODESTYLE */
++		});
++		error = asoft_sapd_lib_mac(vp, "access", error, refusers, 0, NULL);
++		VFS_KERNEL_DEBUG_END1(29, vp);
++		return error;
++	}
++#endif
+ 	MAC_CHECK(vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
+ 	VFS_KERNEL_DEBUG_END1(29, vp);
+ 	return error;
+@@ -1216,6 +1237,27 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(39, vp);
++#if XNU_HOSTED
++	/* OneiOS hosted (0086, ours): same walk as 0085 for a gated sapd daemon asking about one of our hook libraries. */
++	if (asoft_sapd_lib_target(vp)) {
++		char refusers[128] = "";
++		error = 0;
++		MAC_POLICY_ITERATE({
++			/* BEGIN IGNORE CODESTYLE */
++			if (mpc->mpc_ops->mpo_vnode_check_getattr != NULL) {
++				int __step_err = mpc->mpc_ops->mpo_vnode_check_getattr(cred, file_cred, vp, mac_vnode_label(vp), va);
++				if (__step_err) {
++					asoft_sapd_refusers_add(refusers, sizeof(refusers), mpc->mpc_name, __step_err);
++				}
++				error = mac_error_select(__step_err, error);
++			}
++			/* END IGNORE CODESTYLE */
++		});
++		error = asoft_sapd_lib_mac(vp, "getattr", error, refusers, 0, NULL);
++		VFS_KERNEL_DEBUG_END1(39, vp);
++		return error;
++	}
++#endif
+ 	MAC_CHECK(vnode_check_getattr, cred, file_cred, vp, mac_vnode_label(vp), va);
+ 	VFS_KERNEL_DEBUG_END1(39, vp);
+ 	return error;
+@@ -1242,6 +1284,27 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(40, vp);
++#if XNU_HOSTED
++	/* OneiOS hosted (0086, ours): same walk as 0085 for a gated sapd daemon asking about one of our hook libraries. */
++	if (asoft_sapd_lib_target(vp)) {
++		char refusers[128] = "";
++		error = 0;
++		MAC_POLICY_ITERATE({
++			/* BEGIN IGNORE CODESTYLE */
++			if (mpc->mpc_ops->mpo_vnode_check_getattrlist != NULL) {
++				int __step_err = mpc->mpc_ops->mpo_vnode_check_getattrlist(cred, vp, mac_vnode_label(vp), alist, options);
++				if (__step_err) {
++					asoft_sapd_refusers_add(refusers, sizeof(refusers), mpc->mpc_name, __step_err);
++				}
++				error = mac_error_select(__step_err, error);
++			}
++			/* END IGNORE CODESTYLE */
++		});
++		error = asoft_sapd_lib_mac(vp, "getattrlist", error, refusers, 0, NULL);
++		VFS_KERNEL_DEBUG_END1(40, vp);
++		return error;
++	}
++#endif
+ 	MAC_CHECK(vnode_check_getattrlist, cred, vp, mac_vnode_label(vp), alist, options);
+ 	VFS_KERNEL_DEBUG_END1(40, vp);
+ 
+@@ -1341,6 +1404,27 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(42, vp);
++#if XNU_HOSTED
++	/* OneiOS hosted (0086, ours): same walk as 0085 for a gated sapd daemon asking about one of our hook libraries. */
++	if (asoft_sapd_lib_target(vp)) {
++		char refusers[128] = "";
++		error = 0;
++		MAC_POLICY_ITERATE({
++			/* BEGIN IGNORE CODESTYLE */
++			if (mpc->mpc_ops->mpo_vnode_check_fsgetpath != NULL) {
++				int __step_err = mpc->mpc_ops->mpo_vnode_check_fsgetpath(cred, vp, mac_vnode_label(vp));
++				if (__step_err) {
++					asoft_sapd_refusers_add(refusers, sizeof(refusers), mpc->mpc_name, __step_err);
++				}
++				error = mac_error_select(__step_err, error);
++			}
++			/* END IGNORE CODESTYLE */
++		});
++		error = asoft_sapd_lib_mac(vp, "fsgetpath", error, refusers, 0, NULL);
++		VFS_KERNEL_DEBUG_END1(42, vp);
++		return error;
++	}
++#endif
+ 	MAC_CHECK(vnode_check_fsgetpath, cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(42, vp);
+ 	return error;
+@@ -1764,6 +1848,27 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(53, vp);
++#if XNU_HOSTED
++	/* OneiOS hosted (0086, ours): same walk as 0085 for a gated sapd daemon reading one of our hook libraries. */
++	if (asoft_sapd_lib_target(vp)) {
++		char refusers[128] = "";
++		error = 0;
++		MAC_POLICY_ITERATE({
++			/* BEGIN IGNORE CODESTYLE */
++			if (mpc->mpc_ops->mpo_vnode_check_read != NULL) {
++				int __step_err = mpc->mpc_ops->mpo_vnode_check_read(cred, file_cred, vp, mac_vnode_label(vp));
++				if (__step_err) {
++					asoft_sapd_refusers_add(refusers, sizeof(refusers), mpc->mpc_name, __step_err);
++				}
++				error = mac_error_select(__step_err, error);
++			}
++			/* END IGNORE CODESTYLE */
++		});
++		error = asoft_sapd_lib_mac(vp, "read", error, refusers, 0, NULL);
++		VFS_KERNEL_DEBUG_END1(53, vp);
++		return error;
++	}
++#endif
+ 	MAC_CHECK(vnode_check_read, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(53, vp);

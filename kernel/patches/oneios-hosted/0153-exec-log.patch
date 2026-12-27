@@ -1,0 +1,31 @@
+asoft hosted 0153 (iOS 16 userland, a diagnostic): asoft-exec-log=1 prints one line per exec.
+
+Ours. The iOS 16 boots could not say whether Settings (Preferences) was ever started by the home screen tap; the log has no process starts.
+asoft-exec: LEAF pid N argc N, off without the argument.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7161,6 +7161,23 @@
+ 	}
+ #endif /* XNU_HOSTED */
+ 
++#if XNU_HOSTED
++	/*
++	 * asoft hosted (0153): with asoft-exec-log=1, one line per exec (the image's leaf name, the pid and the argument count), so that a
++	 * log can say whether a process was ever started. A diagnostic for the iOS 16 userland; nothing without the argument.
++	 */
++	{
++		static uint32_t asoft_exec_log = (uint32_t)-1;
++		if (asoft_exec_log == (uint32_t)-1) {
++			uint32_t on = 0;
++			asoft_exec_log = PE_parse_boot_argn("asoft-exec-log", &on, sizeof(on)) && on;
++		}
++		if (asoft_exec_log) {
++			printf("asoft-exec: %s pid %d argc %d\n", oneios_exec_leaf(imgp), proc_selfpid(), imgp->ip_argc);
++		}
++	}
++#endif /* XNU_HOSTED */
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;

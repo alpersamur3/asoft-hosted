@@ -1,0 +1,90 @@
+OneiOS hosted 0089: 0083's copy of a text-fixed page leaves the kernel as a kernel buffer, not as a physical page.
+
+cluster_copy_ubc_data holds the uio in its UIO_PHYS_* form across memory_object_control_uiomove, so 0083's uiomove() of
+its kalloc'ed copy passed the copy's virtual address to copypv() as a physical address: a CPU copy window onto a page
+that is not RAM, "Kernel data abort" (memmove < bcopy_phys_internal < copypv < uio_copyout_phys_sys <
+memory_object_control_uiomove < ... < decmpfs_read_compressed < ... < bindfs_pagein; PC runs sr4g-pc and sr4g-pc2,
+~545 s, as coresymbolicationd starts). The copy now goes out with asoft_uiomove_from_kernel, which reads only the
+destination half of the flag. The first 16 such reads of a boot print "asoft-textread:".
+
+--- a/bsd/kern/kern_subr.c
++++ b/bsd/kern/kern_subr.c
+@@ -229,6 +229,50 @@
+ 	return uiomove64((const addr64_t)(uintptr_t)cp, n, uio);
+ }
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted 0089: gives a read()'s destination bytes from a kernel buffer, for a caller that holds the uio in its
++ * UIO_PHYS_* form. cluster_copy_ubc_data switches the uio to that form before memory_object_control_uiomove, and the
++ * flag then says two things at once: the source is a physical address, and the destination is user or kernel space.
++ * uiomove() of a kernel buffer under it hands copypv() a kernel virtual address as a physical one: a CPU copy window
++ * onto a page that is not RAM, which xnuhost cannot map ("Kernel data abort" under uio_copyout_phys_sys, PC runs
++ * sr4g-pc and sr4g-pc2). Here only the destination half of the flag is read.
++ */
++int asoft_uiomove_from_kernel(const char *__sized_by(n) c_cp, int n, uio_t uio);
++int
++asoft_uiomove_from_kernel(const char *__sized_by(n) c_cp, int n, uio_t uio)
++{
++	static uint32_t reports;
++	int segflg = uio->uio_segflg;
++	off_t offset = uio->uio_offset;
++	bool to_user;
++	int error;
++
++	if (uio->uio_rw != UIO_READ) {
++		return EINVAL;
++	}
++	if (IS_PHYS_USER_SPACE_SEGFLG(segflg) || IS_PURE_USER_SPACE_SEGFLG(segflg)) {
++		to_user = true;
++		error = uio_copyout_user(c_cp, n, uio);
++	} else if (IS_PHYS_SYS_SPACE_SEGFLG(segflg) || IS_SYS_SPACE_SEGFLG(segflg)) {
++		to_user = false;
++		error = uio_copyout_sys(c_cp, n, uio);
++	} else {
++		return EINVAL;
++	}
++	/* the first of these reads of a boot, for the record: who reads a page that carries the host's text fixups */
++	if (reports < 16) {
++		char name[2 * MAXCOMLEN + 1] = {};
++
++		reports++;
++		proc_selfname(name, sizeof(name));
++		printf("asoft-textread: pid %d (%s): %d bytes at file offset 0x%llx of a text-fixed page to %s space: %d\n",
++		    proc_selfpid(), name, n, (unsigned long long)offset, to_user ? "user" : "kernel", error);
++	}
++	return error;
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  * Returns:	0			Success
+  *		EFAULT
+--- a/osfmk/vm/bsd_vm.c
++++ b/osfmk/vm/bsd_vm.c
+@@ -160,13 +160,15 @@
+ #include <arm/pmap.h>                   /* phystokv */
+ #include <arm64/hosted/hosted.h>        /* hosted_text_original */
+ struct uio;
+-extern int      uiomove(const char *, int, struct uio *);
++extern int      asoft_uiomove_from_kernel(const char *, int, struct uio *);
+ 
+ /*
+  * OneiOS hosted 0083: a read of a resident file page that carries the host's text fixups gets the page as the file has
+  * it (hosted_text_original: the recorded words put back), so read() and a signature check of a program that already
+  * ran see the file's own bytes. The copy goes through a kernel page so that hosted_text's lock is not held while
+  * copying to user space. Returns -1 when the page has no fixups (the caller copies the page itself).
++ * OneiOS hosted 0089: the uio is in cluster_copy_ubc_data's UIO_PHYS_* form here, so the kernel page goes out with
++ * asoft_uiomove_from_kernel; uiomove() would take the page's kernel address for a physical one.
+  */
+ static int
+ asoft_uiomove_text_original(vm_page_t page, vm_object_t object, int start_offset, int xsize, void *uio)
+@@ -184,7 +186,7 @@
+ 	}
+ 	memcpy(copy, original, PAGE_SIZE);
+ 	hosted_text_original_done();
+-	int error = uiomove(copy + start_offset, xsize, (struct uio *)uio);
++	int error = asoft_uiomove_from_kernel(copy + start_offset, xsize, (struct uio *)uio);
+ 	kfree_data(copy, PAGE_SIZE);
+ 	return error;
+ }

@@ -1,0 +1,229 @@
+OneiOS hosted 0103: macOS's time zone from the asoft_tz boot argument.
+
+The app adds asoft_tz=Europe/Istanbul (the phone's zone) to the guest's boot arguments for every hosted guest. iOS 27's
+asoft-ipa applies it in user space (dev/asoft-ipa/main.m); nothing in macOS's tree read it, so a Mac showed the seed's
+US/Pacific (Mon Dec 14 5:13 AM at 16:13 Istanbul time, phone run cmb14-run1, 2026-12-14). macOS takes its zone from the
+symlink /etc/localtime (the seed has private/etc/localtime -> /var/db/timezone/zoneinfo/US/Pacific, and
+private/var/db/timezone/zoneinfo -> /usr/share/zoneinfo.default on the sealed system volume).
+
+After 0086's relock step, asoft_jobs_data_mounted replaces that link on the Data volume (/System/Volumes/Data/private/etc)
+with /var/db/timezone/zoneinfo/<asoft_tz>, before launchd's first exec, so nothing has cached the old zone. Only the Data
+store's content changes: no seed change, so a Mac that exists keeps its Data store and gets the zone at its next start.
+/private/var/db/asoft-tz-applied holds the zone last applied: a zone chosen by hand in System Settings stays until the
+phone's zone changes; with no marker (first start with this patch) the link is replaced only when it still is the seed's
+default (US/Pacific, America/Los_Angeles) or missing. Nothing is touched when asoft_tz is absent, is not a plain zone name
+or names no file of /usr/share/zoneinfo.default. One line: asoft-tz: asoft_tz=ZONE: OLD -> NEW, or applied already, or
+left alone: REASON, or not written (ERRNO). The pure checks (name, seed default) have a host test: test_tz_name.c.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9706,6 +9706,201 @@
+ 	    looked ? "" : ": never locked");
+ }
+ #endif /* XNU_HOSTED */
++#if XNU_HOSTED
++/*
++ * OneiOS hosted 0103: macOS's time zone from the asoft_tz boot argument (the app adds asoft_tz=Europe/Istanbul with the
++ * phone's zone; iOS's asoft-ipa applies it in user space, macOS had nothing that read it and kept the seed's US/Pacific).
++ * macOS reads the zone from the symlink /etc/localtime -> /var/db/timezone/zoneinfo/ZONE (which is
++ * /usr/share/zoneinfo.default/ZONE on the sealed system volume), so the link is replaced here, on the Data volume's own
++ * path, before launchd starts anything that would have cached the old zone. Only the Data store's content changes
++ * (no seed change: the Data store is kept, a Mac made before this patch gets the zone at its next start).
++ * /private/var/db/asoft-tz-applied holds the zone last applied. The link is replaced when that differs from asoft_tz, so
++ * a zone chosen by hand in System Settings stays until the phone's zone changes; with no marker yet (the first start
++ * with this patch) it is replaced only when it still is the seed's default (US/Pacific, America/Los_Angeles) or missing.
++ * Nothing is touched when asoft_tz is absent, is not a plain zone name or names no file of /usr/share/zoneinfo.default.
++ * Lines: asoft-tz: asoft_tz=ZONE: OLD -> NEW | applied already | left alone: REASON | not written (ERRNO)
++ */
++extern int oneios_kern_symlink(const char *target, const char *path, vfs_context_t ctx);
++extern int oneios_kern_unlink(const char *path, vfs_context_t ctx);
++
++#define ASOFT_TZ_LINK   "/System/Volumes/Data/private/etc/localtime"
++#define ASOFT_TZ_MARKER "/System/Volumes/Data/private/var/db/asoft-tz-applied"
++#define ASOFT_TZ_TARGET "/var/db/timezone/zoneinfo/"
++#define ASOFT_TZ_FILES  "/usr/share/zoneinfo.default/"
++#define ASOFT_TZ_MAX    64
++
++/* ASOFT_TZ_PURE_BEGIN (the host test in kernel/patches/oneios-hosted/test_tz_name.c compiles these two functions) */
++/* A zone id the way a zoneinfo path holds it: parts of letters, digits and _ + -, joined by single slashes. */
++static bool
++asoft_tz_name_ok(const char *zone)
++{
++	size_t part = 0;
++	if (zone[0] == '\0' || strlen(zone) >= ASOFT_TZ_MAX) {
++		return false;
++	}
++	for (const char *c = zone; *c; c++) {
++		if (*c == '/') {
++			if (part == 0) {
++				return false;
++			}
++			part = 0;
++		} else if ((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_' ||
++		    *c == '+' || *c == '-') {
++			part++;
++		} else {
++			return false;
++		}
++	}
++	return part != 0;
++}
++
++/* The link's target is the seed's own default zone (what a Mac has until someone or something changes it). */
++static bool
++asoft_tz_is_seed_default(const char *target)
++{
++	static const char *const names[] = { "/US/Pacific", "/America/Los_Angeles" };
++	size_t length = strlen(target);
++	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++		size_t n = strlen(names[i]);
++		if (length >= n && !strcmp(target + length - n, names[i])) {
++			return true;
++		}
++	}
++	return false;
++}
++/* ASOFT_TZ_PURE_END */
++
++static bool
++asoft_tz_is_file(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, 0, &vp, ctx)) {
++		return false;
++	}
++	bool regular = vnode_vtype(vp) == VREG;
++	vnode_put(vp);
++	return regular;
++}
++
++static int
++asoft_tz_readlink(const char *path, char *target, size_t size, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	target[0] = '\0';
++	if (vnode_vtype(vp) != VLNK) {
++		vnode_put(vp);
++		return EINVAL;
++	}
++	uio_t auio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (auio == NULL) {
++		vnode_put(vp);
++		return ENOMEM;
++	}
++	uio_addiov(auio, CAST_USER_ADDR_T(target), size - 1);
++	error = VNOP_READLINK(vp, auio, ctx);
++	if (!error) {
++		target[size - 1 - (size_t)uio_resid(auio)] = '\0';
++	}
++	uio_free(auio);
++	vnode_put(vp);
++	return error;
++}
++
++static void
++asoft_tz_marker_read(char *zone, size_t size, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int resid = 0;
++	zone[0] = '\0';
++	if (vnode_open(ASOFT_TZ_MARKER, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx)) {
++		return;
++	}
++	int error = vn_rdwr(UIO_READ, vp, (caddr_t)zone, (int)size - 1, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx),
++	    &resid, vfs_context_proc(ctx));
++	vnode_close(vp, FREAD, ctx);
++	size_t got = error || resid < 0 || resid > (int)size - 1 ? 0 : size - 1 - (size_t)resid;
++	while (got > 0 && (zone[got - 1] == '\n' || zone[got - 1] == ' ')) {
++		got--;
++	}
++	zone[got] = '\0';
++}
++
++static int
++asoft_tz_marker_write(const char *zone, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int resid = 0;
++	int error = vnode_open(ASOFT_TZ_MARKER, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)zone, (int)strlen(zone), 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (!error && resid) {
++		error = EIO;
++	}
++	if (!error) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	int close_error = vnode_close(vp, FWRITE, ctx);
++	return error ? error : close_error;
++}
++
++static void
++asoft_mac_tz_apply(void)
++{
++	char want[ASOFT_TZ_MAX] = "", marker[ASOFT_TZ_MAX], old[128] = "", path[128 + ASOFT_TZ_MAX];
++	vfs_context_t ctx = vfs_context_current();
++	if (!PE_parse_boot_argn("asoft_tz", want, sizeof(want))) {
++		printf("asoft-tz: no asoft_tz: nothing done\n");
++		return;
++	}
++	if (!asoft_tz_name_ok(want)) {
++		printf("asoft-tz: asoft_tz is not a zone name: nothing done\n");
++		return;
++	}
++	snprintf(path, sizeof(path), ASOFT_TZ_FILES "%s", want);
++	if (!asoft_tz_is_file(path, ctx)) {
++		printf("asoft-tz: asoft_tz=%s: left alone: no zone file %s\n", want, path);
++		return;
++	}
++	asoft_tz_marker_read(marker, sizeof(marker), ctx);
++	if (!strcmp(marker, want)) {
++		printf("asoft-tz: asoft_tz=%s: applied already\n", want);
++		return;
++	}
++	int error = asoft_tz_readlink(ASOFT_TZ_LINK, old, sizeof(old), ctx);
++	if (!error && marker[0] == '\0' && !asoft_tz_is_seed_default(old)) {
++		error = asoft_tz_marker_write(want, ctx);
++		printf("asoft-tz: asoft_tz=%s: left alone: a zone chosen by hand (%s)%s\n", want, old, error ? ", marker not written" : "");
++		return;
++	}
++	if (!error) {
++		error = oneios_kern_unlink(ASOFT_TZ_LINK, ctx);
++		if (error) {
++			printf("asoft-tz: asoft_tz=%s: not written (unlink %d)\n", want, error);
++			return;
++		}
++	} else if (error != ENOENT) {
++		old[0] = '\0';   /* not a link or not readable: a new link is made, the old one cannot be put back */
++	}
++	snprintf(path, sizeof(path), ASOFT_TZ_TARGET "%s", want);
++	error = oneios_kern_symlink(path, ASOFT_TZ_LINK, ctx);
++	if (error) {
++		printf("asoft-tz: asoft_tz=%s: not written (symlink %d)\n", want, error);
++		if (old[0] != '\0') {
++			(void)oneios_kern_symlink(old, ASOFT_TZ_LINK, ctx);
++		}
++		return;
++	}
++	error = asoft_tz_marker_write(want, ctx);
++	printf("asoft-tz: asoft_tz=%s: %s -> %s%s\n", want, old[0] ? old : "(no link)", path, error ? " (marker not written)" : "");
++}
++#endif /* XNU_HOSTED */
+ /*
+  * OneiOS hosted 0082: the same two lists on macOS, whose Data volume is mounted at /System/Volumes/Data by
+  * native_owner_macos_data_prepare (in launchd's context, before launchd's first exec) instead of iOS's owner Data
+@@ -9726,6 +9921,7 @@
+ 	asoft_jobs_enable_at(path);
+ 	asoft_jobs_disable_at(path, asoft_jobs_macos_default);      /* 0085 */
+ 	asoft_mac_relock_clear();                                     /* 0086 */
++	asoft_mac_tz_apply();                                        /* 0103 */
+ }
+ #endif /* XNU_HOSTED */
+ #if XNU_HOSTED

@@ -1,0 +1,302 @@
+OneiOS hosted 0119 (diagnosis, quiet unless a halt or restart runs): where a guest halt or restart waits.
+
+macOS cmb16 on the S25 (2026-12-14): after "CPU halted" the 30 s "Halt/Restart Timed Out" panic, with 0118 in. The path from
+halt_all_cpus to haltRestart is PEHaltRestartInternal -> IOPMrootDomain::handlePlatformHaltRestart: NVRAM sync, the priority
+clients (messageClient, synchronous), notifySystemShutdown (a worker per power-plane depth sends systemWillShutdown to every node
+that overrides it and waits for the driver's acknowledgement, no limit), the platform halt/restart actions, then
+quiescePowerTree and a sleep (IOLockSleep, THREAD_UNINT, no limit) until the power manager's work queue has run the request.
+IOPlatformExpert::haltRestart (and 0118) comes after all of them. On arm64 the 30 s timer only panics with a fixed text.
+
+The power-plane report is a new static member of IOService (IOService.h, IOServicePM.cpp: pwrMgt is private); a static non-virtual member
+changes neither the vtable nor the object, so the prelinked kexts are unaffected.
+
+This patch prints (printf, XNU_HOSTED only): each phase as it starts ("asoft-halt: ..."); 1 s into the shutdown and at the timeout the
+phase, the priority client being messaged (handler address), the quiesce flag and the worker state, the drivers the workers wait for
+(name, registry id, ms), and every power-plane node that is not at rest (machine state, driver call, power states, head note); and
+the arm64 timeout panics with the phase like the x86 branch (panicWithShutdownLog). No behaviour change otherwise.
+
+diff --git a/iokit/IOKit/IOService.h b/iokit/IOKit/IOService.h
+index 50570af..d815698 100644
+--- a/iokit/IOKit/IOService.h
++++ b/iokit/IOKit/IOService.h
+@@ -2249,6 +2249,9 @@ public:
+ 	IOReturn quiescePowerTree( void * target, IOPMCompletionAction action, void * param );
+ 	IOPMPowerStateIndex getPowerStateForClient( const OSSymbol * client );
+ 	static const char * getIOMessageString( uint32_t msg );
++#if XNU_HOSTED
++	static void hostedPMReport( const char * why );   // OneiOS hosted 0119 (IOServicePM.cpp): a static member, no layout change
++#endif /* XNU_HOSTED */
+ 	static void setAdvisoryTickleEnable( bool enable );
+ 	void reset_watchdog_timer(IOService *obj, int timeout);
+ 	void reset_watchdog_timer(int timeout = 0);
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4b42199..fc4e208 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -933,6 +933,14 @@ public:
+ 
+ OSDefineMetaClassAndFinalStructors( PMHaltWorker, OSObject )
+ 
++#if XNU_HOSTED
++extern "C" void hosted_pm_report(const char *why);
++extern "C" void hosted_halt_report(const char *why);
++/* OneiOS hosted 0119: the workers of notifySystemShutdown, for the report (hosted_halt_report) */
++static PMHaltWorker * gHostedHaltWorkers[kPMHaltMaxWorkers];
++static unsigned       gHostedHaltWorkerCount;
++#endif /* XNU_HOSTED */
++
+ 
+ #define super IOService
+ OSDefineMetaClassAndFinalStructors(IOPMrootDomain, IOService)
+@@ -6104,11 +6112,17 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 		return;
+ 	}
+ 
++#if XNU_HOSTED
++	printf("asoft-halt: %s begins\n", gHaltRestartCtx.LogString);
++#endif /* XNU_HOSTED */
+ 	if (nvramSync) {
+ 		PESyncNVRAM();
+ 	}
+ 
+ 	gHaltRestartCtx.phase = kNotifyPriorityClients;
++#if XNU_HOSTED
++	printf("asoft-halt: priority clients\n");
++#endif /* XNU_HOSTED */
+ 	// Notify legacy clients
+ 	applyToInterested(gIOPriorityPowerStateInterest, platformHaltRestartApplier, &gHaltRestartCtx);
+ 
+@@ -6123,11 +6137,17 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 
+ 	if (kPEPagingOff != pe_type) {
+ 		gHaltRestartCtx.phase = kNotifyPowerPlaneDrivers;
++#if XNU_HOSTED
++		printf("asoft-halt: power plane drivers\n");
++#endif /* XNU_HOSTED */
+ 		// Notify in power tree order
+ 		notifySystemShutdown(this, gHaltRestartCtx.MessageType);
+ 	}
+ 
+ 	gHaltRestartCtx.phase = kNotifyHaltRestartAction;
++#if XNU_HOSTED
++	printf("asoft-halt: halt/restart actions (queue %s)\n", "run");
++#endif /* XNU_HOSTED */
+ #if defined(XNU_TARGET_OS_OSX)
+ 	IOCPURunPlatformHaltRestartActions(pe_type);
+ #else /* !defined(XNU_TARGET_OS_OSX) */
+@@ -6137,9 +6157,15 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+ 
+ 	// Wait for PM to quiesce
++#if XNU_HOSTED
++	printf("asoft-halt: halt/restart actions done, quiescing PM (lock %p)\n", (void *)gPMHaltLock);
++#endif /* XNU_HOSTED */
+ 	if ((kPEPagingOff != pe_type) && gPMHaltLock) {
+ 		gHaltRestartCtx.phase = kQuiescePM;
+ 		AbsoluteTime quiesceTime = mach_absolute_time();
++#if XNU_HOSTED
++		hosted_pm_report("before the quiesce request");
++#endif /* XNU_HOSTED */
+ 
+ 		IOLockLock(gPMHaltLock);
+ 		gPMQuiesced = false;
+@@ -6152,9 +6178,15 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 		IOLockUnlock(gPMHaltLock);
+ 		deltaTime = computeDeltaTimeMS(&quiesceTime, &elapsedTime);
+ 		DLOG("PM quiesce took %u ms\n", deltaTime);
++#if XNU_HOSTED
++		printf("asoft-halt: PM quiesced after %u ms\n", deltaTime);
++#endif /* XNU_HOSTED */
+ 		halt_log_enter("Quiesce", NULL, elapsedTime);
+ 	}
+ 	gHaltRestartCtx.phase = kNotifyDone;
++#if XNU_HOSTED
++	printf("asoft-halt: all notifications done\n");
++#endif /* XNU_HOSTED */
+ 
+ 	deltaTime = computeDeltaTimeMS(&startTime, &elapsedTime);
+ 	LOG("%s all drivers took %u ms\n", gHaltRestartCtx.LogString, deltaTime);
+@@ -10963,6 +10995,13 @@ notifySystemShutdown( IOService * root, uint32_t messageType )
+ 	for (unsigned int i = 0; i < numWorkers; i++) {
+ 		workers[i] = PMHaltWorker::worker();
+ 	}
++#if XNU_HOSTED
++	for (unsigned int i = 0; i < numWorkers; i++) {
++		gHostedHaltWorkers[i] = workers[i];
++	}
++	gHostedHaltWorkerCount = numWorkers;
++	printf("asoft-halt: power plane drivers: %u nodes at %u depths, %u workers\n", totalNodes, gPMHaltArray->getCount(), numWorkers);
++#endif /* XNU_HOSTED */
+ 
+ 	// Wait for workers to exhaust all available work
+ 
+@@ -10989,6 +11028,9 @@ notifySystemShutdown( IOService * root, uint32_t messageType )
+ 
+ 	// Release all workers
+ 
++#if XNU_HOSTED
++	gHostedHaltWorkerCount = 0;
++#endif /* XNU_HOSTED */
+ 	for (unsigned int i = 0; i < numWorkers; i++) {
+ 		if (workers[i]) {
+ 			workers[i]->release();
+@@ -11001,6 +11043,42 @@ done:
+ 	return;
+ }
+ 
++
++#if XNU_HOSTED
++/*
++ * OneiOS hosted 0119: where the shutdown is, for the 1 s line and for the timeout (IOPlatformExpert.cpp): the phase, the
++ * priority client being messaged, the drivers the workers wait for an acknowledgement from, the quiesce state and the power
++ * plane's nodes that are not at rest. Quiet unless the shutdown path calls it.
++ */
++void
++hosted_halt_report(const char *why)
++{
++	printf("asoft-halt: %s: %s in phase '%s' (%d), priority client handler %p, PM quiesced %d, haltDepth %d busy %u idle %u\n", why,
++	    gHaltRestartCtx.LogString ? gHaltRestartCtx.LogString : "?", shutdownPhase2String(gHaltRestartCtx.phase),
++	    (int)gHaltRestartCtx.phase, (void *)gHaltRestartCtx.handler, gPMQuiesced ? 1 : 0, gPMHaltDepth, gPMHaltBusyCount, gPMHaltIdleCount);
++	unsigned count = gHostedHaltWorkerCount;
++	for (unsigned i = 0; i < count && i < kPMHaltMaxWorkers; i++) {
++		PMHaltWorker *w = gHostedHaltWorkers[i];
++		if (w && w->lock && w->service) {
++			AbsoluteTime now, since;
++			clock_get_uptime(&now);
++			IOLockLock(w->lock);
++			IOService *service = w->service;
++			if (service) {
++				since = now;
++				SUB_ABSOLUTETIME(&since, &w->startTime);
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(since, &ns);
++				printf("asoft-halt:   worker %u waits for %s (0x%llx) %llu ms, depth %d\n", i, service->getName(),
++				    service->getRegistryEntryID(), ns / 1000000ull, w->depth);
++			}
++			IOLockUnlock(w->lock);
++		}
++	}
++	hosted_pm_report(why);
++}
++#endif /* XNU_HOSTED */
++
+ // MARK: -
+ // MARK: Kernel Assertion
+ 
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 4a0796f..028e7e3 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -896,6 +896,19 @@ getCStringForObject(OSObject *inObj, char *outStr, size_t outStrLen)
+ /* IOShutdownNotificationsTimedOut
+  * - Called from a timer installed by PEHaltRestart
+  */
++#if XNU_HOSTED
++extern "C" void hosted_halt_report(const char *why);
++
++/* OneiOS hosted 0119: 1 s into a halt or restart, where it is (0120 gives up the quiesce wait at 2 s, the timeout below is at 30 s) */
++static void
++IOShutdownProgress(thread_call_param_t p0, thread_call_param_t p1)
++{
++	(void)p0;
++	(void)p1;
++	hosted_halt_report("1 s into the halt/restart");
++}
++#endif /* XNU_HOSTED */
++
+ #if !defined(__x86_64)
+ __abortlike
+ #endif
+@@ -905,6 +918,14 @@ IOShutdownNotificationsTimedOut(
+ 	thread_call_param_t p1)
+ {
+ #if !defined(__x86_64__)
++#if XNU_HOSTED
++	/* OneiOS hosted 0119: say where it is, then panic with the phase as the x86 branch does */
++	hosted_halt_report("halt/restart timed out");
++	IOPMrootDomain *pmRootDomain = IOService::getPMRootDomain();
++	if (pmRootDomain) {
++		pmRootDomain->panicWithShutdownLog((uint32_t)(uintptr_t)p1 * 1000);
++	}
++#endif /* XNU_HOSTED */
+ 	/* 30 seconds has elapsed - panic */
+ 	panic("Halt/Restart Timed Out");
+ 
+@@ -1077,6 +1098,14 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
+ 			clock_interval_to_deadline( timeout, kSecondScale, &deadline );
+ 			thread_call_enter1_delayed( shutdown_hang, (thread_call_param_t)(uintptr_t)timeout, deadline );
+ 		}
++#if XNU_HOSTED
++		{
++			thread_call_t progress = thread_call_allocate(&IOShutdownProgress, NULL);
++			AbsoluteTime progress_deadline;
++			clock_interval_to_deadline(1, kSecondScale, &progress_deadline);
++			thread_call_enter_delayed(progress, progress_deadline);
++		}
++#endif /* XNU_HOSTED */
+ 
+ 		pmRootDomain->handlePlatformHaltRestart(type);
+ 		/* This notification should have few clients who all do
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index cd18d0d..3f036b9 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -9620,3 +9620,58 @@ IOServicePM::pmTrace(
+ 	IOTimeStampConstant(IODBG_POWER(event) | eventFunc, nameAsArg, (uintptr_t)Owner->getRegistryEntryID(), (uintptr_t)(OBFUSCATE(param1)), (uintptr_t)(OBFUSCATE(param2)));
+ #endif
+ }
++
++#if XNU_HOSTED
++/*
++ * OneiOS hosted 0119: what the shutdown waits for. A node of the power plane that is not at rest (machine state not
++ * kIOPM_Finished, or a driver call in flight) is named with its state; the request queue and the work queue are said
++ * to be there or not. Only called from the shutdown path (hosted_halt_report, IOPMrootDomain.cpp).
++ */
++void
++IOService::hostedPMReport(const char *why)
++{
++	IOService *root = gIOPMRootNode;
++	if (!root) {
++		printf("asoft-halt: %s: no PM root node\n", why);
++		return;
++	}
++	IOService *r = root;
++	printf("asoft-halt: %s: PM root node %s state %u, request queue %p, work queue %p, work loop %p\n", why, root->getName(),
++	    r->pwrMgt ? (unsigned)r->pwrMgt->MachineState : 0xffffffffu, (void *)gIOPMRequestQueue, (void *)gIOPMWorkQueue, (void *)gIOPMWorkLoop);
++	unsigned visited = 0, shown = 0, busy = 0;
++	IORegistryIterator *iter = IORegistryIterator::iterateOver(root, gIOPowerPlane, kIORegistryIterateRecursively);
++	if (!iter) {
++		return;
++	}
++	IORegistryEntry *entry;
++	while ((entry = iter->getNextObject())) {
++		IOService *node = OSDynamicCast(IOService, entry);
++		if (!node) {
++			continue;
++		}
++		IOService *p = node;
++		if (!p->pwrMgt) {
++			continue;
++		}
++		visited++;
++		if (p->pwrMgt->MachineState != kIOPM_Finished || p->pwrMgt->DriverCallBusy) {
++			busy++;
++			if (shown < 24) {
++				shown++;
++				printf("asoft-halt:   not at rest: %s (0x%llx) machine state %u, driver call %s, power state %u, head note %u\n",
++				    node->getName(), node->getRegistryEntryID(), (unsigned)p->pwrMgt->MachineState, p->pwrMgt->DriverCallBusy ? "in flight" : "none",
++				    (unsigned)p->pwrMgt->CurrentPowerState, (unsigned)p->pwrMgt->HeadNotePowerState);
++			}
++		}
++	}
++	iter->release();
++	printf("asoft-halt: %s: %u power plane nodes, %u not at rest\n", why, visited, busy);
++}
++
++extern "C" void hosted_pm_report(const char *why);
++void
++hosted_pm_report(const char *why)
++{
++	IOService::hostedPMReport(why);
++}
++#endif /* XNU_HOSTED */

@@ -1,0 +1,122 @@
+asoft hosted 0180: arm64e.x1 programs (CPU subtype 12) run when asoft-x1=1.
+
+The iPhone Duo's userland (iPhone19,4, T8160) is arm64e.x1 only: every program, dyld and the shared cache. XNU 12377 knows arm64e (2) and
+grades 12 as not runnable. With the boot argument the subtype grades above arm64e, uses pointer authentication as arm64e does, and shares
+one shared region with arm64e and arm64 programs. Without it nothing changes. The instructions themselves are the host's work (xnuhost x1=on).
+
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -39,6 +39,15 @@
+ 	}
+ }
+ 
++#if XNU_HOSTED
++#include <kern/startup.h>
++/*
++ * asoft hosted 0180: asoft-x1=1 lets this kernel run arm64e.x1 programs (an iPhone Duo image). Default 0: the subtype is
++ * refused, as before. The host must run with x1=on, or the first PAuth_LR instruction ends the process.
++ */
++static TUNABLE(bool, asoft_x1_slices, "asoft-x1", false);
++#endif /* XNU_HOSTED */
++
+ static int
+ grade_arm64e_binary(cpu_subtype_t execfeatures)
+ {
+@@ -96,6 +105,11 @@
+ 
+ 		case CPU_SUBTYPE_ARM64E:
+ 			switch (execsubtype) {
++#if XNU_HOSTED
++			case CPU_SUBTYPE_ARM64E_X1:
++				/* above the arm64e slice of the same file: the shared cache of such a userland is arm64e.x1 only */
++				return asoft_x1_slices && grade_arm64e_binary(execfeatures) != 0 ? 13 : 0;
++#endif /* XNU_HOSTED */
+ 			case CPU_SUBTYPE_ARM64E:
+ 				return grade_arm64e_binary(execfeatures);
+ 			case CPU_SUBTYPE_ARM64_V8:
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1020,7 +1020,7 @@
+ arm64_cpusubtype_uses_ptrauth(cpu_subtype_t cpusubtype)
+ {
+ 	int ptrauth_abi_version = (int)CPU_SUBTYPE_ARM64_PTR_AUTH_VERSION(cpusubtype);
+-	return (cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E &&
++	return CPU_SUBTYPE_IS_ARM64E(cpusubtype & ~CPU_SUBTYPE_MASK) &&
+ 	       (ptrauth_abi_version >= CPU_SUBTYPE_ARM64_PTR_AUTHV0_VERSION &&
+ 	       ptrauth_abi_version <= CPU_SUBTYPE_ARM64_PTR_AUTH_MAX_PREFERRED_VERSION);
+ }
+@@ -2218,7 +2218,7 @@
+ #endif /* XNU_HOSTED */
+ 
+ #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
+-	if ((imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E &&
++	if (!CPU_SUBTYPE_IS_ARM64E(imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) &&
+ 	    imgp->ip_origcputype == CPU_TYPE_ARM64 &&
+ 	    load_result.platform_binary &&
+ 	    (imgp->ip_flags & IMGPF_DRIVER) != 0) {
+@@ -7309,7 +7309,7 @@
+ static inline bool
+ is_arm64e_running_as_arm64(const struct image_params *imgp)
+ {
+-	return (imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E &&
++	return CPU_SUBTYPE_IS_ARM64E(imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) &&
+ 	       (imgp->ip_flags & IMGPF_NOJOP);
+ }
+ #endif /* __has_feature(ptrauth_calls) */
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -3692,7 +3692,7 @@
+ 				result->csflags &= ~CS_NO_UNTRUSTED_HELPERS;
+ 			}
+ 
+-			if ((header->cpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) {
++			if (!CPU_SUBTYPE_IS_ARM64E(header->cpusubtype & ~CPU_SUBTYPE_MASK)) {
+ 				imgp->ip_flags |= IMGPF_NOJOP;
+ 			}
+ 		}
+--- a/osfmk/mach/machine.h
++++ b/osfmk/mach/machine.h
+@@ -386,6 +386,12 @@
+ #define CPU_SUBTYPE_ARM64_ALL           ((cpu_subtype_t) 0)
+ #define CPU_SUBTYPE_ARM64_V8            ((cpu_subtype_t) 1)
+ #define CPU_SUBTYPE_ARM64E              ((cpu_subtype_t) 2)
++/*
++ * asoft hosted 0180: the subtype of an iPhone Duo (T8160) userland, arm64e.x1: arm64e with the PAuth_LR, CPA and CSSC
++ * instructions, which the host rewrites or emulates (xnuhost x1=on). Same pointer authentication ABI as arm64e.
++ */
++#define CPU_SUBTYPE_ARM64E_X1           ((cpu_subtype_t) 12)
++#define CPU_SUBTYPE_IS_ARM64E(x)        ((x) == CPU_SUBTYPE_ARM64E || (x) == CPU_SUBTYPE_ARM64E_X1)
+ 
+ /* CPU subtype feature flags for ptrauth on arm64e platforms */
+ #define CPU_SUBTYPE_ARM64_PTR_AUTH_MASK 0x0f000000
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -346,8 +346,8 @@
+ 		return true;
+ 	}
+ 	if (cputype == CPU_TYPE_ARM64 &&
+-	    exist == CPU_SUBTYPE_ARM64E &&
+-	    new == CPU_SUBTYPE_ARM64_ALL) {
++	    CPU_SUBTYPE_IS_ARM64E(exist) &&
++	    (new == CPU_SUBTYPE_ARM64_ALL || CPU_SUBTYPE_IS_ARM64E(new))) {
+ 		return true;
+ 	}
+ 	return false;
+@@ -2057,7 +2057,7 @@
+ 	 */
+ 	for (i = 0; i < mappings_to_slide_cnt; ++i) {
+ 		if (shared_region->sr_cpu_type == CPU_TYPE_ARM64 &&
+-		    shared_region->sr_cpu_subtype == CPU_SUBTYPE_ARM64E &&
++		    CPU_SUBTYPE_IS_ARM64E(shared_region->sr_cpu_subtype) &&
+ 		    !(mappings_to_slide[i]->sms_max_prot & VM_PROT_NOAUTH)) {
+ 			++shared_region->sr_num_auth_section;
+ 		}
+@@ -2713,7 +2713,7 @@
+ 	 * different shared_region_id's later.
+ 	 */
+ 	if (sr->sr_cpu_type == CPU_TYPE_ARM64 &&
+-	    sr->sr_cpu_subtype == CPU_SUBTYPE_ARM64E &&
++	    CPU_SUBTYPE_IS_ARM64E(sr->sr_cpu_subtype) &&
+ 	    !(prot & VM_PROT_NOAUTH)) {
+ 		if (sr->sr_next_auth_section == sr->sr_num_auth_section) {
+ 			printf("Too many auth/private sections for shared region!!\n");

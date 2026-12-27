@@ -1,0 +1,29 @@
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -841,7 +841,7 @@
+  *	fo_ioctl:???
+  */
+ int
+-ioctl(struct proc *p, struct ioctl_args *uap, __unused int32_t *retval)
++ioctl(struct proc *p, struct ioctl_args *uap, int32_t *retval)
+ {
+ 	struct fileproc *fp = NULL;
+ 	int error = 0;
+@@ -1007,6 +1007,16 @@
+ 	default:
+ 		error = fo_ioctl(fp, com, datap, &context);
+ 		/*
++		 * asoft (2026-12-14): the end of a Wi-Fi scan list for macOS. Its IO80211.framework reads the list with the
++		 * Apple80211 get request (SIOCGA80211, 0xc02869c9) type 11 until the CALL RETURNS 5; it does not look at errno, as
++		 * the iOS one does. An ioctl that fails returns -1, so macOS dropped every list it had read: no network was shown.
++		 */
++		if (error == EIO && com == 0xc02869c9UL && size >= 20 && *(int32_t *)(datap + 16) == 11 &&
++		    proc_platform(p) == 1 /* PLATFORM_MACOS */) {
++			*retval = EIO;
++			error = 0;
++		}
++		/*
+ 		 * Copy any data to user, size was
+ 		 * already set and checked above.
+ 		 */

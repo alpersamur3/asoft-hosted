@@ -1,0 +1,117 @@
+# Remade in the final names: kit 8b7c683a's 0077-madvise-reusable-skip.patch applied to the build's sources, then rename-ours.py (asoft- instead of
+# oneios- for our switches and log lines).
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -743,6 +743,18 @@
+ #undef D
+ #undef KN
+ #undef KT
++		{
++			/* 0077 here, upstream 0116 (vm_map.c): advisory MADV_FREE_REUSABLE / MADV_FREE skips */
++			extern uint32_t hosted_madv_reusable_skip;
++			extern void hosted_madv_skip_stats(uint64_t out[2]);
++			static uint64_t madv_last[2];
++			uint64_t madv_cur[2];
++			hosted_madv_skip_stats(madv_cur);
++			printf("oneios-perf:   0116: madvise skipped reusable %llu free %llu (oneios-madv-reusable-skip=%u)\n",
++			    madv_cur[0] - madv_last[0], madv_cur[1] - madv_last[1], hosted_madv_reusable_skip);
++			madv_last[0] = madv_cur[0];
++			madv_last[1] = madv_cur[1];
++		}
+ 		hosted_perf_top("bsd (number calls x mean)", c.bsd_n, c.bsd_t, c0->bsd_n, c0->bsd_t, HOSTED_PERF_BSD, 12, false);
+ 		hosted_perf_top("mach traps", c.mach_n, c.mach_t, c0->mach_n, c0->mach_t, HOSTED_PERF_MACH, 8, true);
+ 		hosted_perf_kernel_threads(wall_us);    /* 0051 */
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -14577,6 +14577,61 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++#if XNU_HOSTED
++/*
++ * 0116: advisory MADV_FREE_REUSABLE / MADV_FREE skip when both system memory and this task's jetsam limit have
++ * ample headroom (default 1 = on, as upstream; oneios-madv-reusable-skip=0 turns it off and is the stock refmod unmap
++ * behavior).
++ */
++/*
++ * Ours (2026-12-07): the skip is on by default in this kit, with no boot argument; oneios-madv-reusable-skip=0 is the
++ * way back. Basis, a matched pair on a Galaxy S25 with kit 8e7a90dc, order skip=0,1,1,0, window 300-480 s after start:
++ * user TLB wait 55.7/69.1 s without the skip against 2.05/2.31 s with it; madvise time 31.2/38.3 s against 1.95/2.06 s;
++ * unmaps for a task's own flushes 2.13M/2.17M against 0.24M/0.21M; the global TLB lock's wait 2.21/4.71 s against
++ * 5.30/4.92 s; the engine's RSS at +480 s 2691/3099 MB against 2780/2563 MB. Not measured: fps, runs over 8 minutes,
++ * memory pressure.
++ */
++TUNABLE(uint32_t, hosted_madv_reusable_skip, "oneios-madv-reusable-skip", 1);
++static uint64_t hosted_madv_skipped_reusable, hosted_madv_skipped_free;
++
++static bool
++hosted_madv_should_skip(vm_map_t map, vm_map_size_t bytes, bool reusable)
++{
++	extern uint32_t memorystatus_available_pages;
++
++	if (hosted_madv_reusable_skip == 0) {
++		return false;
++	}
++	if (map == NULL || map->pmap == NULL || map->pmap == kernel_pmap || map->pmap->ledger == NULL) {
++		return false;
++	}
++	if (bytes == 0 || bytes > (4ULL << 20)) {
++		return false;
++	}
++	if (memorystatus_available_pages < ((1024ULL << 20) >> PAGE_SHIFT)) {
++		return false;
++	}
++	ledger_amount_t limit = 0, bal = 0;
++	if (ledger_get_limit(map->pmap->ledger, task_ledgers.phys_footprint, &limit) == KERN_SUCCESS &&
++	    limit > 0 && limit < LEDGER_LIMIT_INFINITY) {
++		if (ledger_get_balance(map->pmap->ledger, task_ledgers.phys_footprint, LEO_SETTLE, &bal) != KERN_SUCCESS ||
++		    bal < 0 || (uint64_t)bal + bytes >= (uint64_t)limit / 2) {
++			return false;
++		}
++	}
++	os_atomic_inc(reusable ? &hosted_madv_skipped_reusable : &hosted_madv_skipped_free, relaxed);
++	return true;
++}
++
++void hosted_madv_skip_stats(uint64_t out[2]);
++void
++hosted_madv_skip_stats(uint64_t out[2])
++{
++	out[0] = os_atomic_load(&hosted_madv_skipped_reusable, relaxed);
++	out[1] = os_atomic_load(&hosted_madv_skipped_free, relaxed);
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  *	vm_map_behavior_set:
+  *
+@@ -14678,6 +14733,13 @@
+ 		break;
+ 
+ 	case VM_BEHAVIOR_FREE:
++#if XNU_HOSTED
++		if (hosted_madv_reusable_skip != 0 && end > start &&
++		    hosted_madv_should_skip(map, end - start, false)) {
++			kr = KERN_SUCCESS;
++			break;
++		}
++#endif /* XNU_HOSTED */
+ 		kr = vm_map_msync(map, start, end - start, VM_SYNC_KILLPAGES | VM_SYNC_CONTIGUOUS);
+ 		break;
+ 
+@@ -15049,6 +15111,15 @@
+ 		vmlp_api_end(VM_MAP_REUSABLE_PAGES, kr);
+ 		return kr;
+ 	}
++#if XNU_HOSTED
++	if (hosted_madv_reusable_skip != 0 && end > start &&
++	    hosted_madv_should_skip(ctx->vmlc_map, end - start, true)) {
++		vm_map_range_sh_unlock(ctx, &map);
++		vm_page_stats_reusable.reusable_pages_success++;
++		vmlp_api_end(VM_MAP_REUSABLE_PAGES, KERN_SUCCESS);
++		return KERN_SUCCESS;
++	}
++#endif /* XNU_HOSTED */
+ 
+ 	/*
+ 	 * Examine each vm_map_entry_t in the range.

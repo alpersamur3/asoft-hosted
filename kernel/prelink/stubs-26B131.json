@@ -1,0 +1,586 @@
+{
+ "about": "Imports of the 26B131 kernelcache whose name our kernel does not define (left on the panic stub or unpaired).",
+ "kernelcache_sha256": "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142",
+ "functions": [
+  {
+   "original": "0xfffffe000a4c7080",
+   "why": "our kernel has no external __MALLOC, __MALLOC_ZONE, __MALLOC_external",
+   "names": [
+    "__MALLOC",
+    "__MALLOC_ZONE",
+    "__MALLOC_external"
+   ],
+   "callers": 1,
+   "kexts": [
+    "filesystems.acfs"
+   ]
+  },
+  {
+   "original": "0xfffffe000a4c7104",
+   "why": "our kernel has no external __FREE, __FREE_external",
+   "names": [
+    "__FREE",
+    "__FREE_external"
+   ],
+   "callers": 1,
+   "kexts": [
+    "filesystems.acfs"
+   ]
+  },
+  {
+   "original": "0xfffffe000a4c7180",
+   "why": "our kernel has no external _OSMalloc_Tagalloc, _OSMalloc_Tagalloc_external",
+   "names": [
+    "_OSMalloc_Tagalloc",
+    "_OSMalloc_Tagalloc_external"
+   ],
+   "callers": 2,
+   "kexts": [
+    "driver.CoreStorage",
+    "driver.CoreStorageFsck"
+   ]
+  },
+  {
+   "original": "0xfffffe000a4c7230",
+   "why": "our kernel has no external _OSMalloc_Tagfree, _OSMalloc_Tagfree_external",
+   "names": [
+    "_OSMalloc_Tagfree",
+    "_OSMalloc_Tagfree_external"
+   ],
+   "callers": 2,
+   "kexts": [
+    "driver.CoreStorage",
+    "driver.CoreStorageFsck"
+   ]
+  },
+  {
+   "original": "0xfffffe000a4c732c",
+   "why": "our kernel has no external _OSMalloc, _OSMalloc_external",
+   "names": [
+    "_OSMalloc",
+    "_OSMalloc_external"
+   ],
+   "callers": 2,
+   "kexts": [
+    "driver.CoreStorage",
+    "driver.CoreStorageFsck"
+   ]
+  },
+  {
+   "original": "0xfffffe000a4c75ec",
+   "why": "our kernel has no external _OSFree, _OSFree_external",
+   "names": [
+    "_OSFree",
+    "_OSFree_external"
+   ],
+   "callers": 2,
+   "kexts": [
+    "driver.CoreStorage",
+    "driver.CoreStorageFsck"
+   ]
+  },
+  {
+   "original": "0xfffffe000a6bdf94",
+   "why": "our kernel has no external __ZN9IOService16StringFromReturnEiPP8OSStringPFiP15OSMetaClassBase5IORPCE",
+   "names": [
+    "__ZN9IOService16StringFromReturnEiPP8OSStringPFiP15OSMetaClassBase5IORPCE"
+   ],
+   "callers": 1,
+   "kexts": [
+    "iokit.IO80211Family"
+   ]
+  },
+  {
+   "original": "0xfffffe000a6c6cd8",
+   "why": "our kernel has no external __ZN25IODataQueueDispatchSource20DataAvailable_InvokeE5IORPCP15OSMetaClassBasePFvS2_P8OSActionEPK11OSMetaClass",
+   "names": [
+    "__ZN25IODataQueueDispatchSource20DataAvailable_InvokeE5IORPCP15OSMetaClassBasePFvS2_P8OSActionEPK11OSMetaClass"
+   ],
+   "callers": 1,
+   "kexts": [
+    "iokit.IOSkywalkFamily"
+   ]
+  },
+  {
+   "original": "0xfffffe000a8349d0",
+   "why": "our kernel has no external _tb_service_connection_create_with_endpoint",
+   "names": [
+    "_tb_service_connection_create_with_endpoint"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a834aa0",
+   "why": "our kernel has no external _tb_service_connection_activate",
+   "names": [
+    "_tb_service_connection_activate"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a834adc",
+   "why": "our kernel has no external _tb_service_connection_destruct",
+   "names": [
+    "_tb_service_connection_destruct"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a834b38",
+   "why": "our kernel has no external _tb_client_connection_create_with_endpoint",
+   "names": [
+    "_tb_client_connection_create_with_endpoint"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a834b78",
+   "why": "our kernel has no external _tb_client_connection_create_with_endpoint_static",
+   "names": [
+    "_tb_client_connection_create_with_endpoint_static"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a834be4",
+   "why": "our kernel has no external _tb_client_connection_activate",
+   "names": [
+    "_tb_client_connection_activate"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a834c20",
+   "why": "our kernel has no external _tb_client_connection_destruct",
+   "names": [
+    "_tb_client_connection_destruct"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a834c28",
+   "why": "our kernel has no external _tb_connection_send_query",
+   "names": [
+    "_tb_connection_send_query"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a835078",
+   "why": "our kernel has no external _tb_client_connection_message_construct",
+   "names": [
+    "_tb_client_connection_message_construct"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a835094",
+   "why": "our kernel has no external _tb_client_connection_message_destruct",
+   "names": [
+    "_tb_client_connection_message_destruct"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a835470",
+   "why": "our kernel has no external _tb_service_connection_message_configure_reply",
+   "names": [
+    "_tb_service_connection_message_configure_reply"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a835920",
+   "why": "our kernel has no external _tb_transport_message_buffer_wrap_buffer",
+   "names": [
+    "_tb_transport_message_buffer_wrap_buffer"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a835c44",
+   "why": "our kernel has no external _tb_endpoint_create_with_data",
+   "names": [
+    "_tb_endpoint_create_with_data"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AppleFirmwareKit"
+   ]
+  },
+  {
+   "original": "0xfffffe000a835eac",
+   "why": "our kernel has no external _tb_endpoint_set_interface_identifier",
+   "names": [
+    "_tb_endpoint_set_interface_identifier"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a835ee4",
+   "why": "our kernel has no external _tb_owned_buffer_allocate",
+   "names": [
+    "_tb_owned_buffer_allocate"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a835f0c",
+   "why": "our kernel has no external _tb_owned_buffer_deallocate",
+   "names": [
+    "_tb_owned_buffer_deallocate"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a835f74",
+   "why": "our kernel has no external _tb_message_construct",
+   "names": [
+    "_tb_message_construct"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a835fc4",
+   "why": "our kernel has no external _tb_message_complete",
+   "names": [
+    "_tb_message_complete"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a836020",
+   "why": "our kernel has no external _tb_message_destruct",
+   "names": [
+    "_tb_message_destruct"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a83603c",
+   "why": "our kernel has no external _tb_message_configure_received",
+   "names": [
+    "_tb_message_configure_received"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a83609c",
+   "why": "our kernel has no external _tb_message_measure_subrange",
+   "names": [
+    "_tb_message_measure_subrange"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a836108",
+   "why": "our kernel has no external _tb_message_subrange",
+   "names": [
+    "_tb_message_subrange"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a8362c8",
+   "why": "our kernel has no external _tb_message_copy_buffer",
+   "names": [
+    "_tb_message_copy_buffer"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a8377c4",
+   "why": "our kernel has no external _tb_message_precheck_encoding",
+   "names": [
+    "_tb_message_precheck_encoding"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a83785c",
+   "why": "our kernel has no external _tb_message_encode_buf",
+   "names": [
+    "_tb_message_encode_buf"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a837bd8",
+   "why": "our kernel has no external _tb_message_encode_u8",
+   "names": [
+    "_tb_message_encode_u8"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a837c3c",
+   "why": "our kernel has no external _tb_message_raw_encode_u8",
+   "names": [
+    "_tb_message_raw_encode_u8"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a837c64",
+   "why": "our kernel has no external _tb_message_raw_encode_range_u8",
+   "names": [
+    "_tb_message_raw_encode_range_u8"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a837cb8",
+   "why": "our kernel has no external _tb_message_decode_u8",
+   "names": [
+    "_tb_message_decode_u8"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a837d38",
+   "why": "our kernel has no external _tb_message_raw_decode_range_u8",
+   "names": [
+    "_tb_message_raw_decode_range_u8"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a837e04",
+   "why": "our kernel has no external _tb_message_raw_encode_u16",
+   "names": [
+    "_tb_message_raw_encode_u16"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a837e94",
+   "why": "our kernel has no external _tb_message_decode_u16",
+   "names": [
+    "_tb_message_decode_u16"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a837f90",
+   "why": "our kernel has no external _tb_message_encode_u32",
+   "names": [
+    "_tb_message_encode_u32"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a837ff4",
+   "why": "our kernel has no external _tb_message_raw_encode_u32",
+   "names": [
+    "_tb_message_raw_encode_u32"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a838088",
+   "why": "our kernel has no external _tb_message_decode_u32",
+   "names": [
+    "_tb_message_decode_u32"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a8381ec",
+   "why": "our kernel has no external _tb_message_raw_encode_u64",
+   "names": [
+    "_tb_message_raw_encode_u64"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  },
+  {
+   "original": "0xfffffe000a838280",
+   "why": "our kernel has no external _tb_message_decode_u64",
+   "names": [
+    "_tb_message_decode_u64"
+   ],
+   "callers": 1,
+   "kexts": [
+    "driver.AFKHIDTBDevice"
+   ]
+  }
+ ],
+ "data": [
+  {
+   "original": "0xfffffe0007932164",
+   "why": "Apple's kernel has no symbol at this address",
+   "names": [],
+   "callers": 1,
+   "kexts": [
+    "driver.FairPlayIOKit"
+   ]
+  },
+  {
+   "original": "0xfffffe00079bc964",
+   "why": "Apple's kernel has no symbol at this address",
+   "names": [],
+   "callers": 1,
+   "kexts": [
+    "driver.FairPlayIOKit"
+   ]
+  },
+  {
+   "original": "0xfffffe000ab80814",
+   "why": "Apple's kernel has no symbol at this address",
+   "names": [],
+   "callers": 1,
+   "kexts": [
+    "filesystems.nfs"
+   ]
+  },
+  {
+   "original": "0xfffffe000ab80818",
+   "why": "Apple's kernel has no symbol at this address",
+   "names": [],
+   "callers": 1,
+   "kexts": [
+    "filesystems.nfs"
+   ]
+  },
+  {
+   "original": "0xfffffe000ab8081c",
+   "why": "Apple's kernel has no symbol at this address",
+   "names": [],
+   "callers": 1,
+   "kexts": [
+    "filesystems.nfs"
+   ]
+  },
+  {
+   "original": "0xfffffe000ab80820",
+   "why": "Apple's kernel has no symbol at this address",
+   "names": [],
+   "callers": 2,
+   "kexts": [
+    "filesystems.nfs"
+   ]
+  },
+  {
+   "original": "0xfffffe000ab80824",
+   "why": "Apple's kernel has no symbol at this address",
+   "names": [],
+   "callers": 1,
+   "kexts": [
+    "filesystems.nfs"
+   ]
+  },
+  {
+   "original": "0xfffffe000ab80828",
+   "why": "Apple's kernel has no symbol at this address",
+   "names": [],
+   "callers": 1,
+   "kexts": [
+    "filesystems.nfs"
+   ]
+  }
+ ]
+}
