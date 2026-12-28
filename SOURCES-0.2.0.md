@@ -11,7 +11,7 @@ build machine were replaced in a few build records. The notices of all parts are
 | macOS's kernel | `hostedmac-kernel-kit-26B131-vm16k-sound-exectext-stamp.tar.gz` | `0.2.0/kernel-macos` (ec9cfe3287) |
 | the kernel of iOS 16 and iOS 7 | `hosted16-kernel-kit-20H392-vm16k-exectext.tar.gz` | `0.2.0/kernel-ios16` (3c3657e702) |
 | watchOS's kernel | `hostedwatch-kernel-kit-24S118-vm16k-exectext.tar.gz` | `0.2.0/kernel-watchos` (3685f8000f) |
-| the iPhone Duo's kernel | `hostedduo-kernel-kit-24C69-TESTONLY.tar.gz` | `0.2.0/kernel-duo` (4290e5d869) |
+| the iPhone Duo's kernel | `hostedduo-kernel-kit-24C69.tar.gz` | `0.2.0/kernel-duo` (4290e5d869) |
 | visionOS's kernel | `hostedvision-kernel-kit-24N120.tar.gz` | `0.2.0/kernel-visionos` (24469a63cd) |
 | iOS 27's Metal plug-in | `hosted27-gpu-addon-24A446-previews.bin` | recipe `0.2.0/metal-ios27` (8395e5a7c8); metal2vulkan `0.2.0/ios27-macos` (d3a4b927); reims-vgpu `asoft/g1-bundle-020` (e9bf3880) |
 | iOS 27's App Store service, sapd | the same | `sapd/` here, with Unicorn 2.1.4 |
