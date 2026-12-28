@@ -98,6 +98,9 @@ void br_cpu_plan_cap(br_cpu_plan *plan, const br_cpu_plan *base, const br_cpu_to
 // of that kind can have a CPU of the mask to itself; otherwise (more vCPUs than CPUs, as at a thermal step) the whole
 // mask, so that Linux spreads them. 0 for a vCPU the plan does not have.
 uint64_t br_cpu_pin_mask(const br_cpu_plan *plan, const br_cpu_plan *base, unsigned vcpu);
+// cpu-pin=2, a session without a plan: vCPU i on host CPU i while `allowed` (the CPUs Linux lets this process use, bit i =
+// CPU i) has all of the first ncpu; otherwise every vCPU on all of `allowed`. Returns whether they are pinned.
+bool br_cpu_plan_even(br_cpu_plan *plan, unsigned ncpu, uint64_t allowed);
 
 // The virtual cpufreq device DroidVMCpufreq.c drives (Linux's virtual-cpufreq register layout): one
 // 4 KiB window per vCPU. xnuhost registers [base, base + nvcpu * 0x1000) and forwards accesses here.

@@ -293,6 +293,16 @@ uint64_t br_cpu_pin_mask(const br_cpu_plan *plan, const br_cpu_plan *base, unsig
   return mask;
 }
 
+bool br_cpu_plan_even(br_cpu_plan *plan, unsigned ncpu, uint64_t allowed)
+{
+  if (ncpu > BR_MAX_VCPUS) ncpu = BR_MAX_VCPUS;
+  const uint64_t first = ncpu >= 64 ? ~0ull : (1ull << ncpu) - 1;
+  const bool pinned = (first & ~allowed) == 0;
+  plan->nvcpu = ncpu;
+  for (unsigned i = 0; i < ncpu; i++) __atomic_store_n(&plan->v[i].affinity, pinned ? 1ull << i : allowed, __ATOMIC_RELEASE);
+  return pinned;
+}
+
 int br_cpu_place(int tid, const br_cpu_plan *plan, unsigned index)
 {
   if (index >= plan->nvcpu) return -EINVAL;

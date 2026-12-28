@@ -227,6 +227,21 @@ static void test_s25(void)
   CHECK(br_cpu_pin_mask(&plan, &base, 6) == 0x40 && br_cpu_pin_mask(&plan, &base, 7) == 0x80);
 }
 
+// cpu-pin=2 without a plan: one CPU each only while Android allows all of them. The S25 in the "foreground" cpuset (cpu0-5,
+// 2026-12-28): the vCPUs 6 and 7 could not go on their CPUs and stayed on vCPU 0's; macOS's first frame took 174 s for 22.
+static void test_even(void)
+{
+  br_cpu_plan plan;
+  memset(&plan, 0, sizeof plan);
+  CHECK(br_cpu_plan_even(&plan, 8, 0xff) && plan.nvcpu == 8);
+  for (unsigned i = 0; i < 8; i++) CHECK(plan.v[i].affinity == 1ull << i);
+  CHECK(!br_cpu_plan_even(&plan, 8, 0x3f));
+  for (unsigned i = 0; i < 8; i++) CHECK(plan.v[i].affinity == 0x3f);
+  CHECK(!br_cpu_plan_even(&plan, 8, 0xfe) && plan.v[0].affinity == 0xfe);
+  CHECK(br_cpu_plan_even(&plan, 4, 0x3f) && plan.v[3].affinity == 0x08);
+  CHECK(br_cpu_plan_even(&plan, 8, ~0ull) && plan.v[7].affinity == 0x80);
+}
+
 // The ceiling: a percentage of the fastest CPU of the mask's capacity.
 static void test_util(void)
 {
@@ -1385,7 +1400,7 @@ int main(void)
   test_rules();
   test_on_power();
   test_masks();
-  test_s25();
+  test_s25();  test_even();
   test_util();
   test_steps();
   test_sysfs();

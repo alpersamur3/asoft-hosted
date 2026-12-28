@@ -405,6 +405,26 @@ static void thermal_step(void *ctx, const br_thermal_state *state)
   LOGI("thermal: step %u (%s): P vCPUs on host CPUs 0x%llx%s%s", state->cap, br_thermal_level_name(state->level), (unsigned long long)p,
        state->cap ? "" : " (all of their kind)", util);
 }
+// cpu-pin=2: Android moves the app between cpusets (top-app: all CPUs, foreground: cpu0-5 on the S25), and an affinity outside
+// the cpuset is refused: the thread keeps the one it inherited, another vCPU's CPU. This thread's own affinity is never set, so
+// what it reads is the cpuset. From boot() once and then from the main loop, always on the main thread.
+static bool pin_even;
+static void pin_even_tick(void)
+{
+  static uint64_t known;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (!pin_even || sched_getaffinity(0, sizeof set, &set)) return;
+  uint64_t allowed = 0;
+  for (unsigned i = 0; i < 64 && i < CPU_SETSIZE; i++) if (CPU_ISSET(i, &set)) allowed |= 1ull << i;
+  if (!allowed || allowed == known) return;
+  known = allowed;
+  const bool pinned = br_cpu_plan_even(&cpu_plan, config.ncpu, allowed);
+  __atomic_fetch_add(&xh_cpu_place_epoch, 1, __ATOMIC_ACQ_REL);
+  if (xh_cpu_place) for (unsigned i = 0; i < cpu_plan.nvcpu; i++) { int tid = vcpu_tid(i); if (tid > 0) place(tid, i); }
+  LOGI("cpu: cpu-pin=2: host CPUs 0x%llx allowed: %s", (unsigned long long)allowed,
+       pinned ? "vCPU i and the iOS thread it runs on host CPU i" : "fewer than the vCPUs need, each vCPU on any of them");
+}
 static uint64_t cpufreq_read(void *opaque, uint64_t offset, unsigned size) { return br_cpufreq_read(opaque, offset, size); }
 static void cpufreq_write(void *opaque, uint64_t offset, unsigned size, uint64_t value) { br_cpufreq_write(opaque, offset, size, value); }
 
@@ -704,11 +724,10 @@ static int boot(void)
   }
   if (!cpu_planned && config.cpu_pin == 2) {
     // A bench run (make bench-arm64): vCPU i and the iOS thread it runs on host CPU i, as cpu-pin does on the phone.
-    cpu_plan.nvcpu = config.ncpu;
-    for (unsigned i = 0; i < config.ncpu; i++) cpu_plan.v[i].affinity = cpu_plan_base.v[i].affinity = 1ull << (i % 64), cpu_plan_base.v[i].type = 'P';
-    config.cpu_pin = 0;                       // the masks are single CPUs already
+    config.cpu_pin = 0;                       // the masks are made whole by pin_even_tick
+    pin_even = true;
+    pin_even_tick();
     xh_cpu_place = place;
-    LOGI("cpu: cpu-pin=2: vCPU i and the iOS thread it runs on host CPU i");
   }
   if (bridge_block) {
 
@@ -1472,6 +1491,7 @@ int main(int argc, char **argv)
       snprintf(why, sizeof why, "signal %d", signo);
       xh_stop(XH_HALT_OFF, 0, why);
     }
+    pin_even_tick();                        // cpu-pin=2: Android gave the app other CPUs
     xh_perf_tick();                         // "perf:" lines every perf-log seconds
     xh_lock_wait_tick(config.lock_wait_ab);
     xh_kstack_tick();                       // "kstack:" every 60 seconds: the least room a kernel stack had at a divert
