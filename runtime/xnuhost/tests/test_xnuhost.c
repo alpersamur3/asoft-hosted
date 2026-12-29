@@ -2586,6 +2586,7 @@ static void test_queue_join(void)
 static bool test_depac_load(uint64_t addr, unsigned size, uint64_t *v, void *ctx) { (void)ctx; (void)size; *v = *(uint64_t *)(uintptr_t)addr; return true; }
 static void test_depac(void)
 {
+  CHECK(xh_plain_arm64_userland(XH_IOS16_BUILD) && xh_plain_arm64_userland(XH_IOS7_BUILD) && !xh_plain_arm64_userland("24B119") && !xh_plain_arm64_userland("24S118") && !xh_plain_arm64_userland("") && !xh_plain_arm64_userland(NULL));
   uint32_t text[10] = { 0xd503233f /* paciasp */, 0xdac10020 /* pacia x0, x1 */, 0xd73f0820 /* blraa x1, x0 */, 0xd65f0bff /* retaa */, 0xf8201441 /* ldraa x1, [x2, #8] */,
                         0xf8bfc020 /* ldapr x0, [x1] */, 0xf87ffc41 /* ldraa x1, [x2, #-8]! (pre-index range: ldr) */, 0xf8600c41 /* ldraa x1, [x2, #-4096]!: no plain word */,
                         0xd53bd060 /* mrs x0, TPIDRRO_EL0 */, 0xdac143e5 /* xpaci x5 */ };
@@ -5015,6 +5016,9 @@ static void test_ios16_kernel(void)
   CHECK(xh_ios16_kernel("20H392", image, sizeof image) == 1 && image[101] == 0xd2800000u && image[122] == 0x14000056u);
   image[101] = want[101]; image[122] = want[122];
   CHECK(!memcmp(image, want, sizeof image));                          // nothing else moved
+  image[101] = 0xd63f0100u;                                           // the call in a kernel depac has made plain
+  CHECK(xh_ios16_kernel("20H392", image, sizeof image) == 1 && image[101] == 0xd2800000u && image[122] == 0x14000056u);
+  image[101] = want[101]; image[122] = want[122];
   CHECK(xh_ios16_kernel("20H392", image, 208 * 4) == -1 && xh_ios16_kernel("20H392", image, 8) == -1 && !memcmp(image, want, sizeof image));    // cut off
   image[208] = 0; memcpy(want, image, sizeof image);                  // the way behind is another
   CHECK(xh_ios16_kernel("20H392", image, sizeof image) == -1 && !memcmp(image, want, sizeof image));

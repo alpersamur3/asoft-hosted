@@ -333,6 +333,7 @@ extern const uint8_t xh_ios16_product_id[20];        // /product product-id of t
 bool xh_ios16_build(const char *build);              // true for XH_IOS16_BUILD only
 #define XH_IOS7_BUILD "11D257"                       // iOS 7.1.2, iPhone6,1 (iPhone 5s, N51AP), its userland patched for this kernel (tools/ios7 of the app)
 bool xh_ios7_build(const char *build);
+bool xh_plain_arm64_userland(const char *build);     // the programs of this build are arm64, not arm64e: a CPU without PAC runs them as they are
 int xh_ios7_boot_args(const char *build, char *args, size_t size);   // the kernel's switches for iOS 7: how many were added, -1 no room
 int xh_ios7_kernel(const char *build, void *image, size_t size);   // the kernel image before it is placed: 1 changed, 0 another build, -1 the place was not found once
 int xh_ios16_kernel(const char *build, void *image, size_t size);  // the same for iOS 16: the sandbox's verdicts

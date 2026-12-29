@@ -1236,6 +1236,7 @@ unsigned xh_timebase_fixups(const char *build, xh_timebase scale, char *list, un
 // re-derived for 20H392: every text fixup below was read in 20H392's own binaries (kernel/IOS16.md of asoft-hosted has the evidence).
 bool xh_ios16_build(const char *build) { return build && !strcmp(build, XH_IOS16_BUILD); }
 bool xh_ios7_build(const char *build) { return build && !strcmp(build, XH_IOS7_BUILD); }
+bool xh_plain_arm64_userland(const char *build) { return xh_ios16_build(build) || xh_ios7_build(build); }
 
 // iOS 27's Sandbox, at exec (its cred_label_update_execve hook, 24A446: 0xfffffe000a8f13ac): a program of the static trust cache that names no
 // profile gets the built-in one called like its file ("protobox"): iOS 7's SpringBoard, locationd, passd... get the rules written for
@@ -1266,9 +1267,10 @@ static uint32_t *ios7_driver_grant(uint32_t *w, size_t n, size_t i)
 // Library/Calendar and Library/SMS is EPERM for SpringBoard (EventKit then finds no place for its database and aborts it), assetsd may not write
 // its own database. sb_evaluate takes the platform's verdict with one call and the process's with another after it: for an iOS 7 set the first answers
 // "allowed" (0). The profile stays loaded: the evaluator panics on an empty one.
+// The call is blraa x8, x24, or blr x8 in the kernel depac has made plain (a CPU without PAC).
 static uint32_t *ios7_platform_profile(uint32_t *w, size_t n, size_t i)
 {
-  if (i + 6 > n || w[i] != 0xaa1603e0u || w[i + 1] != 0xd73f0918u || w[i + 2] != 0xaa0003e1u || w[i + 3] != 0xd2c28028u || w[i + 4] != 0x8a080008u || w[i + 5] != 0xd2c08009u) return NULL;
+  if (i + 6 > n || w[i] != 0xaa1603e0u || (w[i + 1] != 0xd73f0918u && w[i + 1] != 0xd63f0100u) || w[i + 2] != 0xaa0003e1u || w[i + 3] != 0xd2c28028u || w[i + 4] != 0x8a080008u || w[i + 5] != 0xd2c08009u) return NULL;
   return w + i + 1;
 }
 

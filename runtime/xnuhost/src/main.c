@@ -1010,6 +1010,8 @@ static int boot(void)
     } else if (given) {
       LOGE("depac map %s: cannot read it: %s", path, strerror(errno));
       return -1;
+    } else if (have_image_set && xh_plain_arm64_userland(image_set.build)) {
+      LOGI("depac: no code map, and build %s needs none", image_set.build);
     } else {
       LOGE("depac: no code map (%s): the text fixup changes every word of a page that looks like a pointer-authentication instruction, data in executable segments included (tools/depac/pacscan --codemap makes one)", path);
     }
@@ -1209,7 +1211,10 @@ static int boot(void)
 
   g_info.ncpu = config.ncpu;
   xh_setway_skip = config.setway_skip != 0;
-  xh_text_fixup_depac = xh_depac;
+  // iOS 16's and iOS 7's programs are plain arm64: no instruction of theirs needs PAC (a compiler's paciasp is a hint, a NOP on such a CPU), and no
+  // code map is made for them. Only the kernel (arm64e) is made plain: a page of theirs keeps every word, so none of its data can be taken for code.
+  xh_text_fixup_depac = xh_depac && !(have_image_set && xh_plain_arm64_userland(image_set.build));
+  if (xh_depac && !xh_text_fixup_depac) LOGI("depac: the programs of build %s are plain arm64: only the kernel is made plain, no code map is needed", image_set.build);
   xh_text_fixup_x1 = xh_x1;
   LOGI("cpu: a trapped dc set/way %s (setway-skip=%d)", xh_setway_skip ? "ends the loop of its level at once" : "is one trap per line", xh_setway_skip ? 1 : 0);
   g_info.ram_phys = phys; g_info.ram_virt = (uint64_t)(uintptr_t)g_mem.host; g_info.ram_size = window;
