@@ -5002,6 +5002,26 @@ static void test_ios7(void)
   CHECK(xh_ios7_kernel("11D257", image, sizeof image) == -1 && !memcmp(image, want, sizeof image) && xh_ios7_kernel("11D257", image, 8) == -1);
 }
 
+static void test_ios16_kernel(void)
+{
+  static uint32_t image[400], want[400];
+  const uint32_t platform[] = { 0xaa1603e0u, 0xd73f0918u, 0xaa0003e1u, 0xd2c28028u, 0x8a080008u, 0xd2c08009u };
+  for (unsigned i = 0; i < 400; i++) image[i] = 0xd503201fu;
+  memcpy(image + 100, platform, sizeof platform);
+  image[121] = 0x35000ba8u; image[122] = 0xb4000ad5u; image[208] = 0xf9400fe8u;
+  memcpy(want, image, sizeof image);
+  CHECK(xh_ios16_kernel("11D257", image, sizeof image) == 0 && xh_ios16_kernel("24A446", image, sizeof image) == 0 && xh_ios16_kernel(NULL, image, sizeof image) == 0 &&
+        !memcmp(image, want, sizeof image));
+  CHECK(xh_ios16_kernel("20H392", image, sizeof image) == 1 && image[101] == 0xd2800000u && image[122] == 0x14000056u);
+  image[101] = want[101]; image[122] = want[122];
+  CHECK(!memcmp(image, want, sizeof image));                          // nothing else moved
+  CHECK(xh_ios16_kernel("20H392", image, 208 * 4) == -1 && xh_ios16_kernel("20H392", image, 8) == -1 && !memcmp(image, want, sizeof image));    // cut off
+  image[208] = 0; memcpy(want, image, sizeof image);                  // the way behind is another
+  CHECK(xh_ios16_kernel("20H392", image, sizeof image) == -1 && !memcmp(image, want, sizeof image));
+  image[208] = 0xf9400fe8u; memcpy(image + 300, platform, sizeof platform); memcpy(want, image, sizeof image);     // twice
+  CHECK(xh_ios16_kernel("20H392", image, sizeof image) == -1 && !memcmp(image, want, sizeof image));
+}
+
 static void test_ios16(void)
 {
   // the breakpoint message: not read at all unless boot() said an iOS 16 build; then only text with a known prefix
@@ -5209,7 +5229,7 @@ int main(void)
   xh_virtio_translate = xh_ram;
   test_insn();
   test_ios7();
-  test_ios16();
+  test_ios16_kernel(); test_ios16();
   test_mmio();
   test_gic();
   test_gic_lines();

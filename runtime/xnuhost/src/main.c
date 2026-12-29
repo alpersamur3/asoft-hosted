@@ -1189,6 +1189,10 @@ static int boot(void)
   case 1: LOGI("ios7: the kernel's sandbox profiles by file name are off (they are iOS 27's); drivers open as config.c xh_ios7_kernel says"); break;
   case -1: LOGE("ios7: the kernel is not the one the iOS 7 changes were made for: none made, SpringBoard and the display will not start"); break;
   }
+  switch (xh_ios16_kernel(have_image_set ? image_set.build : NULL, image, image_size)) {
+  case 1: LOGI("ios16: iOS 27's sandbox profiles do not judge iOS 16's programs"); break;
+  case -1: LOGE("ios16: the kernel's sandbox is not the one the iOS 16 change was made for: not made, Safari's pages will stay white"); break;
+  }
   br_port_report();                                  // the keys of the port file the bridges and the renderer took (nothing when there is none)
   xl_boot_request request = {
     .image = { image, image_size }, .kernel = &kernel, .ram = g_mem.host, .window = window, .phys_base = phys,

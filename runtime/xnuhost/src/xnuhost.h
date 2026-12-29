@@ -335,6 +335,7 @@ bool xh_ios16_build(const char *build);              // true for XH_IOS16_BUILD 
 bool xh_ios7_build(const char *build);
 int xh_ios7_boot_args(const char *build, char *args, size_t size);   // the kernel's switches for iOS 7: how many were added, -1 no room
 int xh_ios7_kernel(const char *build, void *image, size_t size);   // the kernel image before it is placed: 1 changed, 0 another build, -1 the place was not found once
+int xh_ios16_kernel(const char *build, void *image, size_t size);  // the same for iOS 16: the sandbox's verdicts
 bool xh_ios16_serial_ok(const char *serial);
 // Adds the boot arguments an iOS 16 userland needs (kernel 0140-0150) that `args` does not name already; `added` gets the names,
 // space-separated. -1: no room in `size` bytes, `args` unchanged. `skipped` counts the idle jobs that do not fit the kernel's list.

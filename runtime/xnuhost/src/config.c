@@ -1318,6 +1318,31 @@ int xh_ios7_kernel(const char *build, void *image, size_t size)
   return 1;
 }
 
+// iOS 16 on the same Sandbox: its programs name their profiles (seatbelt-profiles) and get iOS 27's of the same names, which do not know them: Safari may
+// not write its own container (cookies, caches, tmp), WebContent may not set its threads' exception ports (it ends itself) nor ask mobilegestalt,
+// the render server and the notification centre (the page stays white), Calendar and the Spotlight extensions may not read their own containers (S25,
+// 2026-12-29, iOS's log). Every program of the set is Apple's. sb_evaluate's two verdicts for an iOS 16 set: the platform's is "allowed", as for iOS 7,
+// and every process goes the way of one without a profile (cbz x21 behind it becomes b). The labels stay: the containers' paths are read from them.
+// 1 changed, 0 another build, -1 the place was not found once: nothing is changed.
+int xh_ios16_kernel(const char *build, void *image, size_t size)
+{
+  enum { OWN = 21, SKIP = 0x56 };       // from the platform's call to the test of the process's own profile; from there to the way behind both
+  if (!xh_ios16_build(build)) return 0;
+  uint32_t *w = image, *platform = NULL;
+  size_t n = size / 4;
+  for (size_t i = 0; i < n; i++) {
+    uint32_t *c = ios7_platform_profile(w, n, i);
+    if (c && platform) return -1;
+    if (c) platform = c;
+  }
+  if (!platform || (size_t)(platform - w) + OWN + SKIP + 1 > n) return -1;
+  // cbnz w8, denied ; cbz x21, behind ; ... behind: ldr x8, [sp, #0x18]
+  if (platform[OWN - 1] != 0x35000ba8u || platform[OWN] != 0xb4000ad5u || platform[OWN + SKIP] != 0xf9400fe8u) return -1;
+  *platform = 0xd2800000u;              // mov x0, #0
+  platform[OWN] = 0x14000000u | SKIP;   // b behind
+  return 1;
+}
+
 // /product product-id of D22AP (DeviceTree.d22ap of the 20H392 restore file; the same 20 bytes are entry 36 of 20H392's libMobileGestalt
 // table of products, which finds the product by it: without it MGGetProductType is -1, there is no model name and bluetoothd's chip
 // factory dies on a null chip).
