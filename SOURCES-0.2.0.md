@@ -7,6 +7,7 @@ build machine were replaced in a few build records. The notices of all parts are
 | what | in | source |
 |---|---|---|
 | the engine (`libxnuhost.so`) and its helpers | the APK | `0.2.0/engine` (81666134da) |
+| the engine of 0.2.1, everything else as in 0.2.0 | the APK of 0.2.1 | `0.2.1/engine` (17c25ec) |
 | iOS 27's kernel, with reims-vgpu's kernel driver | `hosted27-kernel-kit-24A446-exectext-stamp.tar.gz` | `0.2.0/kernel-ios27` (9cabaaa8c5) |
 | macOS's kernel | `hostedmac-kernel-kit-26B131-vm16k-sound-exectext-stamp.tar.gz` | `0.2.0/kernel-macos` (ec9cfe3287) |
 | the kernel of iOS 16 and iOS 7 | `hosted16-kernel-kit-20H392-vm16k-exectext.tar.gz` | `0.2.0/kernel-ios16` (3c3657e702) |
