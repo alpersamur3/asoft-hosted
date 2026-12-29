@@ -1339,6 +1339,21 @@ bool xh_ios16_serial_ok(const char *serial)
 // The longest boot-args line that kern.bootargs hands over to a reader with a 608-byte buffer (watchdogd), NUL included.
 #define XH_BOOTARGS_SYSCTL_MAX 607
 
+// Takes the word oneios-disable-jobs=... out of an iOS 16 line; false: there is none. The list main() puts there for a guest without a modem
+// (129 characters) names launchd jobs of iOS 27.
+static bool ios16_drop_jobs(char *work)
+{
+  for (char *v = work; (v = strstr(v, "oneios-disable-jobs=")); v++) {
+    if (v != work && v[-1] != ' ') continue;
+    char *e = v + strcspn(v, " ");
+    if (*e) e++;
+    memmove(v, e, strlen(e) + 1);
+    if (v > work && !*v && v[-1] == ' ') v[-1] = 0;
+    return true;
+  }
+  return false;
+}
+
 static size_t list_value_length(const char *args, const char *key)
 {
   size_t k = strlen(key);
@@ -1418,7 +1433,9 @@ static int ios16_boot_args(const char *build, char *args, size_t size, char *add
     name[len] = 0;
     if (has_switch(work, name)) continue;
     size_t w = strlen(word);
-    if (strlen(work) + 1 + w >= size) return -1;
+    // The list goes as soon as a word needs its room, not after the last one: with asoft-display-ready=1 and asoft-vm-16k=1 in the line the
+    // S25's start ended here (2026-12-29, exit 2) before the list was looked at below.
+    if (strlen(work) + 1 + w >= size && (!ios16_drop_jobs(work) || strlen(work) + 1 + w >= size)) return -1;
     if (*work) strcat(work, " ");
     strcat(work, word);
     if (strlen(names) + len + 2 < sizeof names) { if (*names) strcat(names, " "); strcat(names, name); }
@@ -1442,7 +1459,11 @@ static int ios16_boot_args(const char *build, char *args, size_t size, char *add
   if (!has_switch(work, "launchd_disable_all_timeouts")) {
     static const char word[] = "launchd_disable_all_timeouts=1";
     size_t have = strlen(work);
-    if (have + 1 + sizeof word - 1 >= size) return -1;
+    if (have + 1 + sizeof word - 1 >= size) {
+      if (!ios16_drop_jobs(work)) return -1;
+      have = strlen(work);
+      if (have + 1 + sizeof word - 1 >= size) return -1;
+    }
     memmove(work + sizeof word, work, have + 1);
     memcpy(work, word, sizeof word - 1);
     work[sizeof word - 1] = have ? ' ' : 0;

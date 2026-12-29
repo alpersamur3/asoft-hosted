@@ -5136,6 +5136,28 @@ static void test_ios16(void)
       CHECK(xh_baseband_boot_args(s25.boot_args, sizeof s25.boot_args, false) == 0 && xh_ios16_apply("20H392", &s25, &nfix, added, sizeof added, &skipped) == 0 &&
             strstr(s25.boot_args, " hidq_force_usage_pair=0xd0004") && strlen(s25.boot_args) + 32 < sizeof s25.boot_args);   // 64 before launchd_disable_all_timeouts=1 came in (31 characters, first in the line); the vsync words are shorter than that
     }
+    // 0.2.0's line on the S25 (2026-12-29): the set's xnuhost.conf (asoft-display-ready=1), the app's words with asoft-vm-16k=1, and what main()
+    // adds before and after (the display's, the baseband's, asoft-cache-file=2, the vsync lock's page). It ended with exit 2. The longest zone too.
+    {
+      static const char *const zones[] = { "Europe/Istanbul", "America/Argentina/ComodRivadavia" };
+      for (unsigned i = 0; i < 2; i++) {
+        static xh_config s25;
+        xh_config_defaults(&s25);
+        snprintf(s25.boot_args, sizeof s25.boot_args, "debug=0x14e serial=3 -v kt_fixed_zones=120 -no_slto_panic ml-timeout-lock-panic-scale=40 tlto_us=0 armcpu-self-ipi=1 "
+            "armcpu-spi-ipi=1 use_contiguous_hint=0 interrupt-masked-debug-mode=0 sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000 asoft-display-ready=1 "
+            "asoft-timezone=%s asoft-exec-log=1 asoft-exit-log=1 asoft-display-ppi=458 asoft-vm-16k=1", zones[i]);
+        s25.ios16_metal = 1;
+        CHECK(xh_display_boot_args(s25.boot_args, sizeof s25.boot_args, 3, 60) == 0 && xh_baseband_boot_args(s25.boot_args, sizeof s25.boot_args, false) == 0);
+        const size_t before = strlen(s25.boot_args);
+        const int got = xh_ios16_apply("20H392", &s25, &nfix, added, sizeof added, &skipped);
+        printf("ios16 line, zone %s: %zu before, result %d, %zu after\n", zones[i], before, got, strlen(s25.boot_args));
+        CHECK(got == 0);
+        CHECK(!strncmp(s25.boot_args, "launchd_disable_all_timeouts=1 debug=", 37) && !strstr(s25.boot_args, "  ") && !strstr(s25.boot_args, "com.apple.imagent"));
+        CHECK(strstr(s25.boot_args, " asoft-vm-16k=1 ") && strstr(s25.boot_args, " asoft-display-ready=1 ") && strstr(s25.boot_args, " allow_legacy_mach_msg=1") &&
+              strstr(s25.boot_args, " asoft-memlimit=backboardd:900,*:96") && strstr(s25.boot_args, " owner-hide-vmm=locationd,WirelessRadioManagerd"));
+        CHECK(strlen(s25.boot_args) + 20 + 32 < sizeof s25.boot_args);
+      }
+    }
     // another build: the flag changes nothing
     static xh_config other;
     xh_config_defaults(&other);
