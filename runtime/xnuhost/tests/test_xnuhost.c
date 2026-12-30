@@ -2999,6 +2999,16 @@ static void test_depac_no_pac_left(void)
   n = xh_text_fixup(page, sizeof page);
   xh_text_fixup_depac = false;
   CHECK(n == 0 && page[700] == 0xd503233f && page[701] == 0xd65f0fff && xh_text_fixup_headers == before + 1);
+  // but its thread register reads are fixed as anywhere, in the whole of a 16 KiB page: logd reads TPIDRRO_EL0 at 0x3a9c (issue 1490)
+  {
+    static uint32_t big[4096];
+    memset(big, 0, sizeof big);
+    big[0] = 0xfeedfacf; big[1] = 0x0100000c; big[700] = 0xd503233f; big[3751] = 0xd53bd068; big[3752] = 0xd65f0fff;
+    xh_text_fixup_depac = true;
+    CHECK(xh_text_fixup(big, sizeof big) == 1 && big[3751] == 0xd53bd048 && big[700] == 0xd503233f && big[3752] == 0xd65f0fff);
+    xh_text_fixup_depac = false;
+    before++;
+  }
   page[0] = 0xfeedfacf; page[6] = 0x80000000;                      // a header inside the dyld shared cache: MH_DYLIB_IN_CACHE, no exec hashes it
   xh_text_fixup_depac = true;
   n = xh_text_fixup(page, sizeof page);
@@ -3025,7 +3035,11 @@ static void test_depac_no_pac_left(void)
     CHECK(xh_text_fixup(page, 4096) == 2 && page[10] == 0xd503201f);              // keys not off: fixed whole
     page[10] = 0xd503233f; page[11] = 0xd65f0fff;
     xh_text_fixup_keep_headers = true;
-    CHECK(xh_text_fixup(page, 4096) == 0 && page[10] == 0xd503233f);              // host without PAC or keys off: left alone
+    CHECK(xh_text_fixup(page, 4096) == 0 && page[10] == 0xd503233f);              // host without PAC or keys off: PAC words left alone
+    page[12] = 0xd53bd068;
+    ze.key = xh_codemap_hash(page, 4096); memcpy(zmap + sizeof zh, &ze, sizeof ze);
+    CHECK(xh_codemap_load(zmap, sizeof zmap, &zerr) == 0);
+    CHECK(xh_text_fixup(page, 4096) == 1 && page[12] == 0xd53bd048 && page[10] == 0xd503233f);   // the thread register is not
     xh_text_fixup_keep_headers = false;
     xh_text_fixup_depac = false;
   }

@@ -94,11 +94,11 @@ bool xh_text_fixup_x1;        // main.c: x1=on: the arm64e.x1 instructions with 
 // text_fixup of a page: the words the code map (depac_map.c) calls code, or every word when the map does not know the page. What the
 // map does not call code (a constant table, a jump table, a string, the Mach-O header) is data and stays as it is, even where a word of
 // it looks like an instruction this function changes.
-static uint32_t text_fixup_words(uint32_t *text, uint64_t first, uint64_t end, bool x1)
+static uint32_t text_fixup_words(uint32_t *text, uint64_t first, uint64_t end, bool depac, bool x1)
 {
   uint32_t count = 0;
   for (uint64_t i = first; i < end; i++) {
-    uint32_t fixed = xh_textfix_word(text[i], xh_text_fixup_svc, xh_text_fixup_depac, x1);
+    uint32_t fixed = xh_textfix_word(text[i], xh_text_fixup_svc, depac, x1);
     if (fixed != text[i]) { text[i] = fixed; count++; }
   }
   return count;
@@ -107,8 +107,11 @@ static uint32_t text_fixup_words(uint32_t *text, uint64_t first, uint64_t end, b
 // The first page of a Mach-O file (its header, then the first instructions) is validated again at every exec by a path that hashes the page
 // as it is in memory, not as hosted_text_original() gives it back (found 2026-12-13: "CODE SIGNING: mount[11]: invalid initial page at
 // offset 0", posix_spawn 85, the second time /sbin/mount was run, once a paciasp in that page was a nop). A page that starts with a
-// Mach-O magic is left as it is: its few PAC words run as they are (a CPU without PAC: the SIGILL emulator does them, one trap each; a
+// Mach-O magic keeps its PAC words: they run as they are (a CPU without PAC: the SIGILL emulator does them, one trap each; a
 // CPU with PAC and depac forced: they sign and authenticate together, which they only fail to do for a function that straddles the page end).
+// Everything else of such a page is fixed as on a phone with PAC: a read of TPIDRRO_EL0 left there gives 0 on Linux and does not trap. It was left
+// too until 2026-12-30, unseen while a page was 4 KiB; with asoft-vm-16k=1 the page is a program's first 16 KiB, and logd's code there wrote
+// to 0 + 0x3d0: iOS 27 ended on every phone without PAC ("logd exited", app issues 1490, 1498, 1502).
 // x1 without depac: in the same pages (a Mach-O header page, a listed page with no code range) the x1 words are left to the SIGILL
 // emulator, which signs and checks with the thread's keys as the rewrite would have; svc and TPIDR are fixed there as always.
 uint64_t xh_text_fixup_headers;     // pages left alone for that reason (main.c logs the count)
@@ -121,7 +124,7 @@ static uint32_t text_fixup_page(uint32_t *text, uint64_t size, bool *x1_code)
   const bool header = size >= 28 && (text[0] == 0xfeedfacfu || text[0] == 0xfeedfaceu) && !(text[6] & 0x80000000u);
   if (header && xh_text_fixup_depac && xh_text_fixup_keep_headers) {
     __atomic_fetch_add(&xh_text_fixup_headers, 1, __ATOMIC_RELAXED);
-    return 0;
+    return text_fixup_words(text, 0, size / 4, false, false);
   }
   const uint16_t *ranges;
   uint32_t nranges;
@@ -130,11 +133,12 @@ static uint32_t text_fixup_page(uint32_t *text, uint64_t size, bool *x1_code)
   const bool x1 = xh_text_fixup_x1 && (xh_text_fixup_depac || !(header || (listed && nranges == 0)));
   *x1_code = x1;
   if (listed && (nranges > 0 || xh_text_fixup_keep_headers)) {
+    if (nranges == 0) return text_fixup_words(text, 0, size / 4, false, false);
     uint32_t count = 0;
-    for (uint32_t r = 0; r < nranges; r++) count += text_fixup_words(text, ranges[2 * r], ranges[2 * r + 1], x1);
+    for (uint32_t r = 0; r < nranges; r++) count += text_fixup_words(text, ranges[2 * r], ranges[2 * r + 1], xh_text_fixup_depac, x1);
     return count;
   }
-  return text_fixup_words(text, 0, size / 4, x1);
+  return text_fixup_words(text, 0, size / 4, xh_text_fixup_depac, x1);
 }
 
 int xh_x1_islands_fd = -1;      // main.c: the islands' memfd when x1=on has a table of them (x1_table.h)
