@@ -1514,7 +1514,10 @@ int main(int argc, char **argv)
     // Until the guest's display driver presents, show what its kernel console draws.
     xh_display *d = xh_display_get();
     uint8_t *fb = xh_ram(boot_fb_pa, (uint64_t)fb_width * fb_height * 4);
-    if (!guest_ready && d && fb && memcmp(d->pixels, fb, (size_t)d->stride * d->height)) {
+    // Only onto the panel it was made for: a foldable's inner panel can be lit before the first frame, and its frame is the larger one
+    // (the copy read past the console's memory and the engine died, Duo on the S25, 2026-12-31).
+    const bool same = d && d->width == fb_width && d->height == fb_height && d->stride == fb_width * 4;
+    if (!guest_ready && same && fb && memcmp(d->pixels, fb, (size_t)d->stride * d->height)) {
       memcpy(d->pixels, fb, (size_t)d->stride * d->height);
       xh_display_flush(0, 0, d->width, d->height);
     }
