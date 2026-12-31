@@ -131,9 +131,9 @@ static bool dark(const buffer *b, unsigned width, unsigned height)
   return true;
 }
 
-// The CPU's caches to memory, for the GPU. From here (DC CVAC) where the CPU has it: the kernel's own clean (DMA_BUF_IOCTL_SYNC) goes over
-// the whole buffer once for every import of it that is still open, and the app imports a buffer anew for each frame. On the S25
-// (2026-12-31) that was 13-135 ms a frame, 930 at worst, and the fold stood still for it.
+// The CPU's caches to memory, for the GPU. From here (DC CVAC), once: the kernel's own clean (DMA_BUF_IOCTL_SYNC) cost 13 ms a frame and up
+// to 136 on the S25 (2026-12-31, a scheduler trace), where one pass over such a buffer is 3-4 ms, and the fold stood still for it. The
+// probable reason: it cleans the buffer once for every import of it that is open, and the app imports it anew for each frame.
 static void clean(const buffer *b, size_t bytes)
 {
 #if defined(__aarch64__)
