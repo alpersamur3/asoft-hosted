@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__linux__) && __has_include(<linux/dma-buf.h>)
 #include <linux/dma-buf.h>
@@ -47,13 +48,21 @@ static struct {
   buffer b[2][BUFFERS];
   bool missed[2];                        // a frame found no free buffer: the next release has it drawn again
   uint32_t seq;
-  uint64_t frames[2], none[2];
+  uint64_t frames[2], none[2], cleans[2], clean_us[2], clean_max[2];
   void (*redraw)(void *);
   void *redraw_arg;
   char path[600];
 } v = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER, .listen = -1, .fd = -1 };
 static _Atomic bool wanted;
 
+static uint64_t now_us(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+#if !defined(__aarch64__)
 static void sync_buffer(int fd, bool end)
 {
 #ifdef DMA_BUF_IOCTL_SYNC
@@ -63,6 +72,7 @@ static void sync_buffer(int fd, bool end)
   (void)fd; (void)end;
 #endif
 }
+#endif
 
 static void send_locked(int fd, const char *magic, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
@@ -91,7 +101,9 @@ bool xh_foldview_take(unsigned panel, xh_display *out)
     v.none[panel]++;
   }
   pthread_mutex_unlock(&v.lock);
+#if !defined(__aarch64__)
   if (b) sync_buffer(b->dmabuf, false);  // its map and descriptor stay while it is WRITING
+#endif
   return b != NULL;
 }
 
@@ -119,27 +131,49 @@ static bool dark(const buffer *b, unsigned width, unsigned height)
   return true;
 }
 
-// Cleans the written buffers and names them, oldest first: the clean (3-4 ms for an inner frame) stays off the GPU queue's thread.
+// The CPU's caches to memory, for the GPU. From here (DC CVAC) where the CPU has it: the kernel's own clean (DMA_BUF_IOCTL_SYNC) goes over
+// the whole buffer once for every import of it that is still open, and the app imports a buffer anew for each frame. On the S25
+// (2026-12-31) that was 13-135 ms a frame, 930 at worst, and the fold stood still for it.
+static void clean(const buffer *b, size_t bytes)
+{
+#if defined(__aarch64__)
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  const uintptr_t line = (uintptr_t)4 << ((ctr >> 16) & 15), end = (uintptr_t)b->map + bytes;
+  for (uintptr_t at = (uintptr_t)b->map & ~(line - 1); at < end; at += line) __asm__ volatile("dc cvac, %0" : : "r"(at) : "memory");
+  __asm__ volatile("dsb sy" : : : "memory");
+#else
+  (void)bytes;
+  sync_buffer(b->dmabuf, true);
+#endif
+}
+
+// Cleans one panel's written buffers and names them, oldest first: that stays off the GPU queue's thread, and neither panel waits for
+// the other one's.
 static void *cleaner(void *arg)
 {
-  (void)arg;
+  const unsigned panel = (unsigned)(uintptr_t)arg;
   pthread_setname_np(pthread_self(), "xnuhost-fold");
   if (setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -10)) {}
   xh_thread_register("xnuhost-fold", false);
   pthread_mutex_lock(&v.lock);
   for (;;) {
     buffer *b = NULL;
-    unsigned panel = 0, index = 0;
-    for (unsigned p = 0; p < 2; p++)
-      for (unsigned i = 0; i < v.count; i++)
-        if (v.b[p][i].state == WRITTEN && (!b || (int32_t)(v.b[p][i].seq - b->seq) < 0)) { b = &v.b[p][i]; panel = p; index = i; }
+    unsigned index = 0;
+    for (unsigned i = 0; i < v.count; i++)
+      if (v.b[panel][i].state == WRITTEN && (!b || (int32_t)(v.b[panel][i].seq - b->seq) < 0)) { b = &v.b[panel][i]; index = i; }
     if (!b) { pthread_cond_wait(&v.changed, &v.lock); continue; }
     b->state = WRITING;                  // ours while it is cleaned
     const uint32_t seq = b->seq;
     pthread_mutex_unlock(&v.lock);
+    const uint64_t from = now_us();
     const bool black = dark(b, v.width[panel], v.height[panel]);
-    sync_buffer(b->dmabuf, true);
+    clean(b, (size_t)b->stride * v.height[panel]);
+    const uint64_t took = now_us() - from;
     pthread_mutex_lock(&v.lock);
+    v.clean_us[panel] += took;
+    if (took > v.clean_max[panel]) v.clean_max[panel] = took;
+    v.cleans[panel]++;
     if (v.fd >= 0 && wanted) { b->state = SHOWN; v.frames[panel]++; send_locked(v.fd, "XHVS", panel << 8 | index, seq, black, 0); }
     else b->state = FREE;
     pthread_cond_broadcast(&v.changed);
@@ -207,8 +241,10 @@ static void one_message(int from, const struct message *m, int passed)
       for (unsigned p = 0; p < 2; p++) send_locked(from, "XHVP", p, xh_fold_powered(p), 0, 0);
       redraw = true;
     } else if (!want && wanted) {
-      LOGI("fold view: off; frames so far: cover %llu, inner %llu; without a free buffer %llu, %llu", (unsigned long long)v.frames[0],
-           (unsigned long long)v.frames[1], (unsigned long long)v.none[0], (unsigned long long)v.none[1]);
+      LOGI("fold view: off; frames so far: cover %llu, inner %llu; without a free buffer %llu, %llu; cleaned in %llu, %llu us (most %llu, %llu)",
+           (unsigned long long)v.frames[0], (unsigned long long)v.frames[1], (unsigned long long)v.none[0], (unsigned long long)v.none[1],
+           (unsigned long long)(v.cleans[0] ? v.clean_us[0] / v.cleans[0] : 0), (unsigned long long)(v.cleans[1] ? v.clean_us[1] / v.cleans[1] : 0),
+           (unsigned long long)v.clean_max[0], (unsigned long long)v.clean_max[1]);
     }
     wanted = want;
   } else if (!memcmp(m->magic, "XHVR", 4)) {
@@ -293,9 +329,10 @@ int xh_foldview_start(const char *session, unsigned width, unsigned height, unsi
   v.width[0] = width; v.height[0] = height; v.width[1] = inner_width; v.height[1] = inner_height;
   for (unsigned p = 0; p < 2; p++) for (unsigned i = 0; i < BUFFERS; i++) v.b[p][i].dmabuf = -1;
   v.listen = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  pthread_t a, c;
+  pthread_t a, c, c2;
   if (v.listen < 0 || bind(v.listen, (struct sockaddr *)&addr, sizeof addr) || listen(v.listen, 2) ||
-      pthread_create(&c, NULL, cleaner, NULL) || (pthread_detach(c), pthread_create(&a, NULL, acceptor, NULL))) {
+      pthread_create(&c, NULL, cleaner, (void *)0) || (pthread_detach(c), pthread_create(&c2, NULL, cleaner, (void *)1)) ||
+      (pthread_detach(c2), pthread_create(&a, NULL, acceptor, NULL))) {
     LOGE("fold view: %s: %s; the app shows the lit panel alone", v.path, strerror(errno));
     if (v.listen >= 0) close(v.listen);
     v.listen = -1;
