@@ -13,9 +13,14 @@
 // The target rises by asoft-pressure-step MiB per look (every 2 s) while
 //   - the host's MemAvailable is under asoft-pressure-low MiB, or
 //   - the host has swapped out more than asoft-pressure-swap MiB of the guest's RAM (read every 10 s with mincore:
-//     a page of XNU's cache in zram is memory paid twice),
+//     a page of XNU's cache in zram is memory paid twice) and its MemAvailable is not above asoft-pressure-high,
 // up to asoft-pressure-max MiB; it falls by a quarter of the step per look while MemAvailable is above
-// asoft-pressure-high and the swapped part is under half its limit. In between it stays.
+// asoft-pressure-high. In between it stays.
+//
+// What is swapped out does not count while the host has room (2026-12-31). Android swaps pages out early and brings them
+// back only when they are touched, so the swapped part stays over its limit for the whole session on a phone with 1.5 to
+// 2.7 GiB available: the target went to 776 of 1024 MiB on a Galaxy S25 (iPhone Duo) and never left 1024 MiB on a Galaxy
+// Fold 8, and iOS, left with some 30 MiB free, spent its CPUs on pageout.
 //
 // The pressure note (kernel 0095): while the host is still short with the target at its most, the answer carries
 // XH_RAM_TARGET_SHORT (only to a kernel that set it in its report: 0095) and the guest holds its memorystatus level at warning. The balloon alone left the guest's
@@ -76,17 +81,17 @@ void xh_pressure_defaults(xh_pressure_cfg *c, uint64_t host_total, uint64_t gues
 // Whether the guest is told to hold its pressure level at warning: the host is short and the target is at its most.
 bool xh_pressure_short(const xh_pressure_cfg *c, uint64_t target, uint64_t available, uint64_t swapped)
 {
-  return (available < c->low || swapped > c->swap) && target >= c->max;
+  return (available < c->low || (swapped > c->swap && available <= c->high)) && target >= c->max;
 }
 
 // The next target from the last one, the host's MemAvailable and the guest RAM the host swapped out.
 uint64_t xh_pressure_next(const xh_pressure_cfg *c, uint64_t target, uint64_t available, uint64_t swapped)
 {
-  if (available < c->low || swapped > c->swap) {
+  if (available < c->low || (swapped > c->swap && available <= c->high)) {
     target = target + c->step;
     return target > c->max ? c->max : target;
   }
-  if (available > c->high && swapped < c->swap / 2) {
+  if (available > c->high) {
     const uint64_t down = c->step / 4 ? c->step / 4 : 1;
     return target > down ? target - down : 0;
   }
@@ -121,7 +126,7 @@ void xh_pressure_init(const xh_config *c)
   xh_pressure_defaults(&P.cfg, total, g_mem.ram_size);
   if (!P.on) { LOGI("memory: asoft-pressure: off (asoft-pressure=0)"); return; }
   LOGI("memory: asoft-pressure: on: the guest is asked to give up to %llu MiB back, %llu MiB a look (every %u ms), while the host's MemAvailable "
-       "is under %llu MiB or more than %llu MiB of the guest's RAM is swapped out by the host; less again above %llu MiB; "
+       "is under %llu MiB or more than %llu MiB of the guest's RAM is swapped out by the host; less again, whatever is swapped out, above %llu MiB; "
        "pressure note %s", MIB(P.cfg.max), MIB(P.cfg.step), LOOK_MS, MIB(P.cfg.low), MIB(P.cfg.swap), MIB(P.cfg.high), P.note ? "on" : "off");
 }
 

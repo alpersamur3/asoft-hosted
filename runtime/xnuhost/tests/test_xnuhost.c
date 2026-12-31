@@ -4318,14 +4318,16 @@ static void test_pressure(void)
   // under low: a step up, never past max
   CHECK(xh_pressure_next(&c, 0, 500 * mib, 0) == 32 * mib && xh_pressure_next(&c, 1000 * mib, 500 * mib, 0) == 1024 * mib);
   CHECK(xh_pressure_next(&c, 1024 * mib, 500 * mib, 0) == 1024 * mib);
-  // the guest's RAM in the host's swap asks too, whatever MemAvailable says
-  CHECK(xh_pressure_next(&c, 0, 3000 * mib, 300 * mib) == 32 * mib);
-  // between low and high, or with the swapped part between half its limit and the limit: the target stays
-  CHECK(xh_pressure_next(&c, 96 * mib, 1000 * mib, 0) == 96 * mib && xh_pressure_next(&c, 96 * mib, 3000 * mib, 200 * mib) == 96 * mib);
+  // the guest's RAM in the host's swap asks too, but not while the host has room: then the target falls, whatever is swapped out
+  CHECK(xh_pressure_next(&c, 0, 1000 * mib, 300 * mib) == 32 * mib && xh_pressure_next(&c, 0, c.high, 300 * mib) == 32 * mib);
+  CHECK(xh_pressure_next(&c, 0, 1500 * mib, 900 * mib) == 0 && xh_pressure_next(&c, 776 * mib, 1500 * mib, 900 * mib) == 768 * mib);
+  // between low and high: the target stays
+  CHECK(xh_pressure_next(&c, 96 * mib, 1000 * mib, 0) == 96 * mib && xh_pressure_next(&c, 96 * mib, 1000 * mib, 200 * mib) == 96 * mib);
   // a target above a max that was lowered comes down to it
   CHECK(xh_pressure_next(&c, 2000 * mib, 1000 * mib, 0) == 1024 * mib);
   // the pressure note: only while the host is short (MemAvailable or swap) with the target at its most
-  CHECK(xh_pressure_short(&c, 1024 * mib, 500 * mib, 0) && xh_pressure_short(&c, 1024 * mib, 3000 * mib, 300 * mib));
+  CHECK(xh_pressure_short(&c, 1024 * mib, 500 * mib, 0) && xh_pressure_short(&c, 1024 * mib, 1000 * mib, 300 * mib));
+  CHECK(!xh_pressure_short(&c, 1024 * mib, 3000 * mib, 300 * mib));
   CHECK(!xh_pressure_short(&c, 992 * mib, 500 * mib, 0) && !xh_pressure_short(&c, 1024 * mib, 1000 * mib, 200 * mib));
   CHECK(!xh_pressure_short(&c, 0, 3000 * mib, 0));
   // the answer's flag is a bit no target reaches (at most half of the guest)
