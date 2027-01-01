@@ -1,0 +1,389 @@
+asoft hosted 0197: a flush of the shared region visits only the tasks that filled the page (boot argument asoft-share-map, default 1).
+
+0045 walked every user pmap for each flush of a nested pmap, with the spin lock pmaps_lock held. With the iPhone Duo's iOS 27.3 on a
+Galaxy S25 (2026-12-31): up to 30,362 such flushes and 5,472,772 visits in 30 s, 96 % of them to tasks that never had the page, and all
+vCPUs in hw_lck_ticket_contended for up to 0.5 s at a time. How it works and why no fill is missed: osfmk/arm64/hosted/hosted_share.h.
+
+diff -ruN -U3 a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c	2026-12-31 03:49:23.143287882 +0300
++++ b/osfmk/arm/pmap/pmap.c	2026-12-31 03:49:23.183287838 +0300
+@@ -3148,6 +3148,10 @@
+ 	p->hosted_cache_first = 0;                                    /* asoft hosted 0190 */
+ 	p->hosted_cache_slide = 0;
+ 	p->hosted_cache_told = 0;
++	p->hosted_share = NULL;                                       /* asoft hosted 0197 */
++	p->hosted_share_slot = 0;
++	p->hosted_share_always = 0;
++	bzero(p->hosted_share_leaves, sizeof(p->hosted_share_leaves));
+ #endif
+ 	p->type = PMAP_TYPE_USER;
+ 
+diff -ruN -U3 a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h	2026-12-31 03:49:23.135287891 +0300
++++ b/osfmk/arm/pmap/pmap.h	2026-12-31 03:49:23.183287838 +0300
+@@ -512,6 +512,12 @@
+ 	uint64_t hosted_cache_first, hosted_cache_slide;
+ 	uint8_t  hosted_cache_uuid[16];
+ 	uint32_t hosted_cache_told;
++	/* asoft hosted 0197 (hosted_share.h). In a nested pmap: who filled which part of the region (hosted_share). In a user pmap: its
++	 * slot there + 1 (0: none yet), whether a flush of the region must always visit it, and the leaves it ever marked. */
++	struct hosted_share *hosted_share;
++	uint32_t hosted_share_slot;
++	uint32_t hosted_share_always;
++	uint64_t hosted_share_leaves[8];
+ #endif /* XNU_HOSTED */
+ };
+ 
+diff -ruN -U3 a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+--- a/osfmk/arm64/hosted/hosted_pmap.h	2026-12-31 03:49:23.151287873 +0300
++++ b/osfmk/arm64/hosted/hosted_pmap.h	2026-12-31 03:49:23.183287838 +0300
+@@ -161,6 +161,8 @@
+ 	uint64_t own, fanned, nested_flushes, skipped;
+ } hosted_unmap_stats;
+ 
++#include <arm64/hosted/hosted_share.h>
++
+ /* 0041: the pmap's counters for the oneios-perf report: user maps, user unmaps, kernel maps, kernel unmaps, and the
+  * TLB lock's taken, contended, wait ticks, held ticks. Read without the lock: a report, not an exact sum. */
+ static uint64_t hosted_fault_around_maps;          /* 0046 (hosted_fill_around_locked) */
+@@ -771,6 +773,7 @@
+ hosted_pmap_destroy(pmap_t pmap)
+ {
+ 	hosted_check_destroy(pmap);
++	hosted_share_gone(pmap);        /* asoft hosted 0197: after this no flush of the region visits it */
+ 	uint32_t old = hosted_utlb_lock(pmap);
+ 	uint64_t task = pmap->hosted_task;
+ 	pmap->hosted_task = 0;
+@@ -827,7 +830,7 @@
+ 		if (prot == 0 || !hosted_pa_in_window(pte_to_pa(pte))) {
+ 			continue;
+ 		}
+-		hosted_nested_mark(pmap, at);
++		hosted_nested_mark(pmap, at);           /* 0197: in the same 64 KiB as va, marked before the walk */
+ 		if (HPC(task_map, pmap->hosted_task, at, ARM_PGBYTES, prot, pte_to_pa(pte)) == 0) {
+ 			os_atomic_inc(&hosted_fault_around_maps, relaxed);
+ 			hosted_check_filled(pmap, at, pte_to_pa(pte), prot);
+@@ -982,8 +985,14 @@
+ 		hosted_cache_tell(pmap, va);            /* asoft hosted 0190; this fault itself is filled as always */
+ 	}
+ 	hosted_check_prepare(pmap, va);
++	hosted_share_prepare(pmap, va);                 /* asoft hosted 0197: may allocate */
+ 	pmap_lock(pmap, PMAP_LOCK_SHARED);
+ 	uint32_t old = hosted_utlb_lock(pmap);
++	if (!hosted_share_mark(pmap, va)) {             /* 0197: before the entry is read */
++		hosted_utlb_unlock(pmap, old);
++		pmap_unlock(pmap, PMAP_LOCK_SHARED);
++		return false;
++	}
+ 	if (PAGE_SIZE != ARM_PGBYTES && hosted_fill_16k) {
+ 		/* 0182. Every changed entry of a VM page is flushed over the whole VM page (PAGE_RATIO in pmap.c), under this word. */
+ 		const xh_fill_range r = pmap->hosted_task == 0 ? (xh_fill_range){ 0, 0, 0, 0 } :
+@@ -1095,6 +1104,9 @@
+ 	 * entry changed (a fill that read the old entry still held the word, so its bit is seen).
+ 	 */
+ 	os_atomic_inc(&hosted_unmap_stats.nested_flushes, relaxed);
++	if (pmap->type == PMAP_TYPE_NESTED && hosted_share_flush(pmap, va, end)) {
++		return;                 /* asoft hosted 0197 */
++	}
+ 	pmap_simple_lock(&pmaps_lock);
+ 	pmap_t user;
+ 	queue_iterate(&map_pmap_list, user, pmap_t, pmaps) {
+diff -ruN -U3 a/osfmk/arm64/hosted/hosted_share.h b/osfmk/arm64/hosted/hosted_share.h
+--- a/osfmk/arm64/hosted/hosted_share.h	1970-01-01 02:00:00.000000000 +0200
++++ b/osfmk/arm64/hosted/hosted_share.h	2026-12-31 03:49:23.183287838 +0300
+@@ -0,0 +1,295 @@
++/*
++ * asoft hosted 0197: which tasks filled which part of a nested region (the shared region), asked from the region's side.
++ *
++ * A changed entry of the shared region must leave the host mappings of every task that has it. 0045 walked all user pmaps for each such
++ * flush with pmaps_lock held, a spin lock: with 220 processes that is 220 host calls, and while XNU's pageout or a copy-on-write goes
++ * through the region page by page, all other vCPUs that flush wait in hw_lck_ticket_contended. Measured on a Galaxy S25 with the iPhone
++ * Duo's iOS 27.3 (2026-12-31): up to 30,362 flushes and 5,472,772 visits in 30 s, 96 % of them to tasks that never had the page, and
++ * all eight vCPUs in that lock for up to 0.5 s at a time while iOS drew nothing.
++ *
++ * Here the region keeps, per 64 KiB, one bit for each task that filled a page there (512 slots, one cache line). A flush reads the
++ * lines of its range and visits those tasks only, and flushes do not exclude each other: they hold the slots shared.
++ *
++ * Why no fill is missed. A fill sets its bit, then (seq_cst fence) reads the entry, then maps, all under its pmap's TLB word. A flush
++ * comes after the entry was changed; it fences, then reads the bits. So either the fill reads the changed entry, or the flush sees the
++ * bit; then it takes the TLB word, which waits for the fill's map, and unmaps. A bit is never cleared while its task lives.
++ *
++ * A pmap leaves its slot before it is freed (hosted_share_gone): the slot's pointer goes away under the lock held exclusively, so no
++ * flush still uses the pmap; its bits are swept before another task may have the slot.
++ *
++ * Without memory for the tables, without a free slot, or outside the first 16 GiB, 0045's walk is done as before: for the whole region
++ * (hosted_share_flush says false) once any task could not be recorded. asoft-share-map=0 turns it off.
++ */
++#define HOSTED_SHARE_SLOTS      512
++#define HOSTED_SHARE_WORDS      (HOSTED_SHARE_SLOTS / 64)
++#define HOSTED_SHARE_LINE_SHIFT 16                                                      /* one line of bits: 64 KiB */
++#define HOSTED_SHARE_LEAVES     512                                                     /* of 32 MiB (HOSTED_NESTED_BLOCK_SHIFT) */
++#define HOSTED_SHARE_LINES      (1U << (HOSTED_NESTED_BLOCK_SHIFT - HOSTED_SHARE_LINE_SHIFT))
++#define HOSTED_SHARE_WRITER     0x80000000u
++
++struct hosted_share_leaf {
++	uint64_t line[HOSTED_SHARE_LINES][HOSTED_SHARE_WORDS];
++};
++
++struct hosted_share {
++	uint32_t lock;                                  /* readers (flushes), or the top bit: a slot changes */
++	uint32_t unrecorded;                            /* tasks with pages here that have no slot or no leaf: walk them all */
++	uint64_t used[HOSTED_SHARE_WORDS];              /* slots taken, or not swept yet */
++	pmap_t slot[HOSTED_SHARE_SLOTS];
++	struct hosted_share_leaf *leaf[HOSTED_SHARE_LEAVES];
++};
++
++static TUNABLE(uint32_t, hosted_share_on, "asoft-share-map", 1);
++
++static struct {
++	uint64_t flushes, visits, walks;                /* flushes done here, tasks they visited, flushes left to the walk */
++} hosted_share_stats;
++
++/* Preemption is off while it is held, as with pmaps_lock before. A writer keeps new readers out; both hold it briefly. */
++static inline void
++hosted_share_read_lock(struct hosted_share *s)
++{
++	disable_preemption();
++	for (;;) {
++		uint32_t v = os_atomic_load(&s->lock, relaxed);
++		if (!(v & HOSTED_SHARE_WRITER) && os_atomic_cmpxchg(&s->lock, v, v + 1, acquire)) {
++			return;
++		}
++		__builtin_arm_yield();
++	}
++}
++
++static inline void
++hosted_share_read_unlock(struct hosted_share *s)
++{
++	os_atomic_dec(&s->lock, release);
++	enable_preemption();
++}
++
++static inline void
++hosted_share_write_lock(struct hosted_share *s)
++{
++	disable_preemption();
++	for (;;) {
++		uint32_t v = os_atomic_load(&s->lock, relaxed);
++		if (!(v & HOSTED_SHARE_WRITER) && os_atomic_cmpxchg(&s->lock, v, v | HOSTED_SHARE_WRITER, acquire)) {
++			break;
++		}
++		__builtin_arm_yield();
++	}
++	while (os_atomic_load(&s->lock, acquire) != HOSTED_SHARE_WRITER) {
++		__builtin_arm_yield();
++	}
++}
++
++static inline void
++hosted_share_write_unlock(struct hosted_share *s)
++{
++	os_atomic_andnot(&s->lock, HOSTED_SHARE_WRITER, release);
++	enable_preemption();
++}
++
++/* The task's fills cannot be recorded: from now on every flush of the region walks all tasks. */
++static void
++hosted_share_give_up(pmap_t pmap, struct hosted_share *s)
++{
++	/* counted first: whoever finds the task's word set may rely on the count. No printf: hosted_share_mark holds the TLB word. */
++	if (os_atomic_load(&pmap->hosted_share_always, seq_cst) == 0) {
++		os_atomic_inc(&s->unrecorded, seq_cst);
++		if (!os_atomic_cmpxchg(&pmap->hosted_share_always, 0, 1, seq_cst)) {
++			os_atomic_dec(&s->unrecorded, seq_cst);         /* another thread of the task counted it */
++		}
++	}
++}
++
++/* Before a fill, in thread context with no lock held: the region's tables and the task's slot. */
++static void
++hosted_share_prepare(pmap_t pmap, uint64_t va)
++{
++	pmap_t nested = pmap->nested_pmap;
++
++	if (!hosted_share_on || nested == NULL || va < nested->nested_region_addr ||
++	    va - nested->nested_region_addr >= nested->nested_region_size) {
++		return;
++	}
++	struct hosted_share *s = os_atomic_load(&nested->hosted_share, acquire);
++	if (s == NULL) {
++		s = kalloc_type(struct hosted_share, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++		if (!os_atomic_cmpxchg(&nested->hosted_share, NULL, s, release)) {
++			kfree_type(struct hosted_share, s);
++			s = os_atomic_load(&nested->hosted_share, acquire);
++		} else {
++			printf("asoft-share-map: on for the shared region at 0x%llx\n", (unsigned long long)nested->nested_region_addr);
++		}
++	}
++	if (os_atomic_load(&pmap->hosted_share_slot, relaxed) == 0 && !os_atomic_load(&pmap->hosted_share_always, relaxed)) {
++		bool full = true;
++		hosted_share_write_lock(s);
++		if (pmap->hosted_share_slot == 0) {
++			for (unsigned w = 0; w < HOSTED_SHARE_WORDS; w++) {
++				if (s->used[w] != ~0ULL) {
++					unsigned bit = (unsigned)__builtin_ctzll(~s->used[w]);
++					s->used[w] |= 1ULL << bit;
++					s->slot[w * 64 + bit] = pmap;
++					os_atomic_store(&pmap->hosted_share_slot, w * 64 + bit + 1, release);
++					full = false;
++					break;
++				}
++			}
++		} else {
++			full = false;           /* another thread of the task was first */
++		}
++		hosted_share_write_unlock(s);
++		if (full) {
++			hosted_share_give_up(pmap, s);
++		}
++	}
++	uint64_t leaf = (va - nested->nested_region_addr) >> HOSTED_NESTED_BLOCK_SHIFT;
++	if (leaf >= HOSTED_SHARE_LEAVES) {
++		hosted_share_give_up(pmap, s);
++	} else if (os_atomic_load(&s->leaf[leaf], relaxed) == NULL) {
++		struct hosted_share_leaf *l = kalloc_data(sizeof(*l), Z_WAITOK | Z_ZERO);
++		if (l == NULL) {
++			hosted_share_give_up(pmap, s);
++		} else if (!os_atomic_cmpxchg(&s->leaf[leaf], NULL, l, release)) {
++			kfree_data(l, sizeof(*l));
++		}
++	}
++}
++
++/*
++ * The fill at va is about to read its entry. The pmap's TLB word held. False: the task got its region between hosted_share_prepare and
++ * here, and the region has no table yet: the fault is not filled this time (vm_fault sees a valid entry, the fill after it prepares).
++ */
++static inline bool
++hosted_share_mark(pmap_t pmap, uint64_t va)
++{
++	pmap_t nested = pmap->nested_pmap;
++
++	if (nested == NULL || va < nested->nested_region_addr || va - nested->nested_region_addr >= nested->nested_region_size) {
++		return true;
++	}
++	if (!hosted_share_on) {
++		return true;            /* every flush walks */
++	}
++	struct hosted_share *s = os_atomic_load(&nested->hosted_share, acquire);
++	if (s == NULL) {
++		return false;
++	}
++	uint64_t at = va - nested->nested_region_addr, leaf = at >> HOSTED_NESTED_BLOCK_SHIFT;
++	uint32_t slot = os_atomic_load(&pmap->hosted_share_slot, relaxed);
++	struct hosted_share_leaf *l = leaf < HOSTED_SHARE_LEAVES ? os_atomic_load(&s->leaf[leaf], acquire) : NULL;
++	if (slot == 0 || l == NULL) {
++		hosted_share_give_up(pmap, s);          /* the region came between the prepare and here, or there is no memory */
++	} else {
++		slot--;
++		uint64_t *word = &l->line[(at >> HOSTED_SHARE_LINE_SHIFT) % HOSTED_SHARE_LINES][slot / 64], bit = 1ULL << (slot % 64);
++		if (!(os_atomic_load(word, relaxed) & bit)) {
++			os_atomic_or(&pmap->hosted_share_leaves[leaf / 64], 1ULL << (leaf % 64), relaxed);
++			os_atomic_or(word, bit, relaxed);
++		}
++	}
++	os_atomic_thread_fence(seq_cst);
++	return true;
++}
++
++static void hosted_task_unmap_locked(pmap_t pmap, uint64_t va, uint64_t size, bool shared);
++
++/* A flush of [va, end) of a nested pmap, whose entries are changed already. False: not done, walk all tasks. */
++static bool
++hosted_share_flush(pmap_t nested, uint64_t va, uint64_t end)
++{
++	uint64_t who[HOSTED_SHARE_WORDS] = { 0 }, visits = 0;
++
++	if (!hosted_share_on) {
++		return false;
++	}
++	os_atomic_thread_fence(seq_cst);
++	struct hosted_share *s = os_atomic_load(&nested->hosted_share, acquire);
++	if (s == NULL || os_atomic_load(&s->unrecorded, relaxed) != 0 || va < nested->nested_region_addr ||
++	    end > nested->nested_region_addr + nested->nested_region_size) {
++		os_atomic_inc(&hosted_share_stats.walks, relaxed);
++		return false;
++	}
++	hosted_share_read_lock(s);
++	const uint64_t first = va - nested->nested_region_addr, last = end - 1 - nested->nested_region_addr;
++	for (uint64_t leaf = first >> HOSTED_NESTED_BLOCK_SHIFT; leaf <= last >> HOSTED_NESTED_BLOCK_SHIFT && leaf < HOSTED_SHARE_LEAVES; leaf++) {
++		const struct hosted_share_leaf *l = os_atomic_load(&s->leaf[leaf], acquire);
++		if (l == NULL) {
++			continue;
++		}
++		const uint64_t from = leaf << HOSTED_NESTED_BLOCK_SHIFT;
++		const unsigned a = first > from ? (unsigned)((first - from) >> HOSTED_SHARE_LINE_SHIFT) : 0;
++		const uint64_t z = (last - from) >> HOSTED_SHARE_LINE_SHIFT;
++		for (unsigned i = a; i < HOSTED_SHARE_LINES && i <= z; i++) {
++			for (unsigned w = 0; w < HOSTED_SHARE_WORDS; w++) {
++				who[w] |= os_atomic_load(&l->line[i][w], relaxed);
++			}
++		}
++	}
++	for (unsigned w = 0; w < HOSTED_SHARE_WORDS; w++) {
++		for (uint64_t bits = who[w]; bits != 0; bits &= bits - 1) {
++			pmap_t user = s->slot[w * 64 + (unsigned)__builtin_ctzll(bits)];
++			if (user == NULL || user->hosted_task == 0) {
++				continue;               /* its task is gone, and its mappings with it */
++			}
++			uint32_t old = hosted_utlb_lock(user);
++			hosted_task_unmap_locked(user, va, end - va, true);
++			hosted_utlb_unlock(user, old);
++			visits++;
++		}
++	}
++	hosted_share_read_unlock(s);
++	os_atomic_inc(&hosted_share_stats.flushes, relaxed);
++	os_atomic_add(&hosted_share_stats.visits, visits, relaxed);
++	os_atomic_add(&hosted_unmap_stats.fanned, visits, relaxed);
++	return true;
++}
++
++/* A pmap ends: a user pmap gives its slot back, a nested one its tables (its last user pmap is gone). No lock held. */
++static void
++hosted_share_gone(pmap_t pmap)
++{
++	if (pmap->type == PMAP_TYPE_NESTED) {
++		struct hosted_share *s = pmap->hosted_share;
++		pmap->hosted_share = NULL;
++		if (s != NULL) {
++			for (unsigned i = 0; i < HOSTED_SHARE_LEAVES; i++) {
++				if (s->leaf[i] != NULL) {
++					kfree_data(s->leaf[i], sizeof(*s->leaf[i]));
++				}
++			}
++			kfree_type(struct hosted_share, s);
++		}
++		return;
++	}
++	struct hosted_share *s = pmap->nested_pmap != NULL ? pmap->nested_pmap->hosted_share : NULL;
++	if (s == NULL) {
++		return;
++	}
++	if (pmap->hosted_share_slot != 0) {
++		const unsigned slot = pmap->hosted_share_slot - 1;
++		const uint64_t bit = 1ULL << (slot % 64);
++		hosted_share_write_lock(s);
++		s->slot[slot] = NULL;
++		hosted_share_write_unlock(s);
++		for (unsigned i = 0; i < HOSTED_SHARE_LEAVES; i++) {
++			if (!(pmap->hosted_share_leaves[i / 64] >> (i % 64) & 1) || s->leaf[i] == NULL) {
++				continue;
++			}
++			for (unsigned k = 0; k < HOSTED_SHARE_LINES; k++) {
++				if (os_atomic_load(&s->leaf[i]->line[k][slot / 64], relaxed) & bit) {
++					os_atomic_andnot(&s->leaf[i]->line[k][slot / 64], bit, relaxed);
++				}
++			}
++		}
++		hosted_share_write_lock(s);
++		s->used[slot / 64] &= ~bit;
++		hosted_share_write_unlock(s);
++		pmap->hosted_share_slot = 0;
++	}
++	if (pmap->hosted_share_always) {
++		pmap->hosted_share_always = 0;
++		os_atomic_dec(&s->unrecorded, seq_cst);
++	}
++}

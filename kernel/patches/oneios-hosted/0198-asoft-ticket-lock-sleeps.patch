@@ -1,0 +1,257 @@
+asoft hosted 0198 (0193 of the visionOS kernel): a ticket lock's waiter sleeps in the host instead of spinning.
+
+A vCPU is a host thread. While the waiters of a ticket lock spin, Android may have taken the core from the lock's holder or
+from the waiter whose turn it is, and everyone behind waits: chains of 20-60 ms at a Home press of visionOS on the S25, heard
+as a stutter. XNU has the cure for virtual machines (CONFIG_PV_TICKET): after a spin the waiter sets a flag in the lock and
+sleeps, and the unlock wakes the one whose turn it is. This turns it on for the hosted kernel, with xnuhost's calls
+cpu_wait_kick and cpu_kick for the two hypercalls. Ticket counts go up by 2 (the low bit of the served one is the flag).
+A waiter spins 200 us by the clock first: a model on the PC lost five sixths of its rate at 50 us with no other load.
+asoft-lock-wait=N sets that time in microseconds, 0 turns it off; an xnuhost without the two calls: off too.
+Not covered: hw_lock_t spin locks, which have no queue and no flag.
+
+XNU's own statistics of these locks (seven scalable counters and their sysctls) are left out: xnuhost counts the waits.
+
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -6200,7 +6200,7 @@
+     CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
+     &ticket_lock_spins, 0, "loops before hypercall");
+ 
+-#if (DEBUG || DEVELOPMENT)
++#if (DEBUG || DEVELOPMENT) && !XNU_HOSTED      /* asoft 0198: xnuhost counts the waits */
+ 
+ /* PV ticket lock stats */
+ 
+--- a/osfmk/arm/locks.h
++++ b/osfmk/arm/locks.h
+@@ -95,6 +95,14 @@
+ extern uint64_t            low_MutexSpin;
+ extern int64_t             high_MutexSpin;
+ 
++/*
++ * asoft 0193: XNU's paravirtual ticket lock under xnuhost: a waiter that spun for a while sleeps in the host and
++ * the unlock wakes the next one (arm64/hosted/hosted_smp.c). On hardware the option comes from the configuration.
++ */
++#if XNU_HOSTED && !defined(CONFIG_PV_TICKET)
++#define CONFIG_PV_TICKET 1
++#endif
++
+ #if CONFIG_PV_TICKET
+ extern bool                has_lock_pv;
+ #endif
+--- a/osfmk/arm/locks_arm.c
++++ b/osfmk/arm/locks_arm.c
+@@ -215,8 +215,13 @@
+ 	if (pvtck == 0) {
+ 		return;
+ 	}
++#if XNU_HOSTED
++	extern bool hosted_lock_wait_init(void);
++	has_lock_pv = hosted_lock_wait_init();
++#else
+ 	has_lock_pv = hvg_is_hcall_available(HVG_HCALL_VCPU_WFK) &&
+ 	    hvg_is_hcall_available(HVG_HCALL_VCPU_KICK);
++#endif
+ }
+ STARTUP(LOCKS, STARTUP_RANK_FIRST, lck_init_pv);
+ #endif
+--- a/osfmk/arm64/hosted/hosted_smp.c
++++ b/osfmk/arm64/hosted/hosted_smp.c
+@@ -17,6 +17,8 @@
+  *   IPIs             ArmCpu sends them (ICC_SGI1R_EL1, or its SPIs 1008 + core); xnuhost's GIC delivers them
+  *                    as a signal to the target vCPU's thread. Nothing here.
+  */
++#define ATOMIC_PRIVATE 1
++#define LOCK_PRIVATE 1
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+ #include <kern/thread.h>
+@@ -26,6 +28,9 @@
+ #include <arm/cpu_internal.h>
+ #include <arm/machine_routines.h>
+ #include <arm64/proc_reg.h>
++#include <kern/ticket_lock.h>
++#include <machine/atomic.h>
++#include <pexpert/pexpert.h>
+ 
+ #if XNU_HOSTED
+ 
+@@ -132,4 +137,105 @@
+ 	return deadline != UINT64_MAX && __builtin_arm_rsr64("CNTVCT_EL0") >= deadline;
+ }
+ 
++/* ---- ticket locks: a wait that gives the host CPU away (asoft 0193) ---------------------------------- */
++/*
++ * XNU's CONFIG_PV_TICKET protocol (arm64/lock_ticket_pv.c) with two host calls instead of hypercalls. A vCPU is a
++ * host thread: while a waiter spins, the host may have taken the core from the lock's holder or from the waiter
++ * whose turn it is, and all behind them wait. After asoft-lock-wait microseconds of spinning (boot-arg, 200; 0 turns
++ * all of this off) the waiter sleeps in the host; the unlock kicks the vCPU that holds the next ticket.
++ *
++ * The two calls are found by their place in the vector: this kernel's copy of hostcall.h may be older than they are.
++ */
++#define HOSTED_VEC_CPU_WAIT_KICK        0x128
++#define HOSTED_VEC_CPU_KICK             0x130
++#define HOSTED_VEC_AT(at)               (*(const uintptr_t *)((uintptr_t)hosted_vector + (at)))
++
++static struct {
++	hw_lck_ticket_t *lck;           /* the lock this vCPU sleeps for, NULL: none */
++	uint8_t          ticket;
++} __attribute__((aligned(64))) hosted_lock_waiter[MAX_CPUS];
++static uint64_t hosted_lock_waiters;            /* a bit for each vCPU with a valid entry */
++static uint64_t hosted_lock_spin_ticks;
++
++bool
++hosted_lock_wait_init(void)
++{
++	uint32_t us = 200;
++
++	(void)PE_parse_boot_argn("asoft-lock-wait", &us, sizeof(us));
++	if (us == 0 || MAX_CPUS > 64 || hosted_vector->size < HOSTED_VEC_CPU_KICK + sizeof(uintptr_t) ||
++	    HOSTED_VEC_AT(HOSTED_VEC_CPU_WAIT_KICK) == 0 || HOSTED_VEC_AT(HOSTED_VEC_CPU_KICK) == 0) {
++		return false;
++	}
++	hosted_lock_spin_ticks = hosted_info.timebase_hz / 1000000 * us;
++	return true;
++}
++
++/* Has this wait spun long enough? *since is 0 at its first call; after a sleep the spin time starts again. */
++bool
++hosted_lock_spun(uint64_t *since)
++{
++	uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
++
++	if (*since == 0) {
++		*since = now;
++		return false;
++	}
++	if (now - *since < hosted_lock_spin_ticks) {
++		return false;
++	}
++	*since = 0;
++	return true;
++}
++
++/* The lock was just released with the wait flag up; `ticket` is the one now served. */
++__attribute__((noinline))
++void
++hw_lck_ticket_unlock_kick_pv(hw_lck_ticket_t *lck, uint8_t ticket)
++{
++	uint64_t waiters;
++
++	os_atomic_thread_fence(seq_cst);        /* the release before the look at who sleeps */
++	waiters = os_atomic_load(&hosted_lock_waiters, acquire);
++	while (waiters != 0) {
++		unsigned i = (unsigned)__builtin_ctzll(waiters);
++
++		waiters &= waiters - 1;
++		if (os_atomic_load(&hosted_lock_waiter[i].lck, acquire) == lck &&
++		    os_atomic_load(&hosted_lock_waiter[i].ticket, acquire) == ticket) {
++			uint32_t old = hosted_irq_mask();
++
++			(void)hosted_hc(HOSTED_VEC_AT(HOSTED_VEC_CPU_KICK), hosted_cpu(), i, 0, 0, 0, 0);
++			hosted_irq_restore(old);
++			break;
++		}
++	}
++}
++
++/*
++ * Preemption is off, the wait flag is set in the lock. Returns after a kick, an interrupt or a time limit; the caller
++ * looks at the lock again. Masked from the entry on: an interrupt handler that waits for another lock must not use
++ * this vCPU's entry meanwhile. A pending interrupt ends the host's wait and is taken at the restore below.
++ */
++__attribute__((noinline))
++void
++hw_lck_ticket_lock_wait_pv(hw_lck_ticket_t *lck, uint8_t mt)
++{
++	uint32_t old = hosted_irq_mask();
++	unsigned i = hosted_cpu()->index;
++
++	if (i < MAX_CPUS) {
++		os_atomic_store(&hosted_lock_waiter[i].ticket, mt, relaxed);
++		os_atomic_store(&hosted_lock_waiter[i].lck, lck, release);
++		os_atomic_or(&hosted_lock_waiters, 1ULL << i, acq_rel);
++		os_atomic_thread_fence(seq_cst);        /* the entry before the last look at the lock */
++		if ((os_atomic_load(&lck->cticket, acquire) & ~HW_LCK_TICKET_LOCK_PVWAITFLAG) != mt) {
++			(void)hosted_hc(HOSTED_VEC_AT(HOSTED_VEC_CPU_WAIT_KICK), hosted_cpu(), 0, 0, 0, 0, 0);
++		}
++		os_atomic_andnot(&hosted_lock_waiters, 1ULL << i, acq_rel);
++		os_atomic_store(&hosted_lock_waiter[i].lck, NULL, release);
++	}
++	hosted_irq_restore(old);
++}
++
+ #endif /* XNU_HOSTED */
+--- a/osfmk/kern/lock_ticket.c
++++ b/osfmk/kern/lock_ticket.c
+@@ -72,7 +72,13 @@
+  * to execute before checking for timeouts and
+  * issuing a "wait" hypercall.
+  */
++#if XNU_HOSTED
++/* One wfe can take the host's whole event period (about 0.1 ms): look at the clock often. */
++#define DEFAULT_TICKET_LOOPS 2
++extern bool hosted_lock_spun(uint64_t *since);
++#else
+ #define DEFAULT_TICKET_LOOPS (LOCK_SNOOP_SPINS)
++#endif
+ uint32_t ticket_lock_spins = DEFAULT_TICKET_LOOPS;
+ #define TICKET_LOCK_SNOOP_LOOPS ticket_lock_spins
+ 
+@@ -414,7 +420,7 @@
+ 
+ #if CONFIG_PV_TICKET
+ 
+-#if DEBUG || DEVELOPMENT
++#if (DEBUG || DEVELOPMENT) && !XNU_HOSTED
+ SCALABLE_COUNTER_DEFINE(ticket_wflag_cleared);
+ SCALABLE_COUNTER_DEFINE(ticket_wflag_still);
+ SCALABLE_COUNTER_DEFINE(ticket_just_unlock);
+@@ -493,6 +499,9 @@
+ 	hw_spin_timeout_t to = hw_spin_compute_timeout(pol);
+ 	hw_spin_state_t   state = { };
+ 	uint32_t          pv_spin_count = 0;
++#if XNU_HOSTED
++	uint64_t          pv_since = 0;
++#endif
+ 	hw_lck_ticket_t   value;
+ 
+ #if CONFIG_DTRACE || LOCK_STATS
+@@ -527,7 +536,11 @@
+ 		}
+ 
+ #if CONFIG_PV_TICKET
++#if XNU_HOSTED
++		if (lck->lck_is_pv && hosted_lock_spun(&pv_since)) {
++#else
+ 		if (lck->lck_is_pv) {
++#endif
+ 			os_atomic_or(&lck->cticket, HW_LCK_TICKET_LOCK_PVWAITFLAG, acq_rel);
+ 			hw_lck_ticket_lock_wait_pv(lck, arg.mt);
+ 		}
+--- a/osfmk/kern/ticket_lock.h
++++ b/osfmk/kern/ticket_lock.h
+@@ -29,6 +29,14 @@
+ #ifndef _KERN_TICKET_LOCK_H_
+ #define _KERN_TICKET_LOCK_H_
+ 
++/*
++ * asoft 0193: XNU's paravirtual ticket lock under xnuhost: a waiter that spun for a while sleeps in the host and
++ * the unlock wakes the next one (arm64/hosted/hosted_smp.c). On hardware the option comes from the configuration.
++ */
++#if XNU_HOSTED && !defined(CONFIG_PV_TICKET)
++#define CONFIG_PV_TICKET 1
++#endif
++
+ #ifndef __ASSEMBLER__
+ #include <kern/assert.h>
+ #include <kern/lock_types.h>
+@@ -376,7 +384,7 @@
+ #define HW_LCK_TICKET_LOCK_INCREMENT  ((uint8_t)2)
+ #define HW_LCK_TICKET_LOCK_INC_WORD   0x02000000
+ 
+-#if !defined(__ASSEMBLER__) && (DEBUG || DEVELOPMENT)
++#if !defined(__ASSEMBLER__) && (DEBUG || DEVELOPMENT) && !XNU_HOSTED
+ /* counters for sysctls */
+ SCALABLE_COUNTER_DECLARE(ticket_wflag_cleared);
+ SCALABLE_COUNTER_DECLARE(ticket_wflag_still);

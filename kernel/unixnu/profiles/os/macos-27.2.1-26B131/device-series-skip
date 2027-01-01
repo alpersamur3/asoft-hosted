@@ -50,3 +50,7 @@ droidvm-timebase-24mhz.patch
 0182-asoft-vm-16k.patch
 0190-asoft-cache-file.patch
 0195-camera-plugin-from-addon.patch
+# 0197 sits on 0190's lines (pmap.h, pmap.c); not ported to the macOS tree yet.
+0197-asoft-share-map.patch
+# 0198 is not tried on macOS yet.
+0198-asoft-ticket-lock-sleeps.patch

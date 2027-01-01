@@ -8,7 +8,15 @@
 // the register sequence and the polled split queue are its own. What differs:
 //   - The registers are reached through xnuhost's mmio_read/mmio_write host calls (oneios_hosted_mmio_*,
 //     osfmk/arm64/hosted/hosted_blk.c), not through a mapping: a mapped device page of a hosted kernel is a
-//     fault per access. xnuhost serves a queue inside the notify call, so a request is done when it returns.
+//     fault per access. xnuhost serves a queue inside the notify call, so a request is done when it returns;
+//     except a flush, when the host offers featureLateFlush (after OneiOS upstream): a thread of the host's runs the
+//     fdatasync(2) and completes the request later, and transfer() waits for it asleep, not on the vCPU.
+//   - Late I/O, when the host offers featureLateIo: any request may be completed later (a thread of the host's waits
+//     for the phone's storage, not the vCPU). transfer() then sleeps until the window's interrupt (ArmCpu's SPI, the
+//     node's "droidvm,intid"); a request the host answered inside the notify call raises none and costs what it did.
+//     The disks start before ArmCpu has the GIC ready, so the interrupt is attached at the first request that has to
+//     wait after that; until then it polls (300 us), then sleeps a millisecond at a time. Boot argument
+//     asoft-disk-late-io=0 leaves the feature untaken.
 //   - Writes and flush, for a disk the device does not offer as read-only.
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX) /* united: iOS only */
 //   - Unmap, for a writable disk whose device offers VIRTIO_BLK_F_DISCARD (xnuhost's Data store): the storage stack
@@ -48,6 +56,7 @@
 #include <kern/thread_call.h>
 #include <machine/machine_routines.h>
 #endif /* united */
+#include <kern/sched_prim.h>
 #include <kern/task.h>
 #include <sys/types.h>
 #include <sys/param.h>
@@ -64,6 +73,8 @@
 extern "C" {
 uint32_t oneios_hosted_mmio_read32(uint64_t physical);
 void oneios_hosted_mmio_write32(uint64_t physical, uint32_t value);
+// ArmCpu (the GIC): a handler for one SPI, run in the primary interrupt context before the EOI; 0 when attached.
+int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
 
 int native_verified_block_root_authorized(dev_t device);
 int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48]);
@@ -93,9 +104,14 @@ constexpr unsigned maxDisks = 16;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX /* united: macOS */
 enum : uint32_t { opRead = 0, opWrite = 1, opFlush = 4 };
 enum : uint32_t { featureReadOnly = 1U << 5, featureFlush = 1U << 9 };
+constexpr unsigned lateGuardMs = 10, lateFlushWaitMs = 60000;    // of the late requests, which macOS does not take yet (lateIo stays false)
 #else /* united: iOS */
 enum : uint32_t { opRead = 0, opWrite = 1, opFlush = 4, opDiscard = 11 };
-enum : uint32_t { featureReadOnly = 1U << 5, featureFlush = 1U << 9, featureDiscard = 1U << 13 };
+enum : uint32_t { featureReadOnly = 1U << 5, featureFlush = 1U << 9, featureDiscard = 1U << 13,
+                  featureLateFlush = 1U << 23,            // ours, unused by virtio-blk: a flush is completed later
+                  featureLateIo = 1U << 22 };             // ours: any request may be, with the interrupt
+constexpr unsigned lateGuardMs = 10;                      // a sleeping transfer looks anyway after this long
+constexpr unsigned lateFlushWaitMs = 60000;               // a late request that takes longer resets the disk
 // The device's configuration space (VirtIO 1.2, 5.2.4), from register 0x100.
 enum : unsigned { configMaxDiscardSectors = 0x100 + 36, configMaxDiscardRanges = 0x100 + 40 };
 constexpr uint32_t maxRangesPerRequest = 64;
@@ -112,6 +128,19 @@ static_assert(sizeof(Descriptor) == 16 && sizeof(Request) == 16 && sizeof(Used) 
 #endif /* united */
 inline void dmaBarrier() { __asm__ volatile("dmb osh" ::: "memory"); }
 const char apfsVolumeContent[] = "41504653-0000-11AA-AA11-00306543ECAC";
+// What a disk's interrupt handler works on: never freed, so a disk that goes leaves nothing dangling.
+struct Line { uint64_t registers; uint64_t fired; };
+Line lines[maxDisks];
+unsigned linesTaken = 0;
+// The window's interrupt, in the primary interrupt context. The line is level, so it is acknowledged here.
+void diskInterrupt(void *context)
+{
+  Line *line = static_cast<Line *>(context);
+  uint32_t status = oneios_hosted_mmio_read32(line->registers + 0x60) & 3;
+  if (status) oneios_hosted_mmio_write32(line->registers + 0x64, status);
+  __atomic_fetch_add(&line->fired, 1, __ATOMIC_SEQ_CST);
+  thread_wakeup_prim(reinterpret_cast<event_t>(line), FALSE, THREAD_AWAKENED);
+}
 }
 
 class OneiOSHostedDisk : public IOBlockStorageDevice {
@@ -128,6 +157,12 @@ class OneiOSHostedDisk : public IOBlockStorageDevice {
   bool online = false;
   bool writable = false;
   bool flushes = false;
+  bool lateFlush = false;            // featureLateFlush taken
+  bool lateIo = false;               // featureLateIo taken
+  Line *line = nullptr;              // the window's interrupt, attached
+  Line *lineSlot = nullptr;          // what it will be attached with, and its number
+  uint32_t intid = 0;
+  uint64_t lateWaits = 0, lateNanos = 0, lateLongest = 0;   // requests that were slept for (under the gate)
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX) /* united: iOS only */
   bool unmaps = false;               // the device takes discards and the boot arguments do not turn them off
   uint32_t discardMaxSectors = 0;    // the longest range the device takes
@@ -163,7 +198,10 @@ class OneiOSHostedDisk : public IOBlockStorageDevice {
     write32(offset + 4, static_cast<uint32_t>(value >> 32));
   }
   bool reset();
-  bool configureQueue();
+  bool configureQueue(IOService *provider);
+  void prepareLine(IOService *provider);
+  void attachLine();
+  void sleptFor(uint64_t since);
   void identity(IOService *provider);
   IOReturn transfer(uint32_t operation, uint64_t sector, uint32_t bytes);
 public:
@@ -231,7 +269,28 @@ bool OneiOSHostedDisk::reset()
   return read32(0x70) == 0;
 }
 
-bool OneiOSHostedDisk::configureQueue()
+void OneiOSHostedDisk::prepareLine(IOService *provider)
+{
+  OSData *data = OSDynamicCast(OSData, provider->getProperty("droidvm,intid"));
+  if (lineSlot || !data || data->getLength() != sizeof(uint32_t)) return;
+  memcpy(&intid, data->getBytesNoCopy(), sizeof(intid));
+  unsigned slot = __atomic_fetch_add(&linesTaken, 1, __ATOMIC_RELAXED);
+  if (slot >= maxDisks) return;
+  lines[slot].registers = registers;
+  lineSlot = &lines[slot];
+}
+
+// Under the gate. It fails, at no cost, while ArmCpu's distributor is not set up.
+void OneiOSHostedDisk::attachLine()
+{
+  if (line || !lineSlot) return;
+  if (armcpu_spi_attach(intid, false, diskInterrupt, lineSlot, nullptr, nullptr) == 0) {
+    line = lineSlot;
+    printf("OneiOSHostedDisk: %s: late I/O waits for interrupt %u now\n", role[0] ? role : "none", intid);
+  }
+}
+
+bool OneiOSHostedDisk::configureQueue(IOService *provider)
 {
   if (!reset()) return false;
   write32(0x70, 1);
@@ -244,7 +303,12 @@ bool OneiOSHostedDisk::configureQueue()
   writable = !(lowFeatures & featureReadOnly);
   flushes = (lowFeatures & featureFlush) != 0;
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX) /* united: iOS only */
+  lateFlush = writable && flushes && (lowFeatures & featureLateFlush) != 0;
   // Discards are taken only for a disk that can be written, and not when the boot arguments say asoft-disk-unmap=0.
+  uint32_t late = 1;
+  PE_parse_boot_argn("asoft-disk-late-io", &late, sizeof(late));
+  if (late && (lowFeatures & featureLateIo)) prepareLine(provider);
+  lateIo = late && (lowFeatures & featureLateIo) && lineSlot;
   uint32_t wanted = 1;
   PE_parse_boot_argn("asoft-disk-unmap", &wanted, sizeof(wanted));
   const bool discards = writable && wanted && (lowFeatures & featureDiscard);
@@ -253,7 +317,8 @@ bool OneiOSHostedDisk::configureQueue()
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX /* united: macOS */
   write32(0x20, lowFeatures & (featureReadOnly | featureFlush));
 #else /* united: iOS */
-  write32(0x20, lowFeatures & (featureReadOnly | featureFlush | (discards ? featureDiscard : 0)));
+  write32(0x20, lowFeatures & (featureReadOnly | featureFlush | (discards ? featureDiscard : 0) |
+                                (lateFlush ? featureLateFlush : 0) | (lateIo ? featureLateIo : 0)));
 #endif /* united */
   write32(0x24, 1);
   write32(0x20, 1);
@@ -271,7 +336,8 @@ bool OneiOSHostedDisk::configureQueue()
   transferPhysical = transferMemory->getPhysicalSegment(0, &transferLength);
   if (!queuePhysical || !transferPhysical || queueLength < 4096 || transferLength < transferSize) return false;
   bzero(queueMemory->getBytesNoCopy(), 4096);
-  // No used-buffer interrupts: the host serves the queue inside the notify call.
+  // No used-buffer interrupts: the host serves the queue inside the notify call. With late I/O it raises one for what it
+  // completes later, whatever this flag says, and none for the rest.
   *reinterpret_cast<volatile uint16_t *>(static_cast<unsigned char *>(queueMemory->getBytesNoCopy()) + 128) = 1;
   availableIndex = usedIndex = 0;
   dmaBarrier();
@@ -344,7 +410,9 @@ IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_
   write32(0x50, 0);
   auto *used = reinterpret_cast<volatile uint16_t *>(queue + 256);
   uint64_t deadline;
-  clock_interval_to_deadline(5000, kMillisecondScale, &deadline);
+  const bool late = lateIo || (operation == opFlush && lateFlush);
+  clock_interval_to_deadline(late ? lateFlushWaitMs : 5000, kMillisecondScale, &deadline);
+  uint64_t slept = 0;                        // when the first sleep began
   while (used[1] == usedIndex) {             // a device model that answers later than its notify
     if (mach_absolute_time() >= deadline) {
       reset();
@@ -352,15 +420,39 @@ IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_
       return kIOReturnTimeout;
     }
     dmaBarrier();
-    IODelay(10);
+    if (lateIo) {
+      if (!slept) {
+        slept = mach_absolute_time();
+        attachLine();
+      }
+      if (!line) {                           // early in the boot
+        uint64_t spin;
+        nanoseconds_to_absolutetime(300 * 1000, &spin);
+        if (mach_absolute_time() - slept < spin) IODelay(2);
+        else IOSleep(1);
+        continue;
+      }
+      // Asleep until the interrupt: the vCPU runs other threads.
+      const uint64_t seen = __atomic_load_n(&line->fired, __ATOMIC_SEQ_CST);
+      uint64_t guard;
+      clock_interval_to_deadline(lateGuardMs, kMillisecondScale, &guard);
+      assert_wait_deadline(reinterpret_cast<event_t>(line), THREAD_UNINT, guard);
+      dmaBarrier();
+      if (used[1] != usedIndex || __atomic_load_n(&line->fired, __ATOMIC_SEQ_CST) != seen) clear_wait(current_thread(), THREAD_AWAKENED);
+      else (void)thread_block(THREAD_CONTINUE_NULL);
+    } else if (late) IOSleep(1);             // the vCPU runs other threads while the phone writes the store out
+    else IODelay(10);
   }
   dmaBarrier();
+  if (slept) sleptFor(slept);
   auto *element = reinterpret_cast<volatile Used *>(queue + 260) + usedIndex % queueSize;
   bool valid = used[1] == static_cast<uint16_t>(usedIndex + 1) && element->id == 0 && *status == 0 &&
                (operation != opRead || element->length >= bytes + 1);
   ++usedIndex;
-  uint32_t interrupts = read32(0x60) & 3;
-  if (interrupts) write32(0x64, interrupts);
+  if (!line) {                               // with the interrupt attached its handler acknowledges
+    uint32_t interrupts = read32(0x60) & 3;
+    if (interrupts) write32(0x64, interrupts);
+  }
   if (!valid) {
     // A read the host refuses is a chunk that failed its hash: the disk stays up, the read fails.
     __atomic_fetch_add(&oneios_hosted_disk_failures, 1, __ATOMIC_RELAXED);
@@ -368,6 +460,20 @@ IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_
   }
   __atomic_fetch_add(&oneios_hosted_disk_requests, 1, __ATOMIC_RELAXED);
   return kIOReturnSuccess;
+}
+
+// What the sleeps cost, in the log at a few counts.
+void OneiOSHostedDisk::sleptFor(uint64_t since)
+{
+  uint64_t nanos = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time() - since, &nanos);
+  lateNanos += nanos;
+  if (nanos > lateLongest) lateLongest = nanos;
+  ++lateWaits;
+  if (lateWaits == 1 || lateWaits == 100 || lateWaits == 1000 || (lateWaits % 10000) == 0) {
+    printf("OneiOSHostedDisk: %s: %llu requests answered later, %llu us asleep on average, the longest %llu ms\n",
+           role[0] ? role : "none", lateWaits, lateNanos / lateWaits / 1000, lateLongest / 1000000);
+  }
 }
 
 static void stringProperty(IOService *provider, const char *key, char *out, size_t size)
@@ -433,9 +539,9 @@ bool OneiOSHostedDisk::start(IOService *provider)
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX /* united: macOS */
   deferredLock = IOLockAlloc();
   completer = thread_call_allocate_with_priority(runDeferred, this, THREAD_CALL_PRIORITY_KERNEL);
-  if (!gate || !deferredLock || !completer || !configureQueue()) return false;
+  if (!gate || !deferredLock || !completer || !configureQueue(provider)) return false;
 #else /* united: iOS */
-  if (!gate || !configureQueue()) return false;
+  if (!gate || !configureQueue(provider)) return false;
 #endif /* united */
   identity(provider);
   IOLockLock(gate);
@@ -464,9 +570,9 @@ bool OneiOSHostedDisk::start(IOService *provider)
   printf("OneiOSHostedDisk: %s: %llu MiB, role %s%s%s\n", provider->getName(), capacity >> 11, role[0] ? role : "none",
          writable ? ", writable" : ", read-only", verified ? ", verified by xnuhost" : "");
 #else /* united: iOS */
-  printf("OneiOSHostedDisk: %s: %llu MiB, role %s%s%s%s\n", provider->getName(), capacity >> 11, role[0] ? role : "none",
+  printf("OneiOSHostedDisk: %s: %llu MiB, role %s%s%s%s%s\n", provider->getName(), capacity >> 11, role[0] ? role : "none",
          writable ? ", writable" : ", read-only", verified ? ", verified by xnuhost" : "",
-         unmaps ? ", unmap (freed extents go back to the host)" : "");
+         unmaps ? ", unmap (freed extents go back to the host)" : "", lateIo ? ", late I/O" : "");
 #endif /* united */
   registerService();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX /* united: macOS only */

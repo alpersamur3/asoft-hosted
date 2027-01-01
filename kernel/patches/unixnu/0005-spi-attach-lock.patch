@@ -1,0 +1,40 @@
+OneiOS: one armcpu_spi_attach at a time. The hosted disks attach from their own threads, and two that ran together took one slot: the
+disk that lost it got no interrupt, and each of its reads waited 10 ms (three of eight starts of the Duo on a Galaxy S25, 2026-12-31).
+
+diff --git a/drivers/ArmCpu/ArmCpu.cpp b/drivers/ArmCpu/ArmCpu.cpp
+--- a/drivers/ArmCpu/ArmCpu.cpp	2026-12-31 11:35:05.265164681 +0300
++++ b/drivers/ArmCpu/ArmCpu.cpp	2026-12-31 11:35:05.265164681 +0300
+@@ -872,8 +872,8 @@
+ }
+ 
+ // Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
+-extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+-                                       uint32_t *readback, uint64_t *router)
++static IOReturn spiAttachLocked (uint32_t intid, bool edge, void (*handler) (void *), void *context,
++                                 uint32_t *readback, uint64_t *router)
+ {
+   if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
+   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+@@ -904,6 +904,22 @@
+   return kIOReturnSuccess;
+ }
+ 
++// One attach at a time: drivers attach from their own threads, on any CPU (the hosted disks each at their first late request). Two
++// that ran together took the same slot; the later one's handler replaced the earlier one's, whose interrupt then had no handler and
++// was disabled at its first use (three of eight starts of the Duo on the S25, 2026-12-31: every read of that disk waited 10 ms).
++// Interrupts are off while the lock is held, so that its holder is not switched out under a waiter.
++extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
++                                       uint32_t *readback, uint64_t *router)
++{
++  static volatile uint32_t held = 0;
++  const boolean_t enabled = ml_set_interrupts_enabled (FALSE);
++  while (__atomic_exchange_n (&held, 1, __ATOMIC_ACQUIRE) != 0) { __asm__ volatile ("yield"); }
++  const IOReturn result = spiAttachLocked (intid, edge, handler, context, readback, router);
++  __atomic_store_n (&held, 0, __ATOMIC_RELEASE);
++  ml_set_interrupts_enabled (enabled);
++  return result;
++}
++
+ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
+ {
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);

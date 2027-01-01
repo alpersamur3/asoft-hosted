@@ -455,3 +455,7 @@
 0195-camera-plugin-from-addon.patch
 # 0196: 0085/0086's access also for libasoft-*, facerec_* and model.espresso.* in oneios/sapd/lib (the Duo's face models, 2026-12-24). iOS 27.
 0196-sapd-lib-face-files.patch
+# 0197: a flush of the shared region visits only the tasks that filled the page there (asoft-share-map=1, default on). Applies after 0190.
+0197-asoft-share-map.patch
+# 0198: a ticket lock waiter sleeps in the host after asoft-lock-wait=200 us of spinning (0: off). The visionOS kernel has it as 0193.
+0198-asoft-ticket-lock-sleeps.patch
