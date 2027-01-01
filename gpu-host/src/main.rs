@@ -3,6 +3,7 @@
 //! `--floor-report` is the M0 deliverable; `--serve` is a skeleton (serve.rs says what is stubbed).
 
 mod cli;
+mod crash;
 mod floor_report;
 mod floor_tables;
 mod rvg;
@@ -38,7 +39,10 @@ fn main() {
             let mut lock = out.lock();
             floor_report::probe_small(&mut lock, no_open)
         }
-        Ok(Command::Serve(opts)) => serve::run(opts),
+        Ok(Command::Serve(opts)) => {
+            crash::install();
+            serve::run(opts)
+        }
     };
     use std::io::Write;
     let _ = std::io::stdout().flush();

@@ -21,6 +21,8 @@ ln -sfn "$M2V" m2v
 # The same dependency versions as the runtime's own workspace.
 [ -f Cargo.lock ] || cp "$M2V/Cargo.lock" Cargo.lock
 export CARGO_TARGET_DIR=$WORK/target
+# The crash report (src/crash.rs) follows the frame pointers.
+export RUSTFLAGS="${RUSTFLAGS:-} -C force-frame-pointers=yes"
 
 # The floor tables are generated from the working copy's floor.rs; a drift fails the build.
 python3 tools/gen-floor-tables.py "$M2V/crates/metal2vulkan-runtime/src/floor.rs" > "$WORK/floor_tables.rs.new"
