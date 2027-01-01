@@ -49,6 +49,7 @@ static int64_t monotonic_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOT
 void xh_input_frame_shown(void)
 {
   int64_t now = monotonic_ns(), down = __atomic_load_n(&down_ns, __ATOMIC_ACQUIRE);
+  xh_touch_stamp_frame(xh_touch_stamp_now());   // touch-lat: the frame that answers the touches waiting (touch_stamp.c)
   __atomic_store_n(&last_shown_ns, now, __ATOMIC_RELEASE);
   if (down && now >= down && __atomic_compare_exchange_n(&down_ns, &down, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
     __atomic_store_n(&down_frame_ns, now - down, __ATOMIC_RELEASE);

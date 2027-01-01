@@ -1799,6 +1799,36 @@ static void test_fault_access(void)
   CHECK(xs_fault_access(0, 0x1000, 0x2000) == 0);                                                  // no ESR: unknown
 }
 
+// ---- touch-lat (touch_stamp.c): pairs with the frame that answers them, the once-a-second count of touches with no frame ----
+static void test_touch_stamp(void)
+{
+  uint64_t pairs, noframe, dt;
+  // a frame with nothing waiting: no pair
+  xh_touch_stamp_frame(1000);
+  xh_touch_stamp_stats(&pairs, &noframe, &dt);
+  CHECK(pairs == 0 && noframe == 0);
+  // one touch, the frame 500 us later: one pair, dt 500
+  xh_touch_stamp_touch(2000000);
+  xh_touch_stamp_frame(2000500);
+  xh_touch_stamp_stats(&pairs, &noframe, &dt);
+  CHECK(pairs == 1 && dt == 500 && noframe == 0);
+  // two touches before one frame: the frame answers both, the pair is for the oldest (dt 400 from 3000000)
+  xh_touch_stamp_touch(3000000);
+  xh_touch_stamp_touch(3100000);
+  xh_touch_stamp_frame(3000400);
+  xh_touch_stamp_stats(&pairs, &noframe, &dt);
+  CHECK(pairs == 2 && dt == 400);
+  // a touch that waits a whole second with no frame is given up and counted
+  xh_touch_stamp_touch(4000000);
+  xh_touch_stamp_tick(5000000);
+  xh_touch_stamp_stats(&pairs, &noframe, &dt);
+  CHECK(noframe == 1 && pairs == 2);
+  // a frame after that finds nothing waiting
+  xh_touch_stamp_frame(5000100);
+  xh_touch_stamp_stats(&pairs, &noframe, &dt);
+  CHECK(pairs == 2 && noframe == 1);
+}
+
 // ---- configuration ------------------------------------------------------------------------------
 static void test_config(const char *dir)
 {
@@ -2997,6 +3027,7 @@ int main(void)
   test_free_report();
   if (!freopen("/dev/null", "w", stderr)) failures++;   // the refusals below print their reasons
   test_config(dir);
+  test_touch_stamp();
   test_overlay(dir);
   test_config_port(dir);
   char command[300];

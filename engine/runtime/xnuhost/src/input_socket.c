@@ -110,6 +110,7 @@ static void handle_message(const uint8_t *msg, size_t len, size_t real_len)
     return;
   }
   frames++;
+  xh_touch_stamp_touch(xh_touch_stamp_now());     // touch-lat: stamped when read (touch_stamp.c)
   feed(ev, (unsigned)n);
 }
 

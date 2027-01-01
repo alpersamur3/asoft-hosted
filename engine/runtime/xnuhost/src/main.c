@@ -1073,6 +1073,7 @@ int main(int argc, char **argv)
     host_memory_tick(false);                // "memory: host MemAvailable" every host-mem-log seconds
     xh_ram_lock_tick();                     // a rooted session: the guest's RAM out of the host's swap
     xh_tasks_trim_tick();                   // map-trim: idle tasks' host mappings, once a second
+    xh_touch_stamp_tick(xh_touch_stamp_now());   // touch-lat: the once-a-second count of touches with no frame
     xh_kva_tick();                          // the kernel's own host mappings under vm.max_map_count
     // Until the guest's display driver presents, show what its kernel console draws.
     xh_display *d = xh_display_get();

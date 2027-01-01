@@ -630,6 +630,13 @@ int   xh_input_start(xh_virtio *dev, unsigned width, unsigned height);
 void  xh_input_stop(void);
 // The display showed a guest frame (display.c): the end of input.c's touch-to-frame measurement.
 void  xh_input_frame_shown(void);
+// touch-lat (touch_stamp.c): a touch read from input.sock, a frame shown, the once-a-second tick, the clock they are stamped with
+// (CLOCK_MONOTONIC, µs), and the counters (pairs logged, touches given up without a frame, the last pair's dt in µs).
+uint64_t xh_touch_stamp_now(void);
+void  xh_touch_stamp_touch(uint64_t now_us);
+void  xh_touch_stamp_frame(uint64_t now_us);
+void  xh_touch_stamp_tick(uint64_t now_us);
+void  xh_touch_stamp_stats(uint64_t *pairs, uint64_t *noframe, uint64_t *dt);
 // One reader's filter, the part of input.c the host tests run. An event as read, its time on CLOCK_MONOTONIC.
 #define XH_INPUT_SLOTS 16
 typedef struct { int64_t time_ns; uint16_t type, code; int32_t value; } xh_input_ev;
